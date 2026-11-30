@@ -566,6 +566,10 @@ private struct ChatContentView: View {
             ApprovalCard(controller: controller, request: approval)
                 .padding(.horizontal)
                 .padding(.bottom, 4)
+                // Size the card before the transcript List: otherwise both are
+                // flexible and the List takes about half the space, cutting the
+                // card's choices off below the fold.
+                .layoutPriority(1)
         }
         if let connection = controller.store.pendingConnection {
             ConnectionCard(controller: controller, request: connection)
@@ -1211,15 +1215,25 @@ private struct ApprovalCard: View {
     }
 
     var body: some View {
-        // Should the card still outgrow its space (the largest text sizes on a
-        // small phone), it scrolls rather than pushing Deny off screen.
-        ViewThatFits(in: .vertical) {
-            card
-            ScrollView(.vertical) { card }
+        VStack(alignment: .leading, spacing: 8) {
+            // Only the details scroll when the card outgrows its space (keyboard
+            // up, large text, small phone): the choices below stay pinned and
+            // visible, so approving never needs a scroll first.
+            ViewThatFits(in: .vertical) {
+                details
+                ScrollView(.vertical) { details }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+            choices
         }
+        .padding(12)
+        .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(.yellow.opacity(0.5)))
     }
 
-    private var card: some View {
+    private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Approval needed", systemImage: "exclamationmark.shield")
                 .font(.headline)
@@ -1231,29 +1245,28 @@ private struct ApprovalCard: View {
             if let command = request.command {
                 commandView(command)
             }
-            choiceLayout {
-                ForEach(request.choices, id: \.self) { choice in
-                    Button(choiceLabel(choice), role: choice == "deny" ? .destructive : nil) {
-                        guard !isSubmitting else { return }
-                        isSubmitting = true
-                        Task {
-                            await controller.respondApproval(request, choice: choice)
-                            isSubmitting = false
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isSubmitting)
-                }
-            }
-            // Never let the fixed-height command box squeeze the choices into
-            // truncated one-line labels ("Alway…").
-            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
-        .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(.yellow.opacity(0.5)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var choices: some View {
+        choiceLayout {
+            ForEach(request.choices, id: \.self) { choice in
+                Button(choiceLabel(choice), role: choice == "deny" ? .destructive : nil) {
+                    guard !isSubmitting else { return }
+                    isSubmitting = true
+                    Task {
+                        await controller.respondApproval(request, choice: choice)
+                        isSubmitting = false
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isSubmitting)
+            }
+        }
+        // Never let the fixed-height command box squeeze the choices into
+        // truncated one-line labels ("Alway…").
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     /// The whole command is always reachable before a choice is made (#103):
