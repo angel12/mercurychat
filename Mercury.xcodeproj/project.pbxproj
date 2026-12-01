@@ -97,6 +97,7 @@
 		79280DE0AF8095E4A66CCDE1 /* VoiceIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B083E4C182E62363A784D3 /* VoiceIntents.swift */; };
 		7D74C184C263A802C6671926 /* VoiceIntentBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB3B665181F0A2084BF6128 /* VoiceIntentBridge.swift */; };
 		7DD6B1CFF8A9562FF78AE81C /* AssistantMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9373E45837ED54B5D5871049 /* AssistantMarkdownTests.swift */; };
+		7F5AA7F8B6A9A9EC7F7A6B29 /* BackgroundTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEA2B3FBACEA80AD1CE72320 /* BackgroundTasks.swift */; };
 		8007F8BE00F28FD6BF3A4049 /* BotChatControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90D11A97F9E169C6ACF5A13A /* BotChatControllerTests.swift */; };
 		858B7F6F96420A80A522FBB1 /* AuthorityWireVoiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 023585C6443E9BC3281A2829 /* AuthorityWireVoiceTests.swift */; };
 		865FB2BBC58F6243AA53997E /* PushSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E38A6BAE2FEBF621E2A090C2 /* PushSettings.swift */; };
@@ -143,6 +144,7 @@
 		B104B662ADF128D4DE3E9C8F /* VoicePromptNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A259C00B027155E3A06087 /* VoicePromptNotifier.swift */; };
 		B1F2270D0B5C6923F354216B /* TTSLeaseControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1015EE2BE11FD55EBBE24D6A /* TTSLeaseControllerTests.swift */; };
 		B2985669AFEF98D8F7128F40 /* TurnAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FC9EACFB369FBB4048D85BD /* TurnAttribution.swift */; };
+		B42B5E36006283CDF24629D0 /* ForegroundResumeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF8AD5357C6A272C386A331 /* ForegroundResumeTests.swift */; };
 		B4D02D33B0F6458B3A5F960C /* VoiceConversationHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD205F415998166C8AAEA43A /* VoiceConversationHost.swift */; };
 		B5BCA40DDF0F749E0BD1D690 /* KeepScreenAwake.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9610A249DD4D6F21F1B7B584 /* KeepScreenAwake.swift */; };
 		B657D27131B39FAB6771305B /* QueuedTrackerResetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 636481A0A181F86339135246 /* QueuedTrackerResetTests.swift */; };
@@ -166,6 +168,7 @@
 		D5245B27591F8A6DDB021053 /* FileAttachmentWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C7D11718D49275BD388B653 /* FileAttachmentWire.swift */; };
 		D5FA6F1B0C1D4191E64DFC6F /* VoiceIntentBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB3B665181F0A2084BF6128 /* VoiceIntentBridge.swift */; };
 		D611D0B2AAF99AA7B9B072C7 /* R32ControllerStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD286BA88A4BC197A257489D /* R32ControllerStateTests.swift */; };
+		D62CF3EADF22F1EDE606A509 /* BackgroundTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEA2B3FBACEA80AD1CE72320 /* BackgroundTasks.swift */; };
 		D68B62C11909F5365A5D313F /* VoiceLiveActivityCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7169E7D295623399ADFABDD1 /* VoiceLiveActivityCoordinator.swift */; };
 		D7EE370834F4DF70AFAFACBE /* AuthorityChatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08D5F1FEED83F4550E69A141 /* AuthorityChatTests.swift */; };
 		D86E59AA62A689A4F8074046 /* AppModelBrowseScopingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8398CDBDA28D2F1ACE4FE082 /* AppModelBrowseScopingTests.swift */; };
@@ -371,6 +374,7 @@
 		E68438A617820EDC7E352D51 /* ConversationTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTestSupport.swift; sourceTree = "<group>"; };
 		E7B5FE90CA2DC47F81B0751A /* R34SubmitRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R34SubmitRecoveryTests.swift; sourceTree = "<group>"; };
 		E9D1CE714B044D34E0EB6B7C /* ExactTurnAttributionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExactTurnAttributionTests.swift; sourceTree = "<group>"; };
+		ECF8AD5357C6A272C386A331 /* ForegroundResumeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForegroundResumeTests.swift; sourceTree = "<group>"; };
 		ED858CF1CA3401AEF0585956 /* ReplaySupersessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplaySupersessionTests.swift; sourceTree = "<group>"; };
 		EDF2D6A045114C21BE3FA6C7 /* VoiceLiveActivityHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceLiveActivityHostTests.swift; sourceTree = "<group>"; };
 		F06D8DFF501BFF0B79DBC414 /* AppModelOAuthFormTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelOAuthFormTests.swift; sourceTree = "<group>"; };
@@ -379,6 +383,7 @@
 		FBDB93486105B7024469A675 /* AbandonedCreateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AbandonedCreateTests.swift; sourceTree = "<group>"; };
 		FCCF68FA4461E3CBA4AE5CE7 /* VoiceCallHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCallHostTests.swift; sourceTree = "<group>"; };
 		FDB791832F7A5EDCF9BCA81C /* BotViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotViews.swift; sourceTree = "<group>"; };
+		FEA2B3FBACEA80AD1CE72320 /* BackgroundTasks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundTasks.swift; sourceTree = "<group>"; };
 		FF29FA61E6755C592640D754 /* ApprovalCancelledTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalCancelledTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -451,6 +456,7 @@
 				49E79A6A236A9462B5F3B2A2 /* ChatEchoAttachmentTests.swift */,
 				401441B5559E261DC51F2AA5 /* ComposerAttachmentsTests.swift */,
 				57E7D656F8B884F791BFC64E /* FileAttachmentWireTests.swift */,
+				ECF8AD5357C6A272C386A331 /* ForegroundResumeTests.swift */,
 				7F21A1AC8C5FFD5B691B0C01 /* HermesTestServer.swift */,
 				203F65924516F37DA6C2B1C2 /* HermesTestServerTests.swift */,
 				AF0EF1FA0B2C23FD41721AD9 /* ImageAttachmentPreparerTests.swift */,
@@ -515,6 +521,7 @@
 			children = (
 				696FDD7EA0879D6A21F3E07B /* AppModel.swift */,
 				94B4B089D4E6BED6ED5CC321 /* Assets.xcassets */,
+				FEA2B3FBACEA80AD1CE72320 /* BackgroundTasks.swift */,
 				CB97969196F04F2B48FCB03E /* ChatController.swift */,
 				CBCF33D27D469556ECE9B0BE /* ComposerAttachments.swift */,
 				3C7D11718D49275BD388B653 /* FileAttachmentWire.swift */,
@@ -806,6 +813,7 @@
 				8B349087493237E06C15B9FD /* AppModel.swift in Sources */,
 				3AFFEEBF2066C5467FC4EACE /* AssistantMarkdown.swift in Sources */,
 				66B3F27E077C819D6293E99F /* AudioDevicePicker.swift in Sources */,
+				D62CF3EADF22F1EDE606A509 /* BackgroundTasks.swift in Sources */,
 				539AA08FE874D44AE007BD46 /* BotAdvancedView.swift in Sources */,
 				6BD6AA9B2CB31BC95C479BB2 /* BotEditViews.swift in Sources */,
 				9870DAC2473936640DAA3211 /* BotViews.swift in Sources */,
@@ -904,6 +912,7 @@
 				7DD6B1CFF8A9562FF78AE81C /* AssistantMarkdownTests.swift in Sources */,
 				D7EE370834F4DF70AFAFACBE /* AuthorityChatTests.swift in Sources */,
 				858B7F6F96420A80A522FBB1 /* AuthorityWireVoiceTests.swift in Sources */,
+				7F5AA7F8B6A9A9EC7F7A6B29 /* BackgroundTasks.swift in Sources */,
 				66BF4F028E62E698A078D2AA /* BotAdvancedEditorTests.swift in Sources */,
 				8007F8BE00F28FD6BF3A4049 /* BotChatControllerTests.swift in Sources */,
 				66BEC0EA880906671E1A1D8A /* BotRefreshCoalescingTests.swift in Sources */,
@@ -920,6 +929,7 @@
 				BFE893DC220A8627339AE493 /* ExactTurnAttributionTests.swift in Sources */,
 				D5245B27591F8A6DDB021053 /* FileAttachmentWire.swift in Sources */,
 				6E5E2D22CA223D4F5EB709F1 /* FileAttachmentWireTests.swift in Sources */,
+				B42B5E36006283CDF24629D0 /* ForegroundResumeTests.swift in Sources */,
 				17721F6144E12E1977F71B6A /* HarnessGate.swift in Sources */,
 				21A656ABC237B3E540CC7FB3 /* HermesTestServer.swift in Sources */,
 				36EC6983D79D6DAC1F1CE947 /* HermesTestServerTests.swift in Sources */,

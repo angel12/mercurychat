@@ -65,6 +65,11 @@ struct ConnectionBannerView: View {
 
     private var bannerText: String? {
         switch model.phase {
+        case .connecting where model.holdsReconnectBanner,
+            .disconnected where model.holdsReconnectBanner:
+            // Just back from the background: give the redial a moment to
+            // finish quietly before announcing it.
+            return nil
         case .connecting(let attempt) where attempt > 0:
             return "Reconnecting…"
         case .disconnected(let reason):

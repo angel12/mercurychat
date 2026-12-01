@@ -14,7 +14,13 @@ final class AppModel {
 
     private(set) var connection: HermesConnection?
     private(set) var phase: HermesConnection.Phase = .stopped {
-        didSet { if case .ready = phase { releaseReadyWaiters(true) } }
+        didSet {
+            if case .ready = phase {
+                releaseReadyWaiters(true)
+                // Back on a live socket: a later drop is a real one.
+                if holdsReconnectBanner { releaseReconnectBanner() }
+            }
+        }
     }
     private(set) var serverStatus: ServerStatus?
     private(set) var endpoint: ServerEndpoint?
@@ -967,25 +973,86 @@ final class AppModel {
     /// activation returns to a live voice conversation.
     @ObservationIgnored private var wasInBackground = false
 
+    /// Run time requested from the OS while backgrounded (nil on macOS).
+    /// Tests inject a fake.
+    @ObservationIgnored var backgroundTasks: (any BackgroundTaskRunning)? = BackgroundTasks.live()
+    @ObservationIgnored private var backgroundTaskToken: Int?
+
+    /// True for a short while after returning from the background: the
+    /// redial that follows a reclaimed socket usually finishes in well under
+    /// a second and replays what was missed, so flashing "Reconnecting…" for
+    /// it is noise. The banner shows only if the redial outlasts the grace.
+    private(set) var holdsReconnectBanner = false
+    @ObservationIgnored var foregroundBannerGrace: Duration = .seconds(3)
+    @ObservationIgnored private var bannerHoldTask: Task<Void, Never>?
+    /// How long the return-from-background liveness probe waits before
+    /// treating the socket as half-open and redialing.
+    @ObservationIgnored var foregroundProbeTimeout: TimeInterval = 3
+
     /// Immediate re-dial on foreground (backoff skip). Coming back from the
     /// background (another app, the lock screen, the call pill) during a
     /// voice conversation lands on it, as a phone app returns to its call;
     /// iOS reports no tap on the call pill itself, so this is the hook.
     func appBecameActive() {
         // background → inactive → active: the flag, not the previous phase.
-        if wasInBackground, voiceConversation != nil {
+        let returning = wasInBackground
+        if returning, voiceConversation != nil {
             liveWindows.first?.route = .voice
         }
         wasInBackground = false
+        endBackgroundRunTime()
         voiceConversation?.controller.appBecameActive()
         voicePromptNotifier.appBecameActive()
         guard let connection else { return }
-        Task { await connection.pokeReconnect() }
+        if returning { holdReconnectBanner() }
+        let probeTimeout = foregroundProbeTimeout
+        Task {
+            await connection.pokeReconnect()
+            // A socket that survived suspension can still be half-open (the
+            // NAT or the server dropped it while we couldn't hear). Quiet
+            // looks healthy here, so ping now rather than let the next
+            // prompt hang on it.
+            if returning { await connection.verifyConnection(timeout: probeTimeout) }
+        }
     }
 
     func appEnteredBackground() {
         wasInBackground = true
+        beginBackgroundRunTime()
         voicePromptNotifier.appEnteredBackground()
+    }
+
+    /// Keep the process (and so the gateway socket) alive for the OS's
+    /// background allowance — about 30s on iOS — so a quick app switch
+    /// comes back to the same connection.
+    private func beginBackgroundRunTime() {
+        guard connection != nil, backgroundTaskToken == nil else { return }
+        backgroundTaskToken = backgroundTasks?.begin(name: "Hermes connection") { [weak self] in
+            self?.endBackgroundRunTime()
+        }
+    }
+
+    private func endBackgroundRunTime() {
+        guard let token = backgroundTaskToken else { return }
+        backgroundTaskToken = nil
+        backgroundTasks?.end(token)
+    }
+
+    private func holdReconnectBanner() {
+        holdsReconnectBanner = true
+        bannerHoldTask?.cancel()
+        let grace = foregroundBannerGrace
+        bannerHoldTask = Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled else { return }
+            self?.holdsReconnectBanner = false
+        }
+    }
+
+    private func releaseReconnectBanner() {
+        bannerHoldTask?.cancel()
+        bannerHoldTask = nil
+        holdsReconnectBanner = false
     }
 
     /// A voice prompt notification was tapped or one of its actions chosen.
