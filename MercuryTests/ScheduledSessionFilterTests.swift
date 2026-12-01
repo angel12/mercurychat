@@ -33,10 +33,10 @@ struct ScheduledSessionFilterTests {
         #expect(visible.map(\.id) == ["a", "b", "c"])
     }
 
-    @Test("hiding over-fetches so the list can still fill")
-    func fetchLimit() {
-        #expect(ScheduledSessionFilter.fetchLimit(display: 30, hidingScheduled: false) == 30)
-        #expect(ScheduledSessionFilter.fetchLimit(display: 30, hidingScheduled: true) > 30)
+    @Test("hiding asks the server to drop cron sources from the page")
+    func excludedSources() {
+        #expect(ScheduledSessionFilter.excludedSources(hidingScheduled: false).isEmpty)
+        #expect(ScheduledSessionFilter.excludedSources(hidingScheduled: true) == ["cron"])
     }
 
     @Test("the preference defaults to off")
