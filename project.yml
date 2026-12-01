@@ -28,6 +28,7 @@ targets:
     platform: macOS
     sources:
       - path: Mercury/AppModel.swift
+      - path: Mercury/BackgroundTasks.swift
       - path: Mercury/ChatController.swift
       - path: Mercury/ComposerAttachments.swift
       - path: Mercury/FileAttachmentWire.swift
