@@ -25,9 +25,12 @@ enum ScheduledSessionFilter {
         return Array(kept.prefix(limit))
     }
 
-    /// How many rows to fetch to fill `display` rows: hourly crons can bury
-    /// the human sessions, so hiding them fetches a deeper page.
-    static func fetchLimit(display: Int, hidingScheduled: Bool) -> Int {
-        hidingScheduled ? display * 4 : display
+    /// The session sources the server should leave out of a list page.
+    /// Excluding them in the request (not after) keeps cron runs from taking
+    /// slots in the page and pushing human sessions out of view, and catches
+    /// runs whose id lost the `cron_` prefix (a compressed run continues
+    /// under a fresh id but keeps `source = cron`).
+    static func excludedSources(hidingScheduled: Bool) -> [String] {
+        hidingScheduled ? ["cron"] : []
     }
 }

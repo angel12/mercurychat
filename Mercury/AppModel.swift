@@ -1415,8 +1415,8 @@ final class AppModel {
             let tree = try await connection.projectsTree(profile: profile)
             let recents = try await connection.rest.profileSessions(
                 profile: profile ?? "all",
-                limit: ScheduledSessionFilter.fetchLimit(
-                    display: Self.recentSessionsShown,
+                limit: Self.recentSessionsShown,
+                excludeSources: ScheduledSessionFilter.excludedSources(
                     hidingScheduled: ScheduledSessionFilter.isHiding()))
             guard isCurrent() else { return }
             projectTree = tree
@@ -1441,7 +1441,9 @@ final class AppModel {
         guard let connection else { return }
         guard
             let sessions = try? await connection.rest.profileSessions(
-                profile: profile ?? "all", limit: 50),
+                profile: profile ?? "all", limit: 50,
+                excludeSources: ScheduledSessionFilter.excludedSources(
+                    hidingScheduled: ScheduledSessionFilter.isHiding())),
             isCurrent()
         else { return }
         var groups: [String: [SessionSummary]] = [:]
