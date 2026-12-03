@@ -139,6 +139,8 @@ private struct ChatContentView: View {
     var botContext: ChatView.BotChatContext?
     @State private var routinesShown = false
     @State private var settingsShown = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isOnScreen = false
 
     private var titleOverride: String? { botContext?.displayTitle }
     @State private var composerText = ""
@@ -160,7 +162,7 @@ private struct ChatContentView: View {
         VStack(spacing: 0) {
             transcript
             promptCards
-            QueuePanel(controller: controller)
+            SessionStatusStack(controller: controller)
             ComposerView(
                 controller: controller, text: $composerText, attachments: attachments)
         }
@@ -181,9 +183,15 @@ private struct ChatContentView: View {
             composerText = prefill
         }
         .onAppear {
+            isOnScreen = true
+            controller.setStatusActive(scenePhase == .active)
             controller.onNewChatRequested = { [model, navigation] in
                 model.requestNewSession(in: navigation)
             }
+        }
+        .onDisappear { isOnScreen = false; controller.setStatusActive(false) }
+        .onChange(of: scenePhase) { _, phase in
+            controller.setStatusActive(isOnScreen && phase == .active)
         }
         .sheet(isPresented: $settingsShown) {
             SessionSettingsView(controller: controller)

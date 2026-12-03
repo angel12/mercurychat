@@ -33,6 +33,7 @@
 		21A656ABC237B3E540CC7FB3 /* HermesTestServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F21A1AC8C5FFD5B691B0C01 /* HermesTestServer.swift */; };
 		257EFBACB7807D64FF46BCA1 /* MarkdownBlocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E00A47B190797DCB7210F77 /* MarkdownBlocks.swift */; };
 		278D1A0E7679FAD69C893562 /* VoiceCallCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFB3659150DA53385E93BDBC /* VoiceCallCenter.swift */; };
+		27CA7A5961A3FEBB67BC4B8C /* SessionStatusStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 629F701CD5CA3089B5EBE37F /* SessionStatusStack.swift */; };
 		2BF40E49452C26993F6BF58F /* VoiceHotKeyController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30DD1139B7C57961EE4BC18A /* VoiceHotKeyController.swift */; };
 		2C5B9FE15CEA65481D2DA972 /* SessionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80AEAC07FD3089D1CEF8B377 /* SessionSettingsView.swift */; };
 		2E07BC82FD414262CFCE88B3 /* AppModelAuthExpiredTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE84A4573D4C31E09178C736 /* AppModelAuthExpiredTests.swift */; };
@@ -286,6 +287,7 @@
 		5F29F375C5956F20E4F2A200 /* MercuryCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MercuryCore; path = Packages/MercuryCore; sourceTree = SOURCE_ROOT; };
 		61F16C908F2F10CFF0E4A71F /* SystemLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemLinks.swift; sourceTree = "<group>"; };
 		620D4CFFB407E930DB22D8C7 /* R05ReplayGapSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R05ReplayGapSafetyTests.swift; sourceTree = "<group>"; };
+		629F701CD5CA3089B5EBE37F /* SessionStatusStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStatusStack.swift; sourceTree = "<group>"; };
 		636481A0A181F86339135246 /* QueuedTrackerResetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedTrackerResetTests.swift; sourceTree = "<group>"; };
 		63BEC3749530E29DB9F96DE8 /* BotAdvancedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotAdvancedView.swift; sourceTree = "<group>"; };
 		696FDD7EA0879D6A21F3E07B /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -558,6 +560,7 @@
 				295AE0DDB21A194494D08AD6 /* QueuePanel.swift */,
 				C5AB9D4B96A47F2A0E24656A /* RootView.swift */,
 				80AEAC07FD3089D1CEF8B377 /* SessionSettingsView.swift */,
+				629F701CD5CA3089B5EBE37F /* SessionStatusStack.swift */,
 				CD7A5E0A36F16FD09E767AE6 /* SidebarView.swift */,
 				10C155E77B1833A19AAA2F00 /* StatusViews.swift */,
 				261E6F3253210857B9FD4CDF /* TranscriptItemView.swift */,
@@ -850,6 +853,7 @@
 				88077A1B0EB07C92F63C8541 /* SessionActivityTracker.swift in Sources */,
 				387ED393D611C61110B24836 /* SessionServicing.swift in Sources */,
 				2C5B9FE15CEA65481D2DA972 /* SessionSettingsView.swift in Sources */,
+				27CA7A5961A3FEBB67BC4B8C /* SessionStatusStack.swift in Sources */,
 				0031121B30D2FAE2CA4A217C /* SidebarView.swift in Sources */,
 				373A9A3E43875196F86C2ACB /* StatusViews.swift in Sources */,
 				3C26F78B6CF304157DF67109 /* SystemLinks.swift in Sources */,

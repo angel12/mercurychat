@@ -12,9 +12,11 @@ struct QueuePanel: View {
     @Bindable var controller: ChatController
     @State private var editing: QueuedPrompt?
 
-    private var rows: [QueuedPrompt] {
-        controller.store.queue.filter { $0.status == .queued || $0.status == .unknown }
+    static func visibleRows(_ queue: [QueuedPrompt]) -> [QueuedPrompt] {
+        queue.filter { $0.status == .queued || $0.status == .unknown }
     }
+
+    private var rows: [QueuedPrompt] { Self.visibleRows(controller.store.queue) }
 
     var body: some View {
         if !rows.isEmpty {
@@ -32,10 +34,6 @@ struct QueuePanel: View {
                         remove: { Task { await controller.removeQueued(row) } })
                 }
             }
-            .padding(10)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
             .sheet(item: $editing) { row in
                 QueueEditSheet(controller: controller, row: row)
             }
