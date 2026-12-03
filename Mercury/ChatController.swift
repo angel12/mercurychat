@@ -25,6 +25,10 @@ final class ChatController: Identifiable {
 
     let id = UUID()
     let store = TranscriptStore()
+    /// Background processes and (later) subagents/todos/goal for the
+    /// composer status stack.
+    let status: SessionStatusStore
+    @ObservationIgnored private let processMonitor: BackgroundProcessMonitor
 
     /// The composer holds text the user hasn't sent. Kept current by ChatView;
     /// a push tap for another server asks before discarding it.
@@ -173,6 +177,9 @@ final class ChatController: Identifiable {
     init(connection: HermesConnection, profile: String?) {
         self.connection = connection
         self.profile = profile
+        let status = SessionStatusStore()
+        self.status = status
+        self.processMonitor = BackgroundProcessMonitor(store: status)
     }
 
     // MARK: Lifecycle
@@ -192,6 +199,7 @@ final class ChatController: Identifiable {
     func invalidate() {
         isInvalidated = true
         beginGeneration += 1
+        processMonitor.detach()
     }
 
     func begin(_ mode: Mode) async {
@@ -459,7 +467,8 @@ final class ChatController: Identifiable {
         // The seq watermark is scoped to one runtime session: a new runtime
         // (create, or resume after a backend restart) numbers from 1 again,
         // and a kept high watermark would drop every event it emits.
-        if handle.runtimeID != runtimeID { lastSeenSeq = nil }
+        let previousRuntimeID = runtimeID
+        if handle.runtimeID != previousRuntimeID { lastSeenSeq = nil }
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
@@ -471,6 +480,16 @@ final class ChatController: Identifiable {
                     type: GatewayEvent.Kind.sessionInfo,
                     sessionID: handle.runtimeID,
                     payload: handle.raw["info"] ?? .null))
+        }
+        // A reconnect re-adopts the same runtime: just refresh. A new
+        // runtime starts a fresh list.
+        if previousRuntimeID != handle.runtimeID {
+            let runtime = handle.runtimeID
+            processMonitor.attach { [connection] in
+                try await connection.listProcesses(sessionID: runtime)
+            }
+        } else {
+            processMonitor.refresh()
         }
     }
 
@@ -736,6 +755,7 @@ final class ChatController: Identifiable {
         }
         guard let runtimeID else { return }
         guard event.sessionID == nil || event.sessionID == runtimeID else { return }
+        noteStatusTrigger(event)
         if resumeBarrierGeneration == beginGeneration {
             // A resume snapshot is still to be applied, and this event
             // postdates it: it drains right after the snapshot (#109).
@@ -1462,6 +1482,37 @@ final class ChatController: Identifiable {
         } catch {
             errorMessage = Self.describe(error)
         }
+    }
+
+    /// Events after which the session's process list may have changed.
+    private func noteStatusTrigger(_ event: GatewayEvent) {
+        switch event.type {
+        case GatewayEvent.Kind.messageComplete:
+            processMonitor.refresh()
+        case GatewayEvent.Kind.toolComplete:
+            let name = event.payload["name"]?.stringValue
+            if name == "terminal" || name == "process_manage" { processMonitor.refresh() }
+        default:
+            break
+        }
+    }
+
+    /// The chat is on screen and the app is in the foreground: the status
+    /// poll may run.
+    func setStatusActive(_ active: Bool) {
+        processMonitor.setActive(active)
+    }
+
+    /// Stop one background process, then refresh. A process that is
+    /// already gone is not an error.
+    func stopProcess(_ process: BackgroundProcessEntry) async {
+        guard let runtimeID else { return }
+        do {
+            _ = try await connection.killProcess(sessionID: runtimeID, processID: process.id)
+        } catch {
+            errorMessage = Self.describe(error)
+        }
+        processMonitor.refresh()
     }
 
     /// Take a prompt out of the queue. Its echo, when this device sent it,
