@@ -19,6 +19,9 @@ struct SessionStatusStack: View {
     @State private var expanded: Bool?
     @State private var sheetShown = false
     @State private var detail: BackgroundProcessEntry?
+    /// Process ids pushed inside the compact sheet's own stack (a second
+    /// sheet can't present from a view already presenting one).
+    @State private var sheetPath: [String] = []
 
     private var status: SessionStatusStore { controller.status }
     private var hasQueue: Bool { !QueuePanel.visibleRows(controller.store.queue).isEmpty }
@@ -48,9 +51,12 @@ struct SessionStatusStack: View {
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
             .padding(.horizontal, 10)
             .padding(.bottom, 4)
-            .sheet(isPresented: $sheetShown) {
-                NavigationStack {
+            .sheet(isPresented: $sheetShown, onDismiss: { sheetPath = [] }) {
+                NavigationStack(path: $sheetPath) {
                     ScrollView { groupList.padding() }
+                        .navigationDestination(for: String.self) { id in
+                            ProcessDetailView(controller: controller, processID: id, embedded: true)
+                        }
                         .navigationTitle("Background Tasks")
                         #if !os(macOS)
                             .navigationBarTitleDisplayMode(.inline)
@@ -106,7 +112,7 @@ struct SessionStatusStack: View {
                 ForEach(status.processes) { process in
                     ProcessRow(
                         process: process, status: status,
-                        open: { detail = process },
+                        open: { if sheetShown { sheetPath.append(process.id) } else { detail = process } },
                         stop: { Task { await controller.stopProcess(process) } })
                 }
             case .goal, .todo, .subagent:
@@ -145,7 +151,6 @@ private struct ProcessRow: View {
                 .buttonStyle(.borderless)
                 .font(.title3)
                 .help("Stop this process")
-                .accessibilityLabel("Stop")
             }
         }
         .frame(minHeight: 32)
@@ -158,6 +163,20 @@ struct ProcessGlyph: View {
     let process: BackgroundProcessEntry
 
     var body: some View {
+        glyph.accessibilityLabel(label)
+    }
+
+    private var label: String {
+        switch process.status {
+        case .running: "Running"
+        case .exited where process.completionReason == "killed": "Stopped"
+        case .exited where (process.exitCode ?? 0) == 0: "Finished"
+        case .exited: "Failed, exit \(process.exitCode ?? 0)"
+        case .unknown: "Unknown status"
+        }
+    }
+
+    @ViewBuilder private var glyph: some View {
         switch process.status {
         case .running:
             ProgressView().controlSize(.small)
@@ -211,6 +230,9 @@ struct ProcessUptime: View {
 struct ProcessDetailView: View {
     @Bindable var controller: ChatController
     let processID: String
+    /// Pushed inside an existing NavigationStack (the compact sheet): no
+    /// nested stack and no Done button.
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
 
     private var process: BackgroundProcessEntry? {
@@ -218,7 +240,24 @@ struct ProcessDetailView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        if embedded {
+            content
+        } else {
+            NavigationStack {
+                content
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { dismiss() }
+                        }
+                    }
+            }
+            #if os(macOS)
+                .frame(minWidth: 520, minHeight: 420)
+            #endif
+        }
+    }
+
+    private var content: some View {
             Group {
                 if let process {
                     VStack(alignment: .leading, spacing: 10) {
@@ -264,15 +303,6 @@ struct ProcessDetailView: View {
             #if !os(macOS)
                 .navigationBarTitleDisplayMode(.inline)
             #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        #if os(macOS)
-            .frame(minWidth: 520, minHeight: 420)
-        #endif
     }
 }
 
