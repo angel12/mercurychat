@@ -57,8 +57,10 @@ public final class SessionStatusStore {
         guard !processes.isEmpty else { return nil }
         let total = processes.count
         let running = processes.filter { $0.status == .running }.count
-        let noun = total == 1 ? "1 background task" : "\(total) background tasks"
-        return running > 0 && running < total ? "\(noun) (\(running) running)" : noun
+        let plural = total == 1 ? "task" : "tasks"
+        if running == 0 { return "\(total) finished background \(plural)" }
+        let noun = "\(total) background \(plural)"
+        return running < total ? "\(noun) (\(running) running)" : noun
     }
 
     public var needsPolling: Bool {
@@ -71,5 +73,15 @@ public final class SessionStatusStore {
         let base = TimeInterval(process.uptimeSeconds)
         guard process.status == .running else { return base }
         return base + max(0, now.timeIntervalSince(receivedAt))
+    }
+}
+
+extension BackgroundProcessEntry {
+    /// Ended on purpose (by us or another client), not a failure: the server
+    /// says "killed", or a legacy row carries no reason and exit -15/-9.
+    public var wasStopped: Bool {
+        status == .exited
+            && (completionReason == "killed"
+                || (completionReason == nil && (exitCode == -15 || exitCode == -9)))
     }
 }

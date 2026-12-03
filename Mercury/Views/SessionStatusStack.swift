@@ -32,47 +32,56 @@ struct SessionStatusStack: View {
             sizeClass == .compact
         #endif
     }
-    /// Starts expanded with ≤ 3 rows, collapsed otherwise (not persisted).
-    private var isExpanded: Bool { expanded ?? (status.processes.count <= 3) }
+    /// Starts expanded while something runs and there are ≤ 3 rows, collapsed
+    /// otherwise (not persisted).
+    private var isExpanded: Bool {
+        expanded ?? (status.needsPolling && status.processes.count <= 3)
+    }
 
     var body: some View {
-        if !status.groups.isEmpty || hasQueue {
-            VStack(alignment: .leading, spacing: 8) {
-                if isCompact {
-                    if let summary = status.summary { pill(summary) }
-                    if hasQueue { QueuePanel(controller: controller) }
-                } else {
-                    if let summary = status.summary { header(summary) }
-                    if isExpanded { groupList }
-                    if hasQueue { QueuePanel(controller: controller) }
-                }
-            }
-            .padding(10)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
-            .sheet(isPresented: $sheetShown, onDismiss: { sheetPath = [] }) {
-                NavigationStack(path: $sheetPath) {
-                    ScrollView { groupList.padding() }
-                        .navigationDestination(for: String.self) { id in
-                            ProcessDetailView(controller: controller, processID: id, embedded: true)
+        // The sheets hang off a Group outside the `if`, so a list that empties
+        // while one is open doesn't dismiss it (the detail shows "Process gone").
+        Group {
+            if !status.groups.isEmpty || hasQueue { card }
+        }
+        .sheet(isPresented: $sheetShown, onDismiss: { sheetPath = [] }) {
+            NavigationStack(path: $sheetPath) {
+                ScrollView { groupList.padding() }
+                    .navigationDestination(for: String.self) { id in
+                        ProcessDetailView(controller: controller, processID: id, embedded: true)
+                    }
+                    .navigationTitle("Background Tasks")
+                    #if !os(macOS)
+                        .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { sheetShown = false }
                         }
-                        .navigationTitle("Background Tasks")
-                        #if !os(macOS)
-                            .navigationBarTitleDisplayMode(.inline)
-                        #endif
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { sheetShown = false }
-                            }
-                        }
-                }
-                .presentationDetents([.medium, .large])
+                    }
             }
-            .sheet(item: $detail) { process in
-                ProcessDetailView(controller: controller, processID: process.id)
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $detail) { process in
+            ProcessDetailView(controller: controller, processID: process.id)
+        }
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isCompact {
+                if let summary = status.summary { pill(summary) }
+                if hasQueue { QueuePanel(controller: controller) }
+            } else {
+                if let summary = status.summary { header(summary) }
+                if isExpanded { groupList }
+                if hasQueue { QueuePanel(controller: controller) }
             }
         }
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
     }
 
     private func header(_ summary: String) -> some View {
@@ -146,7 +155,7 @@ private struct ProcessRow: View {
             .buttonStyle(.plain)
             if process.status == .running {
                 Button(role: .destructive, action: stop) {
-                    Image(systemName: "stop.circle")
+                    Label("Stop", systemImage: "stop.circle").labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
                 .font(.title3)
@@ -155,7 +164,27 @@ private struct ProcessRow: View {
         }
         .frame(minHeight: 32)
         .accessibilityElement(children: .combine)
-        .accessibilityAction(named: "Stop") { if process.status == .running { stop() } }
+        .accessibilityLabel(accessibilityDescription)
+        .accessibilityActions {
+            if process.status == .running { Button("Stop", action: stop) }
+        }
+    }
+
+    /// "<command>, running for 3 minutes, 12 seconds" / "<command>, stopped" …
+    private var accessibilityDescription: String {
+        let state: String
+        switch process.status {
+        case .running:
+            let seconds = Int(status.uptime(of: process, now: .now))
+            let spoken = Duration.seconds(seconds)
+                .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+            state = "running for \(spoken)"
+        case .exited where process.wasStopped: state = "stopped"
+        case .exited where (process.exitCode ?? 0) == 0: state = "finished"
+        case .exited: state = "failed, exit \(process.exitCode ?? 0)"
+        case .unknown: state = "unknown status"
+        }
+        return "\(process.command), \(state)"
     }
 }
 
@@ -169,7 +198,7 @@ struct ProcessGlyph: View {
     private var label: String {
         switch process.status {
         case .running: "Running"
-        case .exited where process.completionReason == "killed": "Stopped"
+        case .exited where process.wasStopped: "Stopped"
         case .exited where (process.exitCode ?? 0) == 0: "Finished"
         case .exited: "Failed, exit \(process.exitCode ?? 0)"
         case .unknown: "Unknown status"
@@ -180,7 +209,7 @@ struct ProcessGlyph: View {
         switch process.status {
         case .running:
             ProgressView().controlSize(.small)
-        case .exited where process.completionReason == "killed":
+        case .exited where process.wasStopped:
             // Stopped on purpose (by us or another client), not a failure.
             Image(systemName: "stop.circle").foregroundStyle(.secondary)
         case .exited where (process.exitCode ?? 0) == 0:
@@ -212,9 +241,11 @@ struct ProcessUptime: View {
         .foregroundStyle(.secondary)
     }
 
-    /// Exit code when there is one, else why it ended ("killed"), else how
-    /// long it ran. Session-authority rows often carry no exit code.
+    /// "stopped" for a user-stopped process, else the exit code when there is
+    /// one, else why it ended, else how long it ran. Session-authority rows
+    /// often carry no exit code.
     static func finishedLabel(_ process: BackgroundProcessEntry, status: SessionStatusStore) -> String {
+        if process.wasStopped { return "stopped" }
         if let code = process.exitCode { return "exit \(code)" }
         if let reason = process.completionReason, !reason.isEmpty { return reason }
         return format(status.uptime(of: process, now: .now))
@@ -258,51 +289,51 @@ struct ProcessDetailView: View {
     }
 
     private var content: some View {
-            Group {
-                if let process {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            ProcessGlyph(process: process)
-                            ProcessUptime(process: process, status: controller.status)
-                        }
-                        Text(process.command).font(.callout.monospaced()).textSelection(.enabled)
-                        if let cwd = process.cwd {
-                            Label(cwd, systemImage: "folder").font(.caption).foregroundStyle(.secondary)
-                        }
-                        ScrollView {
-                            Text(process.outputTail.isEmpty ? "No output yet." : process.outputTail)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                        }
-                        // Pinned to the end without animated scrollTo
-                        // (transcript-scroll gotcha).
-                        .defaultScrollAnchor(.bottom)
-                        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        Group {
+            if let process {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        ProcessGlyph(process: process)
+                        ProcessUptime(process: process, status: controller.status)
                     }
-                    .padding()
-                    .toolbar {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("Copy Output") { Clipboard.copy(process.outputTail) }
-                                .disabled(process.outputTail.isEmpty)
-                        }
-                        if process.status == .running {
-                            ToolbarItem(placement: .destructiveAction) {
-                                Button("Stop", role: .destructive) {
-                                    Task { await controller.stopProcess(process) }
-                                }
+                    Text(process.command).font(.callout.monospaced()).textSelection(.enabled)
+                    if let cwd = process.cwd {
+                        Label(cwd, systemImage: "folder").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        Text(process.outputTail.isEmpty ? "No output yet." : process.outputTail)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    // Pinned to the end without animated scrollTo
+                    // (transcript-scroll gotcha).
+                    .defaultScrollAnchor(.bottom)
+                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .padding()
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Copy Output") { Clipboard.copy(process.outputTail) }
+                            .disabled(process.outputTail.isEmpty)
+                    }
+                    if process.status == .running {
+                        ToolbarItem(placement: .destructiveAction) {
+                            Button("Stop", role: .destructive) {
+                                Task { await controller.stopProcess(process) }
                             }
                         }
                     }
-                } else {
-                    ContentUnavailableView("Process gone", systemImage: "gearshape.2")
                 }
+            } else {
+                ContentUnavailableView("Process gone", systemImage: "gearshape.2")
             }
-            .navigationTitle("Background Task")
-            #if !os(macOS)
-                .navigationBarTitleDisplayMode(.inline)
-            #endif
+        }
+        .navigationTitle("Background Task")
+        #if !os(macOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
     }
 }
 

@@ -35,8 +35,28 @@ struct SessionStatusStoreTests {
         #expect(store.summary == "1 background task")
         store.apply(processes: [proc("a", .running), proc("b", .exited)], at: .now)
         #expect(store.summary == "2 background tasks (1 running)")
-        store.apply(processes: [proc("a", .exited), proc("b", .exited)], at: .now)
+        store.apply(processes: [proc("a", .running), proc("b", .running)], at: .now)
         #expect(store.summary == "2 background tasks")
+        store.apply(processes: [proc("a", .exited)], at: .now)
+        #expect(store.summary == "1 finished background task")
+        store.apply(processes: [proc("a", .exited), proc("b", .exited)], at: .now)
+        #expect(store.summary == "2 finished background tasks")
+    }
+
+    @Test func wasStoppedCoversKilledAndLegacySignals() {
+        func entry(_ status: BackgroundProcessEntry.Status, code: Int?, reason: String?)
+            -> BackgroundProcessEntry
+        {
+            BackgroundProcessEntry(
+                id: "x", command: "x", uptimeSeconds: 0, status: status, exitCode: code,
+                completionReason: reason)
+        }
+        #expect(entry(.exited, code: nil, reason: "killed").wasStopped)
+        #expect(entry(.exited, code: -15, reason: nil).wasStopped)
+        #expect(entry(.exited, code: -9, reason: nil).wasStopped)
+        #expect(!entry(.exited, code: 1, reason: nil).wasStopped)
+        #expect(!entry(.exited, code: -15, reason: "exited").wasStopped)
+        #expect(!entry(.running, code: nil, reason: "killed").wasStopped)
     }
 
     @Test func pollingFollowsRunningRows() {
