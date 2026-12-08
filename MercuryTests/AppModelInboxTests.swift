@@ -1,0 +1,106 @@
+import Foundation
+import MercuryKit
+import Testing
+
+/// The Inbox of scheduled-job results: loaded on ready, optimistic mark
+/// with rollback, hidden on a server without it.
+@Suite("AppModel inbox", .timeLimit(.minutes(1)))
+@MainActor
+struct AppModelInboxTests {
+    final class Script: @unchecked Sendable {
+        private let lock = NSLock()
+        private var failRead = false
+        func failMarkRead() { lock.withLock { failRead = true } }
+        var readFails: Bool { lock.withLock { failRead } }
+    }
+
+    nonisolated static let page: JSONValue = .object([
+        "items": .array([
+            .object([
+                "session_id": "run-1", "job_id": "j1", "job_name": "Digest",
+                "delivered_at": 1_700_000_000, "preview": "hi", "unread": true, "running": false,
+            ]),
+            .object([
+                "session_id": "run-2", "job_id": "j1", "job_name": "Digest",
+                "delivered_at": 1_699_000_000, "preview": "old", "unread": false, "running": false,
+            ]),
+        ]),
+        "unread_count": 1,
+    ])
+
+    private func connected(
+        authority: Bool, script: Script = Script(), inboxMissing: Bool = false
+    ) async throws -> (AppModel, HermesTestServer, () -> Void) {
+        let server = try await HermesTestServer.start(
+            rpc: { method, _ in
+                switch method {
+                case "inbox.list": return Self.page
+                case "inbox.read": return .object(["unread": false])
+                case "session.list": return .object(["sessions": .array([])])
+                default: return .object([:])
+                }
+            },
+            rpcError: { method, _ in
+                if method == "inbox.list" && inboxMissing { return (-32601, "method not found") }
+                if method == "inbox.read" && script.readFails { return (-32601, "method not found") }
+                return nil
+            }
+        ) { request in
+            request.path == "/api/status"
+                ? TestHTTPResponse(200, #"{"auth_required": false}"#)
+                : TestHTTPResponse(200, #"{"messages": []}"#)
+        }
+        server.sessionAuthority = authority
+        let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
+        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
+        let model = AppModel(tokenStore: store)
+        await model.connect(endpoint: endpoint, credentials: nil)
+        try #require(await eventually { if case .ready = model.phase { return true } else { return false } })
+        return (model, server, {
+            model.disconnect()
+            server.stop()
+            try? store.deleteToken(for: endpoint)
+        })
+    }
+
+    @Test func loadsOnReady() async throws {
+        let (model, _, cleanup) = try await connected(authority: true)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        #expect(model.inbox?.items.count == 2)
+        #expect(model.inbox?.unreadCount == 1)
+    }
+
+    @Test func legacySocketHasNoInbox() async throws {
+        let (model, _, cleanup) = try await connected(authority: false)
+        defer { cleanup() }
+        await model.refreshInbox()
+        #expect(model.inbox == nil)
+        #expect(!model.inboxAvailable)
+    }
+
+    @Test func markingReadUpdatesOptimisticallyAndSendsTheCall() async throws {
+        let (model, server, cleanup) = try await connected(authority: true)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        let item = try #require(model.inbox?.items.first)
+        await model.setInboxRead(item, read: true)
+        #expect(model.inbox?.items.first?.unread == false)
+        #expect(model.inbox?.unreadCount == 0)
+        let call = try #require(server.rpcRequests.last { $0.method == "inbox.read" })
+        #expect(call.params["session_id"] == "run-1")
+        #expect(call.params["read"] == true)
+    }
+
+    @Test func aFailedMarkRollsBack() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connected(authority: true, script: script)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        script.failMarkRead()
+        let item = try #require(model.inbox?.items.first)
+        await model.setInboxRead(item, read: true)
+        #expect(model.inbox?.items.first?.unread == true)
+        #expect(model.inbox?.unreadCount == 1)
+    }
+}

@@ -26,6 +26,7 @@ struct SidebarView: View {
     enum Page: Hashable {
         case sessions
         case workspaces
+        case inbox
     }
 
     var body: some View {
@@ -36,6 +37,7 @@ struct SidebarView: View {
                         switch page {
                         case .sessions: sessionsPage
                         case .workspaces: workspacesPage
+                        case .inbox: InboxView()
                         }
                     }
                     #if os(macOS)
@@ -306,6 +308,25 @@ struct SidebarView: View {
     private var sessionsPage: some View {
         @Bindable var navigation = navigation
         return List(selection: $navigation.route) {
+            if model.inboxAvailable {
+                Section {
+                    pageButton(.inbox) {
+                        HStack {
+                            Label("Inbox", systemImage: "tray")
+                            Spacer()
+                            if let count = model.inbox?.unreadCount, count > 0 {
+                                Text("\(min(count, 99))\(count > 99 ? "+" : "")")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(.tint, in: Capsule())
+                                    .accessibilityLabel("\(count) unread")
+                            }
+                        }
+                    }
+                }
+            }
             Section {
                 Button {
                     newSession(cwd: nil)
