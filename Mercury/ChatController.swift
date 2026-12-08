@@ -620,6 +620,11 @@ final class ChatController: Identifiable {
             // died with it.
             guard handle.runtimeID == previousRuntimeID else { return false }
             adopt(handle)
+            // The session's numbering restarted under a new epoch: the
+            // watermark counts in one that no longer exists.
+            if let held = heldSessionEpoch, let current = handle.replayEpoch, current != held {
+                return false
+            }
 
             let page = try await connection.sessionEventsSince(
                 sessionID: previousRuntimeID, lastSeen: watermark, replayEpoch: heldSessionEpoch)
