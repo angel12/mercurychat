@@ -116,6 +116,9 @@ final class ChatController: Identifiable {
     /// Older-history paging state (order=latest offsets count back from the
     /// newest row).
     private var loadedOffset = 0
+    /// Opaque cursor for the next older page (v1 gateway, latest-order pages);
+    /// nil from older servers, which keeps the offset path.
+    private var olderCursor: String?
     private static let pageSize = 100
 
     /// Profile the current session was actually resumed under
@@ -140,6 +143,11 @@ final class ChatController: Identifiable {
     /// Process identity of the seq numbering, learned from `gateway.ready`.
     /// A different epoch on reconnect = gateway restart = watermark void.
     private var replayEpoch: String?
+    /// The session's own replay epoch on a canonical session authority
+    /// (resume result and frames' `replay_epoch`). When held it, not the
+    /// process epoch, is the numbering `lastSeenSeq` counts in; a change
+    /// voids the watermark. nil on a legacy backend.
+    private var sessionReplayEpoch: String?
     /// While a replay is being fetched, live events park here so the gap
     /// events apply first (seq dedupe drops any overlap on drain).
     private var replayBuffer: [GatewayEvent] = []
@@ -360,7 +368,8 @@ final class ChatController: Identifiable {
                 case .success(let page):
                     store.hydrate(page.messages)
                     loadedOffset = page.messages.count
-                    canLoadOlder = page.returned == (page.limit ?? Self.pageSize)
+                    olderCursor = page.nextCursor
+                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
                     historyError = nil
                 case .failure(let error):
                     // The session opened (resume succeeded) but persisted
@@ -368,6 +377,7 @@ final class ChatController: Identifiable {
                     // only the live turn. Keep a visible retry path — and
                     // reset paging so a retry hydrates from the top.
                     loadedOffset = 0
+                    olderCursor = nil
                     canLoadOlder = false
                     historyError =
                         "Couldn't load this session's history: \(Self.describe(error))"
@@ -416,13 +426,14 @@ final class ChatController: Identifiable {
     /// One transcript page as a Result, so callers can surface the failure
     /// instead of `try?`-swallowing it (#16).
     private static func fetchPage(
-        _ connection: HermesConnection, storedID: String, offset: Int, profile: String?
+        _ connection: HermesConnection, storedID: String, offset: Int, beforeCursor: String? = nil,
+        profile: String?
     ) async -> Result<TranscriptPage, Error> {
         do {
             return .success(
                 try await connection.rest.sessionMessages(
                     storedID: storedID, limit: pageSize, offset: offset,
-                    order: "latest", profile: profile))
+                    order: "latest", beforeCursor: beforeCursor, profile: profile))
         } catch {
             return .failure(error)
         }
@@ -445,7 +456,8 @@ final class ChatController: Identifiable {
             case .success(let page):
                 store.hydrate(page.messages)
                 loadedOffset = page.messages.count
-                canLoadOlder = page.returned == (page.limit ?? Self.pageSize)
+                olderCursor = page.nextCursor
+                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
             case .failure(let error):
                 historyError =
                     "Couldn't load this session's history: \(Self.describe(error))"
@@ -459,7 +471,11 @@ final class ChatController: Identifiable {
         // The seq watermark is scoped to one runtime session: a new runtime
         // (create, or resume after a backend restart) numbers from 1 again,
         // and a kept high watermark would drop every event it emits.
-        if handle.runtimeID != runtimeID { lastSeenSeq = nil }
+        if handle.runtimeID != runtimeID {
+            lastSeenSeq = nil
+            sessionReplayEpoch = nil
+        }
+        if let epoch = handle.replayEpoch { adoptSessionReplayEpoch(epoch) }
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
@@ -580,9 +596,12 @@ final class ChatController: Identifiable {
         guard let watermark = lastSeenSeq, let previousRuntimeID = runtimeID else {
             return false
         }
-        // No epoch from gateway.ready = nothing proves the ring still numbers
-        // the way it did when the watermark was taken (#93): unsafe, not a pass.
-        guard let knownEpoch = replayEpoch else { return false }
+        // The numbering the watermark was taken under: the session's own
+        // epoch on a canonical authority, else the process epoch from
+        // gateway.ready. Neither = nothing proves the ring still numbers the
+        // way it did when the watermark was taken (#93): unsafe, not a pass.
+        let heldSessionEpoch = sessionReplayEpoch
+        guard let knownEpoch = heldSessionEpoch ?? replayEpoch else { return false }
         beginGeneration += 1
         let generation = beginGeneration
         replayGeneration = generation
@@ -601,9 +620,14 @@ final class ChatController: Identifiable {
             // died with it.
             guard handle.runtimeID == previousRuntimeID else { return false }
             adopt(handle)
+            // The session's numbering restarted under a new epoch: the
+            // watermark counts in one that no longer exists.
+            if let held = heldSessionEpoch, let current = handle.replayEpoch, current != held {
+                return false
+            }
 
             let page = try await connection.sessionEventsSince(
-                sessionID: previousRuntimeID, lastSeen: watermark)
+                sessionID: previousRuntimeID, lastSeen: watermark, replayEpoch: heldSessionEpoch)
             guard generation == beginGeneration else { return true }
             // The batch is applied INSTEAD of a re-hydrate, so it must be
             // provably every event after the watermark (#93): not truncated
@@ -651,11 +675,21 @@ final class ChatController: Identifiable {
         }
     }
 
+    /// Hold `epoch` as the session's replay numbering; a different one than
+    /// held voids the watermark (the next frame restarts it).
+    private func adoptSessionReplayEpoch(_ epoch: String) {
+        if let held = sessionReplayEpoch, held != epoch { lastSeenSeq = nil }
+        sessionReplayEpoch = epoch
+    }
+
     /// Apply one event with seq dedupe: a frame at or below the watermark
     /// was already applied (live before the drop, or via an earlier replay).
     /// Everything that passes flows through the normal hold/batching
     /// pipeline — replayed events are ordinary events that arrived late.
     private func applyDeduped(_ event: GatewayEvent) {
+        if let epoch = event.replayEpoch, event.sessionID == runtimeID {
+            adoptSessionReplayEpoch(epoch)
+        }
         if let seq = event.seq {
             guard seq > (lastSeenSeq ?? 0) else { return }
             lastSeenSeq = seq
@@ -730,8 +764,9 @@ final class ChatController: Identifiable {
         // means the gateway restarted — its seq counters reset to 1, so a
         // kept watermark would silently drop every future event.
         if event.type == GatewayEvent.Kind.gatewayReady {
+            // A session numbered by its own epoch keeps its watermark.
             let epoch = event.payload["replay_epoch"]?.stringValue
-            if replayEpoch != nil, epoch != replayEpoch { lastSeenSeq = nil }
+            if replayEpoch != nil, epoch != replayEpoch, sessionReplayEpoch == nil { lastSeenSeq = nil }
             replayEpoch = epoch
         }
         guard let runtimeID else { return }
@@ -1238,7 +1273,15 @@ final class ChatController: Identifiable {
 
     func interrupt() async {
         guard let runtimeID else { return }
-        try? await connection.interruptSession(sessionID: runtimeID)
+        let hold = !store.visibleQueue.filter { $0.status == .queued }.isEmpty
+        try? await connection.interruptSession(sessionID: runtimeID, holdQueue: hold)
+    }
+
+    func resumeQueue() async {
+        guard let runtimeID else { return }
+        do { try await connection.resumeQueue(sessionID: runtimeID) } catch {
+            errorMessage = Self.describe(error)
+        }
     }
 
     func loadOlderMessages() async {
@@ -1251,15 +1294,17 @@ final class ChatController: Identifiable {
         isLoading = true
         defer { if generation == beginGeneration { isLoading = false } }
         let result = await Self.fetchPage(
-            connection, storedID: storedID, offset: loadedOffset,
-            profile: effectiveProfile ?? profile)
+            connection, storedID: storedID, offset: olderCursor == nil ? loadedOffset : 0,
+            beforeCursor: olderCursor, profile: effectiveProfile ?? profile)
         guard generation == beginGeneration, storedID == self.storedID else { return }
         switch result {
         case .success(let page):
             store.prependOlder(page.messages)
             loadedOffset += page.messages.count
+            olderCursor = page.nextCursor
             canLoadOlder =
-                !page.messages.isEmpty && page.returned == (page.limit ?? Self.pageSize)
+                !page.messages.isEmpty
+                && (page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize)))
             historyError = nil
         case .failure(let error):
             // Keep the retry path visible even though canLoadOlder stays
@@ -1530,5 +1575,31 @@ final class ChatController: Identifiable {
 
     private static func describe(_ error: Error) -> String {
         (error as? HermesError)?.errorDescription ?? error.localizedDescription
+    }
+}
+
+/// Button copy for approval choices, kind-aware: access and network cards
+/// use sentence case; command cards keep title case.
+enum ApprovalChoiceCopy {
+    static func accessLevel(readWrite: Bool) -> String {
+        readWrite ? "Read & write" : "Read only"
+    }
+
+    static func label(for choice: String, kind: ApprovalKind) -> String {
+        if case .command = kind {} else {
+            switch choice {
+            case "once": return "Allow"
+            case "session": return "Allow for this chat"
+            case "always": return "Always allow"
+            default: break
+            }
+        }
+        switch choice {
+        case "once": return "Allow Once"
+        case "session": return "Allow This Session"
+        case "always": return "Always Allow"
+        case "deny": return "Deny"
+        default: return choice.capitalized
+        }
     }
 }

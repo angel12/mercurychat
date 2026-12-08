@@ -1235,13 +1235,7 @@ private struct ApprovalCard: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Approval needed", systemImage: "exclamationmark.shield")
-                .font(.headline)
-            if let description = request.description, !description.isEmpty {
-                Text(description)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            ApprovalKindDetails(request: request)
             if let command = request.command {
                 commandView(command)
             }
@@ -1322,12 +1316,52 @@ private struct ApprovalCard: View {
     }
 
     private func choiceLabel(_ choice: String) -> String {
-        switch choice {
-        case "once": return "Allow Once"
-        case "session": return "Allow This Session"
-        case "always": return "Always Allow"
-        case "deny": return "Deny"
-        default: return choice.capitalized
+        ApprovalChoiceCopy.label(for: choice, kind: request.kind)
+    }
+}
+
+/// The kind-specific header, path / level / host, description and risk of an
+/// approval, shared by the chat card and the Voice sheet so both show what
+/// "Always allow" covers before it is granted. The command is left to the
+/// caller, which lays it out for its own surface.
+struct ApprovalKindDetails: View {
+    let request: ApprovalRequest
+    var headlineFont: Font = .headline
+
+    var body: some View {
+        switch request.kind {
+        case .command:
+            Label("Approval needed", systemImage: "exclamationmark.shield")
+                .font(headlineFont)
+        case .access(let path, let readWrite):
+            Label("Folder access", systemImage: "folder")
+                .font(headlineFont)
+            Text(path)
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+            Text(ApprovalChoiceCopy.accessLevel(readWrite: readWrite))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .network(let host, let label):
+            Label("Network access", systemImage: "globe")
+                .font(headlineFont)
+            Text(label ?? host)
+                .font(.callout)
+            if label != nil {
+                Text(host)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if let description = request.description, !description.isEmpty {
+            Text(description)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        if let risk = request.risk, !risk.isEmpty {
+            Text(risk)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }

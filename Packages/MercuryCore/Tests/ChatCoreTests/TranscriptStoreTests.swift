@@ -1738,6 +1738,43 @@ struct TranscriptToolDetailTests {
         #expect(!ended.isStreaming)
     }
 
+    @Test func heldQueueAndHiddenRows() {
+        let store = TranscriptStore()
+        store.apply(event("session.info", #"{"revision": 1, "queue_held": true, "pending": [{"admission_id": "a1", "sequence": 1, "status": "queued", "text": "one", "controls": []}, {"admission_id": "h1", "sequence": 2, "status": "queued", "text": "bg", "display_kind": "hidden", "controls": []}]}"#))
+        #expect(store.queue.count == 2)
+        #expect(store.visibleQueue.map(\.admissionID) == ["a1"])
+        #expect(store.queueHeld)
+        // No key: unchanged.
+        store.apply(event("session.info", #"{"running": false}"#))
+        #expect(store.queueHeld)
+        store.apply(event("session.info", #"{"queue_held": false}"#))
+        #expect(!store.queueHeld)
+    }
+
+    @Test func hiddenAdmissionCreatesNoEchoRow() {
+        let store = TranscriptStore()
+        let before = store.items.count
+        store.apply(event("session.info", #"{"pending": [{"admission_id": "h1", "sequence": 1, "status": "started", "text": "bg", "display_kind": "hidden", "controls": []}]}"#))
+        #expect(store.items.count == before)
+        #expect(store.visibleQueue.isEmpty)
+    }
+
+    @Test func pausedCompletionSealsBubbleAndKeepsRunning() {
+        let store = TranscriptStore()
+        store.appendUserMessage("hello")
+        store.apply(event("session.info", #"{"running": true}"#))
+        store.apply(event("message.start"))
+        store.apply(event("message.delta", #"{"text": "part"}"#))
+        store.apply(event("message.complete", #"{"paused": true, "status": "interrupted", "text": "partial"}"#))
+        #expect(store.running)
+        guard case .assistant(let bubble) = store.items.last else {
+            Issue.record("expected assistant bubble")
+            return
+        }
+        #expect(!bubble.isStreaming)
+        #expect(bubble.text == "part")
+    }
+
     private func user(_ store: TranscriptStore, _ id: String) -> UserMessage? {
         for item in store.items { if case .user(let m) = item, m.id == id { return m } }
         return nil
