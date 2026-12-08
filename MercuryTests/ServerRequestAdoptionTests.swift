@@ -105,13 +105,20 @@ struct ServerRequestAdoptionTests {
         let (_, server, cleanup) = try await connectedModel(GatewayScript(contract: 8))
         defer { cleanup() }
         // Two separate frames: the server_requests advertisement, and the
-        // client identity (mercury-chat, kind mobile).
-        let frames = server.rpcRequests.filter { $0.method == "client.capabilities" }.map(\.params)
-        #expect(frames.contains(["server_requests": true]))
-        let identity = try #require(frames.first { $0["client"] != nil })
+        // client identity (mercury-chat, kind mobile). The identity call is
+        // fire-and-forget after ready, so wait for it; it repeats
+        // server_requests: true so hermes v0.22.0–v0.22.4, which reset the
+        // advertisement on any call that omits the key, keep prompts on.
+        func frames() -> [JSONValue] {
+            server.rpcRequests.filter { $0.method == "client.capabilities" }.map(\.params)
+        }
+        try #require(await eventually { frames().contains { $0["client"] != nil } },
+                     "the client identity call never arrived")
+        #expect(frames().contains(["server_requests": true]))
+        let identity = try #require(frames().first { $0["client"] != nil })
         #expect(identity["client"]?["name"] == "mercury-chat")
         #expect(identity["client"]?["kind"] == "mobile")
-        #expect(identity["server_requests"] == nil)
+        #expect(identity["server_requests"] == true)
     }
 
     @Test(arguments: [(6, true), (7, false), (8, false)])
