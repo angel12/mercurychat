@@ -59,6 +59,12 @@ public final class TranscriptStore {
     /// this device's: prompts other apps queued are listed too. Always empty
     /// on the legacy wire, which has no visible queue.
     public private(set) var queue: [QueuedPrompt] = []
+    /// The queue's rows without the hidden ones (background work the chat
+    /// doesn't show as the user's prompts).
+    public var visibleQueue: [QueuedPrompt] { queue.filter { !$0.isHidden } }
+    /// The owner is holding the queue (`queue_held`): rows wait until it is
+    /// released. Unchanged by a payload without the key.
+    public private(set) var queueHeld = false
     /// This device's echoes and the admission each became (authority only).
     private var echoAdmissions: [String: String] = [:]
     /// Admissions seen waiting (`queued`) and not yet seen starting. A
@@ -738,7 +744,11 @@ public final class TranscriptStore {
             // nothing only when its row was still waiting.
             let admission = event.payload["admission_id"]?.stringValue
             let outcome = event.payload["outcome"]?.stringValue
-            if let admission, outcome == "steered" {
+            if event.isPausedCompletion {
+                // An interrupted turn its interrupter will continue: seal the
+                // bubble but leave `running` to the continuing turn.
+                sealOpenBubble()
+            } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
             } else if let admission, outcome == "cancelled",
                 waitingAdmissions.contains(admission)
@@ -1173,6 +1183,7 @@ public final class TranscriptStore {
         }
         if let value = payload["yolo"]?.boolValue { yolo = value }
         if let value = payload["approval_mode"]?.stringValue, !value.isEmpty { approvalMode = value }
+        if let held = QueuedPrompt.queueHeld(from: payload) { queueHeld = held }
         if let rows = QueuedPrompt.list(from: payload) {
             queue = rows
             for row in rows {
