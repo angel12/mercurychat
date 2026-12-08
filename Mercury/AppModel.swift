@@ -1264,7 +1264,7 @@ final class AppModel {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
                 }
-                self.startInboxPolling()
+                self.startInboxPolling(isReconnect: isReconnect)
                 // Every open chat re-binds (#112) — concurrently, so
                 // one window's resume + replay doesn't queue the
                 // rest behind it — and so does the voice conversation.
@@ -1542,8 +1542,13 @@ final class AppModel {
     }
 
     /// Refresh now, then every 60s as a backstop while connected.
-    private func startInboxPolling() {
-        guard inboxPollTask == nil else { return }
+    /// On a reconnect the loop already exists, so read now: a `cron.changed`
+    /// or `sessions.changed` fired during the outage was lost.
+    private func startInboxPolling(isReconnect: Bool) {
+        guard inboxPollTask == nil else {
+            if isReconnect { Task { await refreshInbox() } }
+            return
+        }
         let generation = connectGeneration
         inboxPollTask = Task {
             while !Task.isCancelled, generation == connectGeneration {

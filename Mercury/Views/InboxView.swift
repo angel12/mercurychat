@@ -61,6 +61,7 @@ struct InboxView: View {
             }
         }
         .contentShape(Rectangle())
+        .accessibilityValue(item.unread ? "Unread" : "")
     }
 
     private func readToggle(_ item: InboxItem) -> some View {

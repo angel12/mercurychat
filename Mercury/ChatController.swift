@@ -1577,3 +1577,29 @@ final class ChatController: Identifiable {
         (error as? HermesError)?.errorDescription ?? error.localizedDescription
     }
 }
+
+/// Button copy for approval choices, kind-aware: access and network cards
+/// use sentence case; command cards keep title case.
+enum ApprovalChoiceCopy {
+    static func accessLevel(readWrite: Bool) -> String {
+        readWrite ? "Read & write" : "Read only"
+    }
+
+    static func label(for choice: String, kind: ApprovalKind) -> String {
+        if case .command = kind {} else {
+            switch choice {
+            case "once": return "Allow"
+            case "session": return "Allow for this chat"
+            case "always": return "Always allow"
+            default: break
+            }
+        }
+        switch choice {
+        case "once": return "Allow Once"
+        case "session": return "Allow This Session"
+        case "always": return "Always Allow"
+        case "deny": return "Deny"
+        default: return choice.capitalized
+        }
+    }
+}

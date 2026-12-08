@@ -122,4 +122,43 @@ struct AppModelInboxTests {
         await write.value
         #expect(model.inbox?.items.first?.unread == false)
     }
+
+    /// The poll loop survives a reconnect, so a reconnect must read the
+    /// Inbox itself: events fired during the outage were lost.
+    @Test func reconnectRefreshesTheInboxAtOnce() async throws {
+        let (model, server, cleanup) = try await connected(authority: true)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        func lists() -> Int { server.rpcRequests.filter { $0.method == "inbox.list" }.count }
+        let before = lists()
+        server.dropSockets()
+        // The 60s poll tick can't explain a read inside this window.
+        #expect(await eventually { lists() > before })
+    }
+}
+
+/// The Voice sheet and the chat card share this copy, so the two surfaces
+/// can't drift on what "Always allow" is called for each approval kind.
+@Suite("Approval choice copy")
+struct ApprovalChoiceCopyTests {
+    @Test func accessAndNetworkUseSentenceCase() {
+        let access = ApprovalKind.access(path: "~/Docs", readWrite: true)
+        let network = ApprovalKind.network(host: "example.com", label: nil)
+        for kind in [access, network] {
+            #expect(ApprovalChoiceCopy.label(for: "once", kind: kind) == "Allow")
+            #expect(ApprovalChoiceCopy.label(for: "session", kind: kind) == "Allow for this chat")
+            #expect(ApprovalChoiceCopy.label(for: "always", kind: kind) == "Always allow")
+            #expect(ApprovalChoiceCopy.label(for: "deny", kind: kind) == "Deny")
+        }
+    }
+
+    @Test func commandKeepsTitleCase() {
+        #expect(ApprovalChoiceCopy.label(for: "once", kind: .command) == "Allow Once")
+        #expect(ApprovalChoiceCopy.label(for: "always", kind: .command) == "Always Allow")
+    }
+
+    @Test func accessLevelNamesWhatIsGranted() {
+        #expect(ApprovalChoiceCopy.accessLevel(readWrite: true) == "Read & write")
+        #expect(ApprovalChoiceCopy.accessLevel(readWrite: false) == "Read only")
+    }
 }
