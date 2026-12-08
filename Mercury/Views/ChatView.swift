@@ -1235,11 +1235,38 @@ private struct ApprovalCard: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Approval needed", systemImage: "exclamationmark.shield")
-                .font(.headline)
+            switch request.kind {
+            case .command:
+                Label("Approval needed", systemImage: "exclamationmark.shield")
+                    .font(.headline)
+            case .access(let path, let readWrite):
+                Label("Folder access", systemImage: "folder")
+                    .font(.headline)
+                Text(path)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                Text(readWrite ? "Read & write" : "Read only")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .network(let host, let label):
+                Label("Network access", systemImage: "globe")
+                    .font(.headline)
+                Text(label ?? host)
+                    .font(.callout)
+                if label != nil {
+                    Text(host)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let description = request.description, !description.isEmpty {
                 Text(description)
                     .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let risk = request.risk, !risk.isEmpty {
+                Text(risk)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             if let command = request.command {
@@ -1322,6 +1349,14 @@ private struct ApprovalCard: View {
     }
 
     private func choiceLabel(_ choice: String) -> String {
+        if case .command = request.kind {} else {
+            switch choice {
+            case "once": return "Allow"
+            case "session": return "Allow for this chat"
+            case "always": return "Always allow"
+            default: break
+            }
+        }
         switch choice {
         case "once": return "Allow Once"
         case "session": return "Allow This Session"
