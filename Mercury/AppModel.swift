@@ -746,7 +746,11 @@ final class AppModel {
         // when `gateway.ready` says `session_authority: true`.
         let connection = HermesConnection(
             endpoint: endpoint, authenticator: authenticator, serverRequestPolicy: .chat,
-            adoptsSessionAuthority: true)
+            adoptsSessionAuthority: true,
+            clientIdentity: ClientIdentity(
+                name: "mercury-chat",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+                    as? String))
         self.connection = connection
         startUpdatePump(connection, credentialsToSave: credentials)
         startPathMonitor()
