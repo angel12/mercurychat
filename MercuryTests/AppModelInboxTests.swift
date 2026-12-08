@@ -29,7 +29,8 @@ struct AppModelInboxTests {
     ])
 
     private func connected(
-        authority: Bool, script: Script = Script(), inboxMissing: Bool = false
+        authority: Bool, script: Script = Script(), inboxMissing: Bool = false,
+        readGate: TestReplyGate? = nil
     ) async throws -> (AppModel, HermesTestServer, () -> Void) {
         let server = try await HermesTestServer.start(
             rpc: { method, _ in
@@ -44,7 +45,8 @@ struct AppModelInboxTests {
                 if method == "inbox.list" && inboxMissing { return (-32601, "method not found") }
                 if method == "inbox.read" && script.readFails { return (-32601, "method not found") }
                 return nil
-            }
+            },
+            rpcHold: { method, _ in method == "inbox.read" ? readGate : nil }
         ) { request in
             request.path == "/api/status"
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
@@ -102,5 +104,22 @@ struct AppModelInboxTests {
         await model.setInboxRead(item, read: true)
         #expect(model.inbox?.items.first?.unread == true)
         #expect(model.inbox?.unreadCount == 1)
+    }
+
+    /// A refresh landing while the write is out must not flip the row back.
+    @Test func aRefreshMidWriteKeepsTheOptimisticState() async throws {
+        let gate = TestReplyGate()
+        let (model, _, cleanup) = try await connected(authority: true, readGate: gate)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        let item = try #require(model.inbox?.items.first)
+        let write = Task { await model.setInboxRead(item, read: true) }
+        try #require(await eventually { model.inbox?.items.first?.unread == false })
+        await model.refreshInbox()  // server still says unread
+        #expect(model.inbox?.items.first?.unread == false)
+        #expect(model.inbox?.unreadCount == 0)
+        gate.open()
+        await write.value
+        #expect(model.inbox?.items.first?.unread == false)
     }
 }

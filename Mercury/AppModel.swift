@@ -132,6 +132,8 @@ final class AppModel {
     /// (legacy socket / not loaded yet), which hides the sidebar row.
     private(set) var inbox: InboxPage?
     var inboxAvailable: Bool { inbox != nil }
+    /// Optimistic read flips awaiting the server, id -> the `unread` we showed.
+    private var inboxPendingUnread: [String: Bool] = [:]
     private var inboxTrailingRefresh: Task<Void, Never>?
     private var inboxPollTask: Task<Void, Never>?
 
@@ -961,6 +963,7 @@ final class AppModel {
         selectedProfile = nil
         stopInboxPolling()
         inbox = nil
+        inboxPendingUnread = [:]
         push.resetConnection()
         contractNotice = nil
         contractChecked = false
@@ -1489,7 +1492,9 @@ final class AppModel {
         // the sessions page shows its loading state, then refresh everything.
         recentSessions = []
         projectTree = nil
-        inbox = nil  // another profile's inbox must not show under this one
+        inboxPendingUnread = [:]
+        // Keep the old page until the new profile's list answers (a nil
+        // answer clears it); refreshInbox drops reads for a stale profile.
         Task { await refreshInbox() }
         await refreshProjects()
     }
@@ -1510,7 +1515,18 @@ final class AppModel {
         }
         // Dropped if the server or profile changed while the read was out.
         guard generation == connectGeneration, profile == selectedProfile else { return }
-        inbox = page
+        inbox = page.map(applyingPendingInbox)
+    }
+
+    /// A refresh that lands mid-write must not undo the optimistic flip.
+    private func applyingPendingInbox(_ page: InboxPage) -> InboxPage {
+        guard !inboxPendingUnread.isEmpty else { return page }
+        var page = page
+        for i in page.items.indices {
+            if let unread = inboxPendingUnread[page.items[i].id] { page.items[i].unread = unread }
+        }
+        page.unreadCount = page.items.filter(\.unread).count
+        return page
     }
 
     /// Coalesce bursts of `sessions.changed` / `cron.changed` into one read.
@@ -1547,28 +1563,32 @@ final class AppModel {
     /// Optimistically flip an item's read state, then tell the server; roll
     /// back if the call fails (including a server without `inbox.mark_read`).
     func setInboxRead(_ item: InboxItem, read: Bool) async {
-        guard let connection, let before = inbox,
-            let index = before.items.firstIndex(where: { $0.id == item.id }),
-            before.items[index].unread == read
+        guard let connection, var page = inbox,
+            let index = page.items.firstIndex(where: { $0.id == item.id }),
+            page.items[index].unread == read
         else { return }
-        var page = before
+        let id = item.id
+        let before = page.items[index].unread
         page.items[index].unread = !read
-        page.unreadCount = max(0, before.unreadCount + (read ? -1 : 1))
+        page.unreadCount = page.items.filter(\.unread).count
         inbox = page
+        inboxPendingUnread[id] = !read
         let generation = connectGeneration
         let profile = selectedProfile
+        let settled: Bool
         do {
-            _ = try await connection.markInboxRead(
+            settled = try await connection.markInboxRead(
                 sessionID: item.sessionID, read: read, profile: profile)
         } catch {
-            guard generation == connectGeneration, profile == selectedProfile,
-                var current = inbox,
-                let i = current.items.firstIndex(where: { $0.id == item.id })
-            else { return }
-            current.items[i].unread = before.items[index].unread
-            current.unreadCount = before.unreadCount
-            inbox = current
+            settled = before  // roll back this item only
         }
+        guard generation == connectGeneration, profile == selectedProfile else { return }
+        inboxPendingUnread[id] = nil
+        guard var current = inbox, let i = current.items.firstIndex(where: { $0.id == id })
+        else { return }
+        current.items[i].unread = settled
+        current.unreadCount = current.items.filter(\.unread).count
+        inbox = current
     }
 
     // MARK: Bot Mode roster

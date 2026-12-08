@@ -104,8 +104,14 @@ struct ServerRequestAdoptionTests {
     @Test func eachSocketAdvertisesServerRequests() async throws {
         let (_, server, cleanup) = try await connectedModel(GatewayScript(contract: 8))
         defer { cleanup() }
-        let advert = try #require(last("client.capabilities", in: server))
-        #expect(advert == ["server_requests": true])
+        // Two separate frames: the server_requests advertisement, and the
+        // client identity (mercury-chat, kind mobile).
+        let frames = server.rpcRequests.filter { $0.method == "client.capabilities" }.map(\.params)
+        #expect(frames.contains(["server_requests": true]))
+        let identity = try #require(frames.first { $0["client"] != nil })
+        #expect(identity["client"]?["name"] == "mercury-chat")
+        #expect(identity["client"]?["kind"] == "mobile")
+        #expect(identity["server_requests"] == nil)
     }
 
     @Test(arguments: [(6, true), (7, false), (8, false)])
