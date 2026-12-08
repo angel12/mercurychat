@@ -1238,7 +1238,15 @@ final class ChatController: Identifiable {
 
     func interrupt() async {
         guard let runtimeID else { return }
-        try? await connection.interruptSession(sessionID: runtimeID)
+        let hold = !store.visibleQueue.filter { $0.status == .queued }.isEmpty
+        try? await connection.interruptSession(sessionID: runtimeID, holdQueue: hold)
+    }
+
+    func resumeQueue() async {
+        guard let runtimeID else { return }
+        do { try await connection.resumeQueue(sessionID: runtimeID) } catch {
+            errorMessage = Self.describe(error)
+        }
     }
 
     func loadOlderMessages() async {

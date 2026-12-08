@@ -13,15 +13,30 @@ struct QueuePanel: View {
     @State private var editing: QueuedPrompt?
 
     private var rows: [QueuedPrompt] {
-        controller.store.queue.filter { $0.status == .queued || $0.status == .unknown }
+        controller.store.visibleQueue.filter { $0.status == .queued || $0.status == .unknown }
     }
 
     var body: some View {
-        if !rows.isEmpty {
+        if !rows.isEmpty || controller.store.queueHeld {
             VStack(alignment: .leading, spacing: 6) {
-                Label(rows.count == 1 ? "1 queued" : "\(rows.count) queued", systemImage: "tray.full")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    if controller.store.queueHeld {
+                        Label("Paused · \(rows.count) queued", systemImage: "pause.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Resume") { Task { await controller.resumeQueue() } }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    } else {
+                        Label(
+                            rows.count == 1 ? "1 queued" : "\(rows.count) queued",
+                            systemImage: "tray.full"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(rows) { row in
                     QueueRow(
                         row: row,
