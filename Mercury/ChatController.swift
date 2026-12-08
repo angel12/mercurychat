@@ -116,6 +116,9 @@ final class ChatController: Identifiable {
     /// Older-history paging state (order=latest offsets count back from the
     /// newest row).
     private var loadedOffset = 0
+    /// Opaque cursor for the next older page (v1 gateway, latest-order pages);
+    /// nil from older servers, which keeps the offset path.
+    private var olderCursor: String?
     private static let pageSize = 100
 
     /// Profile the current session was actually resumed under
@@ -360,7 +363,8 @@ final class ChatController: Identifiable {
                 case .success(let page):
                     store.hydrate(page.messages)
                     loadedOffset = page.messages.count
-                    canLoadOlder = page.returned == (page.limit ?? Self.pageSize)
+                    olderCursor = page.nextCursor
+                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
                     historyError = nil
                 case .failure(let error):
                     // The session opened (resume succeeded) but persisted
@@ -368,6 +372,7 @@ final class ChatController: Identifiable {
                     // only the live turn. Keep a visible retry path — and
                     // reset paging so a retry hydrates from the top.
                     loadedOffset = 0
+                    olderCursor = nil
                     canLoadOlder = false
                     historyError =
                         "Couldn't load this session's history: \(Self.describe(error))"
@@ -416,13 +421,14 @@ final class ChatController: Identifiable {
     /// One transcript page as a Result, so callers can surface the failure
     /// instead of `try?`-swallowing it (#16).
     private static func fetchPage(
-        _ connection: HermesConnection, storedID: String, offset: Int, profile: String?
+        _ connection: HermesConnection, storedID: String, offset: Int, beforeCursor: String? = nil,
+        profile: String?
     ) async -> Result<TranscriptPage, Error> {
         do {
             return .success(
                 try await connection.rest.sessionMessages(
                     storedID: storedID, limit: pageSize, offset: offset,
-                    order: "latest", profile: profile))
+                    order: "latest", beforeCursor: beforeCursor, profile: profile))
         } catch {
             return .failure(error)
         }
@@ -445,7 +451,8 @@ final class ChatController: Identifiable {
             case .success(let page):
                 store.hydrate(page.messages)
                 loadedOffset = page.messages.count
-                canLoadOlder = page.returned == (page.limit ?? Self.pageSize)
+                olderCursor = page.nextCursor
+                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
             case .failure(let error):
                 historyError =
                     "Couldn't load this session's history: \(Self.describe(error))"
@@ -1259,15 +1266,17 @@ final class ChatController: Identifiable {
         isLoading = true
         defer { if generation == beginGeneration { isLoading = false } }
         let result = await Self.fetchPage(
-            connection, storedID: storedID, offset: loadedOffset,
-            profile: effectiveProfile ?? profile)
+            connection, storedID: storedID, offset: olderCursor == nil ? loadedOffset : 0,
+            beforeCursor: olderCursor, profile: effectiveProfile ?? profile)
         guard generation == beginGeneration, storedID == self.storedID else { return }
         switch result {
         case .success(let page):
             store.prependOlder(page.messages)
             loadedOffset += page.messages.count
+            olderCursor = page.nextCursor
             canLoadOlder =
-                !page.messages.isEmpty && page.returned == (page.limit ?? Self.pageSize)
+                !page.messages.isEmpty
+                && (page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize)))
             historyError = nil
         case .failure(let error):
             // Keep the retry path visible even though canLoadOlder stays
