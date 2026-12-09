@@ -13,6 +13,8 @@ final class AppModel {
     // MARK: Connection
 
     private(set) var connection: HermesConnection?
+    /// Which canonical-only session tools this connection offers.
+    let sessionTools = SessionToolSupport()
     private(set) var phase: HermesConnection.Phase = .stopped {
         didSet {
             if case .ready = phase {
@@ -279,6 +281,8 @@ final class AppModel {
         controller.onSessionActivity = { [weak self] storedID, profile in
             self?.claimPushSession(storedID: storedID, profile: profile)
         }
+        controller.sessionTools = sessionTools
+        controller.forkPointLookup = { [weak self] storedID in self?.forkPoint(for: storedID) }
         openChats.append(controller)
         return controller
     }
@@ -947,6 +951,7 @@ final class AppModel {
             Task { await connection.stop() }
         }
         phase = .stopped
+        sessionTools.connectionStopped()
         for window in liveWindows { window.route = nil }
         // Invalidate, don't just drop: ChatView's `.task` may still be on
         // its way to begin(), which must become a no-op rather than dial
@@ -1206,6 +1211,74 @@ final class AppModel {
         }
     }
 
+    // MARK: Branching
+
+    /// Every session row the lists hold: recents, then workspace previews.
+    var knownSessionRows: [SessionSummary] {
+        var seen = Set<String>()
+        let previews = projectTree?.projects.flatMap(\.previewSessions) ?? []
+        return (recentSessions + previews).filter { seen.insert($0.storedID).inserted }
+    }
+
+    /// The listed row for `storedID`, else a bare summary that opens it.
+    func sessionSummary(for storedID: String, profile: String?) -> SessionSummary? {
+        if let known = knownSessionRows.first(where: { $0.storedID == storedID }) { return known }
+        var fields: [String: JSONValue] = ["session_id": .string(storedID)]
+        if let profile { fields["profile"] = .string(profile) }
+        return SessionSummary(json: .object(fields))
+    }
+
+    /// The fork point of a listed branch (the transcript's fork marker).
+    func forkPoint(for storedID: String) -> ForkPoint? {
+        SessionBranchTree.forkPoint(for: storedID, in: knownSessionRows)
+    }
+
+    /// The chats with a branch in flight (branch plus list refresh). A
+    /// second Branch or Retry for one of them is ignored, so a double tap
+    /// doesn't make two server branches (the kit coalesces too).
+    private(set) var branchesInFlight: Set<String> = []
+
+    /// Branch a chat: the canonical branch, then a list refresh so the
+    /// branch shows nested under its parent. A branch of the window's open
+    /// chat replaces it (the route changes; RootView keys the chat view by
+    /// stored id); one from another row only lists.
+    func branch(_ request: BranchRequest, in navigation: WindowNavigation) async -> BranchOutcome {
+        guard let connection else {
+            return .failed(HermesError.notConnected.errorDescription ?? "Not connected.")
+        }
+        guard branchesInFlight.insert(request.sessionID).inserted else { return .ignored }
+        defer { branchesInFlight.remove(request.sessionID) }
+        let startRoute = navigation.route
+        let result: BranchResult
+        do {
+            result = try await connection.branchSession(
+                sessionID: request.sessionID, throughRowID: request.throughRowID,
+                profile: request.profile)
+        } catch {
+            let hermes = error as? HermesError
+            if hermes?.isMethodNotFound == true { sessionTools.noteMissing(.branch) }
+            return .failed(hermes?.errorDescription ?? error.localizedDescription)
+        }
+        await refreshProjects()
+        guard request.replacesOpenChat else { return .listed(result.branchedSessionID) }
+        // A slow branch must not yank the window to the new chat after the
+        // user has moved on: navigate only from the chat it started from.
+        guard Self.sameDestination(navigation.route, startRoute) else {
+            return .listed(result.branchedSessionID)
+        }
+        if let child = sessionSummary(for: result.branchedSessionID, profile: request.profile) {
+            navigation.route = .session(child)
+        }
+        return .opened(result.branchedSessionID)
+    }
+
+    /// The same destination: one stored session (its summary may have been
+    /// refreshed meanwhile), else an equal route.
+    private static func sameDestination(_ a: Route?, _ b: Route?) -> Bool {
+        if case .session(let x)? = a, case .session(let y)? = b { return x.storedID == y.storedID }
+        return a == b
+    }
+
     private func startUpdatePump(
         _ connection: HermesConnection, credentialsToSave: ServerCredentials?
     ) {
@@ -1264,6 +1337,9 @@ final class AppModel {
                         endpoint: endpoint, credentials: live ?? credentials)
                     pendingSave = nil
                 }
+                let isAuthority = await connection.isSessionAuthority
+                guard generation == self.connectGeneration else { return false }
+                self.sessionTools.connectionReady(isAuthority: isAuthority, isReconnect: isReconnect)
                 if !isReconnect {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
@@ -1445,6 +1521,7 @@ final class AppModel {
             projectTree = tree
             recentSessions = recents
             browseError = nil
+            for chat in openChats { chat.refreshForkPoint() }
         } catch let error as HermesError {
             if case .rpcError(HermesError.RPCCode.methodNotFound, _, _) = error {
                 // Older backend without projects.* — degrade to grouping the
@@ -2023,6 +2100,31 @@ final class AppModel {
             await switchServer(for: route)
         }
     }
+}
+
+/// One branch to make (Desktop "Branch in new chat"): of a whole chat when
+/// `throughRowID` is nil. `replacesOpenChat` when the request came from the
+/// window's open chat; the branch then opens in its place.
+struct BranchRequest: Equatable, Sendable {
+    var sessionID: String
+    var throughRowID: Int?
+    var profile: String?
+    var replacesOpenChat: Bool
+}
+
+enum BranchOutcome: Equatable {
+    case opened(String)
+    case listed(String)
+    case failed(String)
+    /// A branch of the same chat was already running; nothing was sent.
+    case ignored
+}
+
+/// A failed branch, for the Retry / Cancel alert.
+struct BranchFailure: Identifiable {
+    let id = UUID()
+    var request: BranchRequest
+    var message: String
 }
 
 /// One window's navigation (#112): which route its detail pane shows. Owned

@@ -75,6 +75,37 @@ public final class TranscriptStore {
     /// Durable id observed in `session.info.stored_session_id` (re-anchor).
     public private(set) var storedSessionID: String?
 
+    /// This branch's fork point and where its divider draws (ForkMarker).
+    /// Derived, not an item: it never joins the work log or `items`.
+    public private(set) var forkPoint: ForkPoint?
+    public private(set) var forkMarkerPlacement: ForkMarkerPlacement?
+    private var hasOlderHistory = false
+
+    public func setForkPoint(_ point: ForkPoint?) {
+        guard point != forkPoint else { return }
+        forkPoint = point
+        recomputeForkMarker()
+    }
+
+    /// Older transcript pages remain (`ChatController.canLoadOlder`).
+    public func setHasOlderHistory(_ value: Bool) {
+        guard value != hasOlderHistory else { return }
+        hasOlderHistory = value
+        recomputeForkMarker()
+    }
+
+    /// Held while a turn runs: the transcript is a UICollectionView-backed
+    /// List, and inserting, moving or removing a row mid-list while it pins
+    /// to the bottom trips its scroll-target assertion. The last applied
+    /// placement stays; `setRunning(false)` applies the current one once.
+    private func recomputeForkMarker() {
+        guard !running else { return }
+        let placement = forkPoint.flatMap {
+            ForkMarker.placement(in: items, boundary: $0.afterRowID, hasOlderHistory: hasOlderHistory)
+        }
+        if placement != forkMarkerPlacement { forkMarkerPlacement = placement }
+    }
+
     /// Latest usage snapshot. The server's counters (on `message.complete`
     /// AND the mid-turn `session.usage` ticks) are session-cumulative, so
     /// each snapshot REPLACES the last — summing them double-counts.
@@ -216,6 +247,7 @@ public final class TranscriptStore {
         // order — the PDF fallback pass below finds a row by TEXT, prefers one
         // whose count is not 1, and checks its count-key is still unclaimed.
         var hydratedUserRows: [(text: String, key: String, count: Int)] = []
+        var hydratedUserKeyByRowID: [Int: String] = [:]
         let hydratedTexts = Set(hydrated.compactMap { item -> String? in
             switch item {
             case .user(let m):
@@ -223,6 +255,7 @@ public final class TranscriptStore {
                 let key = "u:" + m.text + "#\(m.attachments.count)"
                 hydratedUserKeys[key, default: 0] += 1
                 hydratedUserRows.append((m.text, key, m.attachments.count))
+                if let rowID = m.rowID { hydratedUserKeyByRowID[rowID] = key }
                 return nil
             case .assistant(let m): return "a:" + m.text
             default: return nil
@@ -281,12 +314,26 @@ public final class TranscriptStore {
             }
         }
         var droppedUserIndices: Set<Int> = []
+        // An echo stamped from `persisted_turn` IS its row: it claims that
+        // row's key first, one-to-one, so the key can't be spent on a
+        // different same-text echo (#89).
+        for (index, item) in liveSuffix.enumerated() {
+            guard case .user(let m) = item, let rowID = m.rowID, knownRowIDs.contains(rowID)
+            else { continue }
+            droppedUserIndices.insert(index)
+            if let key = hydratedUserKeyByRowID[rowID], let remaining = hydratedUserKeys[key],
+                remaining > 0
+            {
+                hydratedUserKeys[key] = remaining - 1
+            }
+        }
         // Within one rank, consumption stays oldest-first. `.pdf`-carrying
         // echoes sit these passes out — their count key is meaningless and
         // matching on it only ever robs a sibling (see above).
         for rank in 0...2 {
             for (index, item) in liveSuffix.enumerated() {
-                guard case .user(let m) = item, hydrationClaimRank(m.sendState) == rank,
+                guard !droppedUserIndices.contains(index),
+                    case .user(let m) = item, hydrationClaimRank(m.sendState) == rank,
                     !m.attachments.contains(where: { $0.kind == .pdf })
                 else { continue }
                 let key = "u:" + m.text + "#\(m.attachments.count)"
@@ -344,6 +391,8 @@ public final class TranscriptStore {
                 return nil
             })
         let survivors = liveSuffix.enumerated().filter { index, item in
+            // A stamped live item whose row is on this page is that row.
+            if let rowID = item.rowID, knownRowIDs.contains(rowID) { return false }
             switch item {
             case .user:
                 return !droppedUserIndices.contains(index)
@@ -379,6 +428,7 @@ public final class TranscriptStore {
         hydratedCount = hydrated.count
         reindexAfterMutation()
         recomputeWorkFolds()
+        recomputeForkMarker()
     }
 
     /// Prepend an older transcript page (scrollback paging).
@@ -395,6 +445,7 @@ public final class TranscriptStore {
         hydratedCount += older.count
         reindexAfterMutation()
         recomputeWorkFolds()
+        recomputeForkMarker()
     }
 
     /// Backend-authored notices (Desktop `hydration.ts` NOTICE_DISPLAY_KINDS):
@@ -657,6 +708,7 @@ public final class TranscriptStore {
         running = flag
         if !flag {
             finishTurn(endedLive: wasRunning)
+            recomputeForkMarker()
         } else if !wasRunning {
             recomputeWorkFolds()
         }
@@ -830,6 +882,8 @@ public final class TranscriptStore {
         echoAdmissions[echoID] = nil
         items.removeAll { $0.id == echoID }
         recomputeWorkFolds()
+        // The marker may have been anchored after this echo.
+        recomputeForkMarker()
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other
@@ -1025,6 +1079,7 @@ public final class TranscriptStore {
                 // An interrupted turn its interrupter will continue: seal the
                 // bubble but leave `running` to the continuing turn.
                 sealOpenBubble()
+                stampPersistedTurn(event.persistedTurn)
             } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
             } else if let admission, outcome == "cancelled",
@@ -1033,6 +1088,7 @@ public final class TranscriptStore {
                 retireCancelledAdmission(admission)
             } else {
                 completeTurnMessage(event.payload)
+                stampPersistedTurn(event.persistedTurn)
             }
 
         case GatewayEvent.Kind.toolGenerating:
@@ -1329,6 +1385,67 @@ public final class TranscriptStore {
         if let tick = UsageTick(usage: payload["usage"]) { applyUsageTick(tick) }
     }
 
+    /// `persisted_turn` on `message.complete`: stamp the newest turn's echo
+    /// (`user_row_id`) and final reply (`final_assistant_row_id`, its newest
+    /// assistant item with content), so a reply that just finished can be
+    /// branched from before any re-hydrate. An item that already has a row
+    /// id keeps it. Stamped ids are NOT marked known: the hydrated row must
+    /// still count as new (#89), and the stamped echo claims it by id in
+    /// `hydrate`.
+    ///
+    /// The echo is found by turn identity, not position: a turn a queued
+    /// prompt started is keyed by that prompt (whose echo sits in the
+    /// previous segment), and any other turn's echo is its segment's lead.
+    /// A prompt queued during the turn is the segment's first user item but
+    /// NOT its echo: stamping it dropped the still-waiting prompt on
+    /// re-hydrate. No qualifying echo (a backend-started turn) → no stamp.
+    private func stampPersistedTurn(_ turn: PersistedTurn?) {
+        let boundaries = currentBoundaries()
+        guard let turn, turn.userRowID != nil || turn.finalAssistantRowID != nil,
+            let segment = WorkLog.segments(of: items, boundaries).last
+        else { return }
+        if let userRowID = turn.userRowID,
+            let index = turnEchoIndex(segment, boundaries),
+            case .user(var echo) = items[index], echo.rowID == nil
+        {
+            echo.rowID = userRowID
+            items[index] = .user(echo)
+        }
+        if let replyRowID = turn.finalAssistantRowID,
+            let index = segment.range.last(where: { index in
+                if case .assistant(let reply) = items[index] {
+                    return !reply.text.isEmpty || !reply.reasoning.isEmpty
+                }
+                return false
+            }),
+            case .assistant(var reply) = items[index], reply.rowID == nil
+        {
+            reply.rowID = replyRowID
+            items[index] = .assistant(reply)
+        }
+        recomputeForkMarker()
+    }
+
+    /// The user item that started `segment`'s turn, if it has one that can
+    /// be stamped: never a queued or failed echo, and a deferred echo only
+    /// as the queued prompt that started this very turn.
+    private func turnEchoIndex(_ segment: WorkLog.Segment, _ boundaries: TurnBoundaries) -> Int? {
+        let stampable = { (message: UserMessage) in
+            message.sendState != .queued && message.sendState != .failed
+        }
+        if Set(boundaries.anchors.values).contains(segment.key) {
+            guard let index = items.firstIndex(where: { $0.id == segment.key }),
+                case .user(let echo) = items[index], stampable(echo)
+            else { return nil }
+            return index
+        }
+        let lead = segment.range.lowerBound
+        guard case .user(let echo) = items[lead], stampable(echo),
+            !boundaries.deferred.contains(echo.id)
+        else { return nil }
+        return lead
+    }
+
     // MARK: Tool rows
 
     /// Human-readable text for a tool `args` / `result` field. Non-verbose
@@ -1460,6 +1577,15 @@ public final class TranscriptStore {
     }
 
     // MARK: session.info
+
+    /// A fallback title for a chat whose resume carried none (a fresh
+    /// branch's info is lazy): the resume handle's or the listed row's.
+    /// Never replaces a title already set; a later `session.info` or
+    /// `session.title` still wins.
+    public func seedTitle(_ candidate: String?) {
+        guard title == nil, let candidate, !candidate.isEmpty else { return }
+        title = candidate
+    }
 
     private func applySessionInfo(_ payload: JSONValue) {
         // Ignore lazy placeholders (no real state yet).

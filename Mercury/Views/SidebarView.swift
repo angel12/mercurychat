@@ -17,6 +17,7 @@ struct SidebarView: View {
     @State private var renameTarget: SessionSummary?
     @State private var renameText = ""
     @State private var deleteTarget: SessionSummary?
+    @State private var branchFailure: BranchFailure?
     @State private var botSearch = ""
     @State private var showHiddenBots = false
     @State private var newBotShown = false
@@ -34,13 +35,17 @@ struct SidebarView: View {
         NavigationStack(path: $path) {
             rootPage
                 .navigationDestination(for: Page.self) { page in
-                    Group {
+                    // The row menus' prompts present from the pushed page:
+                    // on iPhone the collapsed split view nests this stack in
+                    // the sidebar column, and a prompt hung on the stack
+                    // itself never shows over a pushed page.
+                    sessionRowPrompts(Group {
                         switch page {
                         case .sessions: sessionsPage
                         case .workspaces: workspacesPage
                         case .inbox: InboxView()
                         }
-                    }
+                    })
                     #if os(macOS)
                         // macOS 26: the system back button of a stack in a
                         // split view's sidebar column sets the pushed page's
@@ -59,29 +64,6 @@ struct SidebarView: View {
                         }
                     #endif
                 }
-        }
-        .alert("Rename Session", isPresented: renameAlertShown) {
-            TextField("Title", text: $renameText)
-            Button("Rename") {
-                if let target = renameTarget {
-                    Task { await model.renameSession(target, to: renameText) }
-                }
-                renameTarget = nil
-            }
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-        }
-        .confirmationDialog(
-            "Delete \"\(deleteTarget?.title ?? "this session")\"? This removes its transcript from the server.",
-            isPresented: deleteDialogShown,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Session", role: .destructive) {
-                if let target = deleteTarget {
-                    Task { await model.deleteSession(target) }
-                }
-                deleteTarget = nil
-            }
-            Button("Cancel", role: .cancel) { deleteTarget = nil }
         }
         #if os(iOS)
             .sheet(isPresented: $notificationsShown) { NotificationSettingsView() }
@@ -355,8 +337,8 @@ struct SidebarView: View {
                     Text("Only scheduled sessions so far.")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(visibleRecents) { session in
-                    sessionRow(session)
+                ForEach(SessionBranchTree.nestedRows(visibleRecents)) { row in
+                    sessionRow(row)
                 }
             }
         }
@@ -420,9 +402,10 @@ struct SidebarView: View {
                 }
             }
             ForEach(
-                ScheduledSessionFilter.visible(project.previewSessions, hidingScheduled: hideScheduled)
-            ) { session in
-                sessionRow(session)
+                SessionBranchTree.nestedRows(
+                    ScheduledSessionFilter.visible(project.previewSessions, hidingScheduled: hideScheduled))
+            ) { row in
+                sessionRow(row)
             }
             if project.previewSessions.isEmpty, let count = project.sessionCount, count > 0 {
                 Text("\(count) sessions")
@@ -492,7 +475,8 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func sessionRow(_ session: SessionSummary) -> some View {
+    private func sessionRow(_ row: SessionListRow) -> some View {
+        let session = row.summary
         if model.resolvedSidebarTab == .voice {
             Button {
                 model.openVoice(
@@ -501,36 +485,46 @@ struct SidebarView: View {
                         profile: session.profile ?? model.selectedProfile),
                     in: navigation)
             } label: {
-                sessionRowLabel(session, glyph: "mic")
+                sessionRowLabel(row, glyph: "mic")
+                    .padding(.leading, row.isNested ? 16 : 0)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .contextMenu { sessionContextMenu(session) }
         } else {
             NavigationLink(value: AppModel.Route.session(session)) {
-                sessionRowLabel(session, glyph: nil)
+                sessionRowLabel(row, glyph: nil)
+                    .padding(.leading, row.isNested ? 16 : 0)
             }
             .contextMenu { sessionContextMenu(session) }
         }
     }
 
-    private func sessionRowLabel(_ session: SessionSummary, glyph: String?) -> some View {
+    private func sessionRowLabel(_ row: SessionListRow, glyph: String?) -> some View {
         HStack(spacing: 8) {
             if let glyph {
                 Image(systemName: glyph).foregroundStyle(.tint)
             }
-            sessionRowText(session)
+            if row.isNested {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Branch")
+            }
+            sessionRowText(row)
             if glyph != nil { Spacer(minLength: 0) }
         }
     }
 
-    private func sessionRowText(_ session: SessionSummary) -> some View {
+    private func sessionRowText(_ row: SessionListRow) -> some View {
+        let session = row.summary
+        return
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     if session.pinned {
                         Image(systemName: "pin.fill").font(.caption2)
                     }
-                    Text(session.title?.isEmpty == false ? session.title! : "Untitled session")
+                    Text(row.displayTitle)
                         .lineLimit(1)
                 }
                 HStack(spacing: 6) {
@@ -574,6 +568,18 @@ struct SidebarView: View {
                     session.pinned ? "Unpin" : "Pin",
                     systemImage: session.pinned ? "pin.slash" : "pin")
             }
+            if model.sessionTools.isAvailable(.branch) {
+                Button {
+                    startBranch(
+                        BranchRequest(
+                            sessionID: session.storedID, throughRowID: nil,
+                            profile: session.profile ?? model.selectedProfile,
+                            replacesOpenChat: isOpenHere(session)))
+                } label: {
+                    Label("Branch", systemImage: "arrow.triangle.branch")
+                }
+                .disabled(model.branchesInFlight.contains(session.storedID))
+            }
             if !canonical {
                 Button {
                     Task { await model.archiveSession(session) }
@@ -586,6 +592,59 @@ struct SidebarView: View {
                 deleteTarget = session
             } label: {
                 Label("Delete…", systemImage: "trash")
+            }
+        }
+    }
+
+    /// The row is this window's open chat: its branch opens in its place.
+    private func isOpenHere(_ session: SessionSummary) -> Bool {
+        if case .session(let open)? = navigation.route { return open.storedID == session.storedID }
+        return false
+    }
+
+    /// Rename, delete and branch-failure prompts for the session rows'
+    /// context menus.
+    private func sessionRowPrompts(_ content: some View) -> some View {
+        content
+            .alert("Rename Session", isPresented: renameAlertShown) {
+                TextField("Title", text: $renameText)
+                Button("Rename") {
+                    if let target = renameTarget {
+                        Task { await model.renameSession(target, to: renameText) }
+                    }
+                    renameTarget = nil
+                }
+                Button("Cancel", role: .cancel) { renameTarget = nil }
+            }
+            .confirmationDialog(
+                "Delete \"\(deleteTarget?.title ?? "this session")\"? This removes its transcript from the server.",
+                isPresented: deleteDialogShown,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Session", role: .destructive) {
+                    if let target = deleteTarget {
+                        Task { await model.deleteSession(target) }
+                    }
+                    deleteTarget = nil
+                }
+                Button("Cancel", role: .cancel) { deleteTarget = nil }
+            }
+            .alert(
+                "Couldn't branch this chat",
+                isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
+                presenting: branchFailure
+            ) { failure in
+                Button("Retry") { startBranch(failure.request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { failure in
+                Text(failure.message)
+            }
+    }
+
+    private func startBranch(_ request: BranchRequest) {
+        Task {
+            if case .failed(let message) = await model.branch(request, in: navigation) {
+                branchFailure = BranchFailure(request: request, message: message)
             }
         }
     }

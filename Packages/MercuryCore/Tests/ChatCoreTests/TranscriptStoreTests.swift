@@ -494,6 +494,25 @@ struct TranscriptStoreTests {
         #expect(store.running)
     }
 
+    @Test func aSeededTitleFillsInUntilSessionInfoSuppliesOne() {
+        let store = TranscriptStore()
+        store.seedTitle("")
+        store.seedTitle(nil)
+        #expect(store.title == nil)
+
+        store.apply(event("session.info", #"{"lazy": true, "title": "placeholder"}"#))
+        store.seedTitle("Parent chat #2")
+        #expect(store.title == "Parent chat #2")
+
+        store.seedTitle("Something else")  // never replaces a title
+        #expect(store.title == "Parent chat #2")
+
+        store.apply(event("session.info", #"{"title": "Fix the bug"}"#))
+        #expect(store.title == "Fix the bug")  // session.info wins
+        store.seedTitle("Parent chat #2")
+        #expect(store.title == "Fix the bug")
+    }
+
     @Test func unknownEventsAreTolerated() {
         let store = TranscriptStore()
         store.apply(event("pet.changed", #"{"mood": "happy"}"#))

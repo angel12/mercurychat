@@ -79,7 +79,12 @@ final class ChatController: Identifiable {
         return runtimeID == nil ? "Opening session…" : "Loading history…"
     }
     private var openingGeneration: Int?
-    private(set) var canLoadOlder = false
+    /// Sends parked while the session opens: resumed when a runtime is
+    /// adopted, when the open ends either way, or when the chat is discarded.
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var canLoadOlder = false {
+        didSet { store.setHasOlderHistory(canLoadOlder) }
+    }
     var errorMessage: String?
     /// Transcript history couldn't be fetched (initial hydration or an
     /// older page). Tracked separately from `errorMessage` so the retry
@@ -98,6 +103,22 @@ final class ChatController: Identifiable {
     /// `/new` or `/reset` in a regular chat: the view opens a new session
     /// (the server's slash worker can't fork this socket's session).
     var onNewChatRequested: (() -> Void)?
+    /// The connection's session-tool gating (AppModel hands every chat the
+    /// same instance; a chat made elsewhere keeps its own, never available).
+    @ObservationIgnored var sessionTools = SessionToolSupport()
+    /// The id a branch of this chat names: the canonical runtime id is the
+    /// stored id.
+    var branchSessionID: String? { runtimeID ?? storedID }
+    var branchProfile: String? { effectiveProfile ?? profile }
+    /// This chat's fork point from the session lists (AppModel).
+    @ObservationIgnored var forkPointLookup: ((String) -> ForkPoint?)?
+
+    /// Look the fork point up again. A session's fork point never changes,
+    /// so a list that no longer holds the row leaves the marker alone.
+    func refreshForkPoint() {
+        guard let storedID, let point = forkPointLookup?(storedID) else { return }
+        store.setForkPoint(point)
+    }
     /// Bare `/model` or `/reasoning`: the view presents the session settings.
     var settingsRequested = false
     /// A slash command asked to put text in the composer (`/undo`). The view
@@ -202,6 +223,21 @@ final class ChatController: Identifiable {
     func invalidate() {
         isInvalidated = true
         beginGeneration += 1
+        releaseOpenWaiters()
+    }
+
+    /// Wake every send parked behind the open; each re-checks `runtimeID`.
+    private func releaseOpenWaiters() {
+        let waiters = openWaiters
+        openWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Parks the caller until the open in flight adopts a runtime or ends.
+    /// Returns at once when no open is running.
+    private func waitForOpen() async {
+        guard runtimeID == nil, openingGeneration != nil, !isInvalidated else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
     }
 
     func begin(_ mode: Mode) async {
@@ -229,6 +265,7 @@ final class ChatController: Identifiable {
             if generation == beginGeneration {
                 isLoading = false
                 openingGeneration = nil
+                releaseOpenWaiters()
             }
         }
         // Learn the epoch this session's seqs are stamped under (#93). The
@@ -352,6 +389,10 @@ final class ChatController: Identifiable {
                     storedID: session.storedID, profile: profile)
                 guard generation == beginGeneration else { return }
                 adopt(handle)
+                // A fresh branch (or any session whose resume info is lazy
+                // or untitled) would otherwise head as "Session".
+                store.seedTitle(handle.title)
+                store.seedTitle(session.title)
                 resumeBarrierGeneration = generation
                 resumeBarrierBuffer = []
                 var page = await hydration
@@ -385,6 +426,7 @@ final class ChatController: Identifiable {
                         "Couldn't load this session's history: \(Self.describe(error))"
                 }
                 applyResumeExtras(handle)
+                refreshForkPoint()
                 releaseResumeBarrier()
     }
 
@@ -481,6 +523,7 @@ final class ChatController: Identifiable {
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
+        releaseOpenWaiters()
         if handle.desktopContract != nil {
             // session.info payloads flow through the store; seed the header
             // chips from the handle for the first paint.
@@ -995,6 +1038,10 @@ final class ChatController: Identifiable {
     }
 
     private func performDispatch(text: String, echoID: String) async {
+        // Sent while the chat is still opening (Send only checks for text):
+        // hold the echo at "sending" until the open settles, rather than
+        // failing it with nothing sent.
+        if runtimeID == nil { await waitForOpen() }
         guard let runtimeID else {
             store.setUserMessageState(id: echoID, .failed)
             return
@@ -1214,6 +1261,32 @@ final class ChatController: Identifiable {
 
     func loadModelOptions() async throws -> ModelOptions {
         try await connection.loadModelOptions(sessionID: runtimeID)
+    }
+
+    /// `session.account_usage` for this chat. A -32601 hides the row.
+    func loadAccountUsage() async throws -> AccountUsage {
+        guard let runtimeID else { throw HermesError.notConnected }
+        do {
+            return try await connection.accountUsage(sessionID: runtimeID)
+        } catch let error as HermesError where error.isMethodNotFound {
+            sessionTools.noteMissing(.accountUsage)
+            throw error
+        }
+    }
+
+    /// `session.worktrees` for this chat; empty when unavailable or on any
+    /// error (a secondary surface: logged, never shown). A -32601 hides it.
+    func loadWorktrees() async -> [SessionWorktree] {
+        guard let runtimeID, sessionTools.isAvailable(.worktrees) else { return [] }
+        do {
+            return try await connection.sessionWorktrees(sessionID: runtimeID)
+        } catch is CancellationError {
+            return []  // the sheet's task was cancelled (push/pop); not a failure
+        } catch {
+            if (error as? HermesError)?.isMethodNotFound == true { sessionTools.noteMissing(.worktrees) }
+            Self.logger.error("session.worktrees failed: \(Self.describe(error))")
+            return []
+        }
     }
 
     /// Switch this chat's model only; the profile default stays. The new
