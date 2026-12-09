@@ -133,7 +133,8 @@
     final class CoreBluetoothGadgetLink: NSObject, GadgetLinking {
         let id: UUID
         var onDisconnect: ((ConsoleError?) -> Void)?
-        var isConnected: Bool { peripheral?.state == .connected && command != nil }
+        /// Connected and subscribed to replies, not merely linked.
+        var isConnected: Bool { peripheral?.state == .connected && command != nil && isReady }
 
         private var peripheral: CBPeripheral?
         private unowned let manager: CBCentralManager
@@ -147,14 +148,19 @@
         private var connectToken = UUID()
         private var writeToken = UUID()
         private var replyToken = UUID()
-        /// Replies still owed by commands that timed out; dropped on arrival.
-        private var staleReplies = 0
+        /// Set once notifications are on (`ready()`), cleared on disconnect.
+        private var isReady = false
+        /// After a timed-out write or reply, a late or partial reply may still
+        /// arrive. The next line waits until then and starts clean, so one lost
+        /// reply costs one line instead of shifting every reply after it.
+        private var quietUntil: ContinuousClock.Instant?
         private var tail: Task<Void, Never>?
 
         static let replyTimeout: Duration = .seconds(5)
         static let connectTimeout: Duration = .seconds(15)
         /// Long enough for the iOS pairing passkey sheet.
         static let writeTimeout: Duration = .seconds(60)
+        static let quietWindow: Duration = .seconds(3)
 
         init(id: UUID, peripheral: CBPeripheral?, manager: CBCentralManager) {
             self.id = id
@@ -215,6 +221,11 @@
         }
 
         private func perform(_ line: ConsoleCommand) async throws -> ConsoleReply {
+            if let quietUntil {
+                self.quietUntil = nil
+                if quietUntil > .now { try? await Task.sleep(until: quietUntil) }
+                assembler.reset()
+            }
             guard connectWaiters.isEmpty, let peripheral, let command, peripheral.state == .connected
             else { throw ConsoleError.notConnected }
             replies.removeAll()
@@ -227,10 +238,13 @@
                     try? await Task.sleep(for: Self.writeTimeout)
                     guard let self, self.writeToken == token, let w = self.writeWaiter else { return }
                     self.writeWaiter = nil
+                    self.quietUntil = .now + Self.quietWindow
                     w.resume(throwing: ConsoleError.timeout)
                 }
             }
             if !replies.isEmpty { return replies.removeFirst() }
+            // The link may have dropped between the write and now.
+            guard peripheral.state == .connected else { throw ConsoleError.disconnected }
             return try await withCheckedThrowingContinuation { (c: CheckedContinuation<ConsoleReply, Error>) in
                 replyWaiter = c
                 let token = UUID()
@@ -239,7 +253,7 @@
                     try? await Task.sleep(for: Self.replyTimeout)
                     guard let self, self.replyToken == token, let w = self.replyWaiter else { return }
                     self.replyWaiter = nil
-                    self.staleReplies += 1
+                    self.quietUntil = .now + Self.quietWindow
                     w.resume(throwing: ConsoleError.timeout)
                 }
             }
@@ -249,14 +263,16 @@
 
         func didConnect() {
             assembler.reset()
-            staleReplies = 0
+            quietUntil = nil
+            isReady = false
             peripheral?.discoverServices([GadgetUUID.service])
         }
 
         func didDisconnect(_ error: ConsoleError?) {
             command = nil
+            isReady = false
             assembler.reset()
-            staleReplies = 0
+            quietUntil = nil
             let failure = error ?? .disconnected
             resumeConnect(throwing: failure)
             writeWaiter?.resume(throwing: failure); writeWaiter = nil
@@ -265,6 +281,7 @@
         }
 
         private func ready() {
+            isReady = true
             resumeConnect(throwing: nil)
         }
 
@@ -340,7 +357,6 @@
             guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
             MainActor.assumeIsolated {
                 for text in assembler.feed(value) {
-                    if staleReplies > 0 { staleReplies -= 1; continue }
                     let reply = ConsoleReply(parsing: text)
                     if let w = replyWaiter {
                         replyWaiter = nil
