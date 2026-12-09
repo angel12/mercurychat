@@ -44,6 +44,40 @@ struct GadgetProvisioningTests {
         #expect(link.sent.filter { $0 == "status" }.count == 1 + 23)  // pair's status + 45 s / 2 s, rounded up
     }
 
+    @Test func waitSurvivesTransientTimeoutAndBusy() async throws {
+        link.queue("set server wss://h.ts.net/gadget", .ok("server"))
+        link.queue("status", error: .timeout)
+        link.queue("status", .error("device busy"))
+        link.queue("status", .error("device busy"))  // the retry inside send is busy too
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        #expect(try await manager.setServer("wss://h.ts.net/gadget", on: id) == .online)
+    }
+
+    @Test func authenticationFailureDuringWaitStillThrows() async {
+        link.queue("set server wss://h.ts.net/gadget", .ok("server"))
+        link.queue("status", error: .authenticationRequired)
+        await #expect(throws: ConsoleError.authenticationRequired) {
+            _ = try await manager.setServer("wss://h.ts.net/gadget", on: id)
+        }
+        #expect(manager.entry(id)?.connection == .needsRepair)
+    }
+
+    @Test func settlesBeforeFirstPollAfterAChange() async throws {
+        final class Log: @unchecked Sendable { var events: [String] = [] }
+        let log = Log()
+        let store = GadgetStore(defaults: try #require(UserDefaults(suiteName: "GadgetProvisioningTests-\(UUID())")))
+        let m = GadgetManager(central: central, store: store, sleep: { _ in log.events.append("sleep") })
+        let link = central.fakeLink(id)
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        _ = try await m.pair(DiscoveredGadget(id: id, name: "Desk", rssi: -50))
+        link.queue("set server wss://h.ts.net/gadget", .ok("server"))
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        let before = link.sent.count
+        _ = try await m.setServer("wss://h.ts.net/gadget", on: id)
+        #expect(log.events == ["sleep"])
+        #expect(link.sent.count == before + 2)
+    }
+
     @Test func joinWifiSurfacesDeviceError() async {
         link.queue(#"wifi add "Home""#, .error("5 networks saved; forget one first"))
         await #expect(throws: ConsoleError.device("5 networks saved; forget one first")) {

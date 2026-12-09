@@ -86,6 +86,21 @@ struct GadgetManagerTests {
         #expect(manager.entry(id)?.connection == .disconnected)
     }
 
+    @Test func authenticationDisconnectMarksNeedsRepair() async throws {
+        let id = try await pairedGadget()
+        central.fakeLink(id).onDisconnect?(.authenticationRequired)
+        #expect(manager.entry(id)?.connection == .needsRepair)
+    }
+
+    @Test func laterDisconnectKeepsNeedsRepair() async throws {
+        let id = try await pairedGadget()
+        central.fakeLink(id).queue("status", error: .authenticationRequired)
+        await #expect(throws: ConsoleError.authenticationRequired) { try await manager.refreshStatus(id) }
+        central.fakeLink(id).onDisconnect?(.disconnected)
+        central.fakeLink(id).onDisconnect?(nil)
+        #expect(manager.entry(id)?.connection == .needsRepair)
+    }
+
     @Test func connectLoadsKnownGadgetAndStatus() async throws {
         let known = KnownGadget(peripheralID: UUID(), deviceID: "hg-9", name: "Shelf")
         store.save([known])

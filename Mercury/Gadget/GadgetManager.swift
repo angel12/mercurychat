@@ -144,14 +144,16 @@ final class GadgetManager {
         link.onDisconnect = { [weak self] error in
             guard let self else { return }
             if error == .authenticationRequired { self.mark(id, .authenticationRequired) }
-            else { self.update(id) { $0.connection = .disconnected } }
+            else { self.update(id) { if $0.connection != .needsRepair { $0.connection = .disconnected } } }
         }
     }
 
     private func mark(_ id: UUID, _ error: ConsoleError) {
         switch error {
         case .authenticationRequired: update(id) { $0.connection = .needsRepair }
-        case .disconnected, .notConnected: update(id) { $0.connection = .disconnected }
+        // A drop after an authentication failure must not hide the repair prompt.
+        case .disconnected, .notConnected:
+            update(id) { if $0.connection != .needsRepair { $0.connection = .disconnected } }
         default: break  // a failed command leaves the link as it was
         }
     }
@@ -195,28 +197,44 @@ extension GadgetManager {
         guard !ssid.trimmingCharacters(in: .whitespaces).isEmpty else { throw GadgetInputError.emptySSID }
         try await send(.wifiAdd(ssid: ssid, password: password), to: id).requireOK()
         try await send(.wifiJoin(ssid: ssid), to: id).requireOK()
-        return try await waitForHermes(id, timeout: Self.provisionTimeout)
+        return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true)
     }
 
     func setServer(_ url: String, on id: UUID) async throws -> ProvisionOutcome {
         try Self.validateServer(url)
         try await send(.set("server", url), to: id).requireOK()
-        return try await waitForHermes(id, timeout: Self.provisionTimeout)
+        return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true)
     }
 
     /// Polls `status` until the gadget is online and paired with Hermes, Hermes
-    /// shows an approval code, or `timeout` passes.
-    func waitForHermes(_ id: UUID, timeout: Duration) async throws -> ProvisionOutcome {
+    /// shows an approval code, or `timeout` passes. A timed-out or busy poll is
+    /// a missed poll, not a failure: the gadget is slow while it joins or
+    /// reconnects. `settleFirst` waits one interval before the first poll so a
+    /// gadget that was already online can't report its old state as the result.
+    func waitForHermes(_ id: UUID, timeout: Duration, settleFirst: Bool = false) async throws -> ProvisionOutcome {
         let polls = Int((timeout / Self.pollInterval).rounded(.up))
         var last: GadgetStatus?
         for poll in 0..<polls {
-            if poll > 0 { try await sleep(Self.pollInterval) }
-            let status = try await refreshStatus(id)
+            if poll > 0 || settleFirst { try await sleep(Self.pollInterval) }
+            let status: GadgetStatus
+            do {
+                status = try await refreshStatus(id)
+            } catch let error as ConsoleError where Self.isTransient(error) {
+                continue
+            }
             last = status
             if status.phase == .online && status.paired { return .online }
             if let code = status.pairingCode { return .needsHermesApproval(code: code) }
         }
         return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
+    }
+
+    private static func isTransient(_ error: ConsoleError) -> Bool {
+        switch error {
+        case .timeout, .unexpectedReply: true
+        case .device(let message): ConsoleReply.error(message).isBusy
+        default: false
+        }
     }
 
     func apply(_ key: String, _ value: String, on id: UUID) async throws {
