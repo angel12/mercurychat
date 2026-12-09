@@ -226,22 +226,45 @@ struct TodoPanel: View {
             .accessibilityValue(summary.current?.content ?? "")
             .accessibilityHint(open ? "Collapses the list" : "Shows the whole list")
             if open {
-                ForEach(TodoOutline.rows(todos.items)) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: symbol(row.item.status))
-                            .foregroundStyle(row.item.status == .completed ? .green : .secondary)
-                        Text(row.item.content)
-                            .strikethrough(row.item.status == .cancelled)
-                            .foregroundStyle(row.item.status.isSettled ? .secondary : .primary)
-                    }
-                    .font(.callout)
-                    .padding(.leading, CGFloat(row.depth) * 16)
-                    .accessibilityElement(children: .combine)
+                // Hermes allows 256 items of up to 4000 characters: cap the
+                // list so it can't squeeze the transcript or push the
+                // composer off screen. A short list keeps its natural height;
+                // one taller than the cap scrolls (ViewThatFits, so no
+                // measured @State).
+                ViewThatFits(in: .vertical) {
+                    outline(todos)
+                    ScrollView { outline(todos) }
                 }
+                .frame(maxHeight: Self.maxListHeight)
             }
         }
         .padding(10)
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// The expanded list's height cap before it scrolls.
+    static let maxListHeight: CGFloat = 220
+    /// Lines per item before its text truncates.
+    static let rowLineLimit = 2
+
+    private func outline(_ todos: TodoState) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(TodoOutline.rows(todos.items)) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: symbol(row.item.status))
+                        .foregroundStyle(row.item.status == .completed ? .green : .secondary)
+                    Text(row.item.content)
+                        .lineLimit(Self.rowLineLimit)
+                        .truncationMode(.tail)
+                        .strikethrough(row.item.status == .cancelled)
+                        .foregroundStyle(row.item.status.isSettled ? .secondary : .primary)
+                }
+                .font(.callout)
+                .padding(.leading, CGFloat(row.depth) * 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 
     private func doneChip(_ summary: TodoSummary, revision: Int) -> some View {
