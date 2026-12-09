@@ -338,3 +338,30 @@ private struct NoticeRow: View {
         }
     }
 }
+
+/// A settled turn's folded work: "Worked for 1m 12s" with a chevron.
+/// Toggling never animates (the caller disables animations): a row-height
+/// animation inside the transcript List strands its scroll position.
+struct WorkLogRow: View {
+    let fold: WorkFold
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+                Text(fold.title)
+                Spacer()
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal)
+        .accessibilityLabel("\(fold.title), \(expanded ? "expanded" : "collapsed")")
+        .accessibilityHint(expanded ? "Hides this turn's work" : "Shows this turn's work")
+    }
+}

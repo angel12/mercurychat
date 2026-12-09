@@ -22,6 +22,7 @@ struct SidebarView: View {
     @State private var newBotShown = false
     @State private var notificationsShown = false
     @AppStorage(ScheduledSessionFilter.preferenceKey) private var hideScheduled = false
+    @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
     enum Page: Hashable {
         case sessions
@@ -133,6 +134,7 @@ struct SidebarView: View {
                     #if !os(macOS)
                         // macOS has this in Settings › General.
                         Toggle("Hide Scheduled Sessions", isOn: $hideScheduled)
+                        Toggle("Expand Work Logs", isOn: $expandWorkLogs)
                         Divider()
                     #endif
                     Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)

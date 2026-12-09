@@ -155,6 +155,8 @@ private struct ChatContentView: View {
     /// still owns every other interaction with them.
     @State private var attachments = ComposerAttachments()
     @State private var isDropTargeted = false
+    /// "Expand work logs" (Settings): folds the reader never touched start open.
+    @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
     /// The queue panel or a prompt card is above the composer: the todo
     /// panel stays on one line beside them.
@@ -338,6 +340,18 @@ private struct ChatContentView: View {
                     guard scroll.isPinnedToBottom else { return }
                     scrollToBottom(proxy, animated: false)
                 }
+                // A turn folding shrinks the transcript: stay at the bottom,
+                // without animation (rows are changing height).
+                .onChange(of: controller.store.workFoldRevision) {
+                    guard scroll.isPinnedToBottom else { return }
+                    scrollToBottom(proxy, animated: false)
+                }
+                // So does flipping "Expand work logs" (every untouched fold
+                // changes height at once).
+                .onChange(of: expandWorkLogs) {
+                    guard scroll.isPinnedToBottom else { return }
+                    scrollToBottom(proxy, animated: false)
+                }
                 // Reading away from the bottom while a reply streams: freeze
                 // the transcript (the controller buffers events) — mutating
                 // the LazyVStack under a viewport parked over its estimated
@@ -396,12 +410,11 @@ private struct ChatContentView: View {
                         .listRowInsets(EdgeInsets())
                         .accessibilityHidden(true)
                         .id(item.id)
+                } else if let fold = workFold(for: item) {
+                    foldedRow(item, fold)
                 } else {
-                    TranscriptItemView(
-                        item: item,
-                        onRetryUser: { id in Task { await controller.retrySend(messageID: id) } }
-                    )
-                    .id(item.id)
+                    itemView(item)
+                        .id(item.id)
                 }
             }
             if let generating = controller.store.generatingToolName {
@@ -435,6 +448,51 @@ private struct ChatContentView: View {
                         scroll.bottomSentinelVisibilityChanged(false)
                     }
                 }
+        }
+    }
+
+    private func itemView(_ item: TranscriptItem) -> some View {
+        TranscriptItemView(
+            item: item,
+            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } })
+    }
+
+    private func workFold(for item: TranscriptItem) -> WorkFold? {
+        controller.store.workFoldByItem[item.id].flatMap { controller.store.workFolds[$0] }
+    }
+
+    /// A folded item: its fold's summary row in the first item's place, the
+    /// item itself only while expanded. Collapsed items stay in the list at
+    /// zero height, like waiting echoes: removing rows mid-list while the
+    /// transcript pins trips UICollectionView's scroll-target assertion.
+    @ViewBuilder
+    private func foldedRow(_ item: TranscriptItem, _ fold: WorkFold) -> some View {
+        let expanded = controller.workLogs.isExpanded(fold.id, expandAll: expandWorkLogs)
+        if item.id == fold.firstItemID {
+            VStack(alignment: .leading, spacing: 8) {
+                WorkLogRow(fold: fold, expanded: expanded) { toggleWorkLog(fold) }
+                if expanded { itemView(item) }
+            }
+            .id(item.id)
+        } else if expanded {
+            itemView(item)
+                .id(item.id)
+        } else {
+            Color.clear
+                .frame(height: 0)
+                .listRowInsets(EdgeInsets())
+                .accessibilityHidden(true)
+                .id(item.id)
+        }
+    }
+
+    /// No animation: a row-height animation inside the List strands its
+    /// scroll position.
+    private func toggleWorkLog(_ fold: WorkFold) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            controller.workLogs.toggle(fold.id, expandAll: expandWorkLogs)
         }
     }
 

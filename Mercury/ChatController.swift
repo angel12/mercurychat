@@ -93,6 +93,8 @@ final class ChatController: Identifiable {
     /// never fork. The composer path reroutes `/new` and `/reset` to
     /// `/compact` (BotChatPolicy); regular sessions keep full `/new` freedom.
     var isCanonicalBotChat = false
+    /// Work-log folds the reader opened or closed in this chat view.
+    var workLogs = WorkLogExpansion()
     /// `/new` or `/reset` in a regular chat: the view opens a new session
     /// (the server's slash worker can't fork this socket's session).
     var onNewChatRequested: (() -> Void)?

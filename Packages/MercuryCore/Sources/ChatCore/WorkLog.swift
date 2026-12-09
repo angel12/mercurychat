@@ -195,3 +195,19 @@ public struct TurnBoundaries: Sendable, Equatable {
         self.anchors = anchors
     }
 }
+
+/// Which folds the reader opened or closed, for the life of one chat view.
+/// A fold the reader never touched follows the "Expand work logs" setting.
+public struct WorkLogExpansion: Sendable, Equatable {
+    private var overrides: [String: Bool] = [:]
+
+    public init() {}
+
+    public func isExpanded(_ foldID: String, expandAll: Bool) -> Bool {
+        overrides[foldID] ?? expandAll
+    }
+
+    public mutating func toggle(_ foldID: String, expandAll: Bool) {
+        overrides[foldID] = !isExpanded(foldID, expandAll: expandAll)
+    }
+}

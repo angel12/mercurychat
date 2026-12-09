@@ -423,4 +423,17 @@ struct WorkLogTests {
         }
         #expect(headers.count == 1)
     }
+
+    @Test func expansionIsRememberedPerFold() {
+        var expansion = WorkLogExpansion()
+        #expect(!expansion.isExpanded("a", expandAll: false))
+        #expect(expansion.isExpanded("a", expandAll: true))
+        expansion.toggle("a", expandAll: false)
+        #expect(expansion.isExpanded("a", expandAll: false))
+        // The reader's choice outlives a later change of the setting.
+        #expect(expansion.isExpanded("a", expandAll: true))
+        expansion.toggle("b", expandAll: true)
+        #expect(!expansion.isExpanded("b", expandAll: true))
+        #expect(!expansion.isExpanded("c", expandAll: false))
+    }
 }
