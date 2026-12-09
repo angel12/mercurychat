@@ -1576,6 +1576,15 @@ public final class TranscriptStore {
 
     // MARK: session.info
 
+    /// A fallback title for a chat whose resume carried none (a fresh
+    /// branch's info is lazy): the resume handle's or the listed row's.
+    /// Never replaces a title already set; a later `session.info` or
+    /// `session.title` still wins.
+    public func seedTitle(_ candidate: String?) {
+        guard title == nil, let candidate, !candidate.isEmpty else { return }
+        title = candidate
+    }
+
     private func applySessionInfo(_ payload: JSONValue) {
         // Ignore lazy placeholders (no real state yet).
         if payload["lazy"]?.truthy == true { return }

@@ -370,6 +370,10 @@ final class ChatController: Identifiable {
                     storedID: session.storedID, profile: profile)
                 guard generation == beginGeneration else { return }
                 adopt(handle)
+                // A fresh branch (or any session whose resume info is lazy
+                // or untitled) would otherwise head as "Session".
+                store.seedTitle(handle.title)
+                store.seedTitle(session.title)
                 resumeBarrierGeneration = generation
                 resumeBarrierBuffer = []
                 var page = await hydration
