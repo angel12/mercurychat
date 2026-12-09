@@ -46,6 +46,7 @@ public enum ConsoleReply: Equatable, Sendable {
 
 public enum ConsoleError: Error, Equatable, Sendable {
     case lineTooLong
+    /// A line break (CR or LF) or a NUL byte: the console takes one line.
     case containsNewline
     case timeout
     case notConnected
@@ -63,7 +64,11 @@ public struct ConsoleCommand: Equatable, Sendable {
 
     public init(raw line: String) throws {
         // Byte level: "\r\n" is one Character, so Character checks miss it.
-        if line.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) { throw ConsoleError.containsNewline }
+        // NUL counts as a line break too: it ends the firmware's C string and
+        // the BLE reply framing, so whatever follows it would be cut or misread.
+        if line.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D || $0 == 0x00 }) {
+            throw ConsoleError.containsNewline
+        }
         let count = line.utf8.count
         guard count > 0, count <= Self.maxBytes else { throw ConsoleError.lineTooLong }
         self.line = line

@@ -49,6 +49,9 @@ struct ConsoleTests {
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\rb") }
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand(raw: "status\r\nfactory-reset") }
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\r\nb") }
+        // A NUL would end the firmware's C string early: rejected as a line break.
+        #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand(raw: "status\u{0}factory-reset") }
+        #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\u{0}") }
         #expect(throws: ConsoleError.lineTooLong) { try ConsoleCommand(raw: String(repeating: "x", count: 257)) }
         #expect(throws: ConsoleError.lineTooLong) { try ConsoleCommand(raw: "") }
         // 128 two-byte characters = 256 bytes is allowed; one more is not.
