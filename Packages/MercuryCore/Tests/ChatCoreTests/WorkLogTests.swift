@@ -16,6 +16,31 @@ private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
     GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload))
 }
 
+private func event(_ type: String, _ payload: String = "{}", admission: String) -> GatewayEvent {
+    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload), admissionID: admission)
+}
+
+private extension TranscriptStore {
+    func toolItemID(_ toolID: String) -> String? {
+        items.first { if case .tool(let t) = $0 { return t.toolID == toolID } else { return false } }?.id
+    }
+
+    func bubbleID(_ text: String) -> String? {
+        items.first { if case .assistant(let m) = $0 { return m.text == text } else { return false } }?.id
+    }
+
+    func runTool(_ id: String, admission: String? = nil) {
+        let start = #"{"tool_id":"\#(id)","name":"terminal"}"#
+        if let admission {
+            apply(event("tool.start", start, admission: admission))
+            apply(event("tool.complete", start, admission: admission))
+        } else {
+            apply(event("tool.start", start))
+            apply(event("tool.complete", start))
+        }
+    }
+}
+
 /// Desktop's turn work fold (`turn-work-fold.tsx`): a settled turn's work
 /// folds into one "Worked for …" row above its answer.
 @MainActor
@@ -176,5 +201,153 @@ struct WorkLogTests {
         #expect(WorkLog.formatDuration(3720) == "1h 2m")
         #expect(WorkLog.formatDuration(3600) == "1h")
         #expect(WorkLog.formatDuration(0.4) == "0s")
+    }
+
+    // MARK: Fix round 1: turn boundaries
+
+    @Test func aPromptQueuedMidTurnDoesNotSplitTheTurn() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("one")
+        guard case .user(let echo) = store.items[0], let sent = echo.timestamp else {
+            Issue.record("expected the echo first")
+            return
+        }
+        store.apply(event("message.start", admission: "a1"))
+        store.runTool("t1", admission: "a1")
+        // Sent mid-turn: the authority queues it behind the running turn.
+        let second = store.appendUserMessage("two")
+        store.bindEcho(second, admissionID: "a2")
+        store.apply(
+            event(
+                "session.info",
+                #"{"pending":[{"admission_id":"a2","status":"queued","input_id":"x","text":"two"}]}"#,
+                admission: "a1"))
+        store.runTool("t2", admission: "a1")
+        store.apply(event("message.delta", #"{"text":"Answer one"}"#, admission: "a1"))
+        store.apply(event("message.complete", #"{"text":"Answer one","status":"complete"}"#, admission: "a1"))
+        store.clock = { sent.addingTimeInterval(40) }
+        store.apply(event("session.info", #"{"running": false}"#))
+
+        let foldOne = try #require(store.workFolds[first])
+        #expect(store.workFolds.count == 1)
+        #expect(foldOne.itemIDs.contains(try #require(store.toolItemID("t2"))))
+        let answerOne = try #require(store.bubbleID("Answer one"))
+        #expect(store.workFoldByItem[answerOne] == nil)
+        #expect(foldOne.duration == 40)
+
+        // The queued prompt runs and settles.
+        store.apply(
+            event(
+                "session.info",
+                #"{"running": true, "pending":[{"admission_id":"a2","status":"running","input_id":"x","text":"two"}]}"#,
+                admission: "a2"))
+        store.apply(event("message.start", admission: "a2"))
+        store.runTool("t3", admission: "a2")
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#, admission: "a2"))
+        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#, admission: "a2"))
+        store.clock = { sent.addingTimeInterval(100) }
+        store.apply(event("session.info", #"{"running": false, "pending":[]}"#))
+
+        #expect(store.workFolds.count == 2)
+        #expect(store.workFoldByItem[answerOne] == nil)
+        #expect(store.workFolds[first]?.duration == 40)
+        let foldTwo = try #require(store.workFolds[second])
+        #expect(foldTwo.itemIDs.contains(try #require(store.toolItemID("t3"))))
+        #expect(!foldTwo.itemIDs.contains(try #require(store.toolItemID("t2"))))
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer two"))] == nil)
+    }
+
+    @Test func aLegacyQueuedPromptStartsItsTurnWhereItRuns() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("one")
+        store.apply(event("message.start"))
+        store.runTool("t1")
+        let second = store.appendUserMessage("two", state: .queued)
+        store.runTool("t2")
+        store.apply(event("message.delta", #"{"text":"Answer one"}"#))
+        store.apply(event("message.complete", #"{"text":"Answer one","status":"complete"}"#))
+        // Chained: the queued prompt drains without an idle frame between.
+        store.apply(event("message.start"))
+        store.runTool("t3")
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#))
+        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#))
+        store.apply(event("session.info", #"{"running": false}"#))
+
+        #expect(store.workFolds.count == 2)
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer one"))] == nil)
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t2"))] == first)
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t3"))] == second)
+    }
+
+    @Test func aBackendStartedTurnGetsItsOwnFold() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("go")
+        guard case .user(let echo) = store.items[0], let sent = echo.timestamp else {
+            Issue.record("expected the echo first")
+            return
+        }
+        store.apply(event("message.start"))
+        store.runTool("t1")
+        store.apply(event("message.delta", #"{"text":"Answer"}"#))
+        store.apply(event("message.complete", #"{"text":"Answer","status":"complete"}"#))
+        store.clock = { sent.addingTimeInterval(72) }
+        store.apply(event("session.info", #"{"running": false}"#))
+        #expect(store.workFolds[first]?.duration == 72)
+
+        // An hour later a background process finishes and the gateway runs a
+        // turn on its own.
+        store.clock = { sent.addingTimeInterval(3600) }
+        store.apply(
+            event(
+                "message.start",
+                #"{"display_kind":"process_complete","display_text":"Background Process Finished: sleep 6","text":"[IMPORTANT: done]"}"#))
+        store.runTool("t2")
+        store.apply(event("message.delta", #"{"text":"Noted"}"#))
+        store.apply(event("message.complete", #"{"text":"Noted","status":"complete"}"#))
+        store.clock = { sent.addingTimeInterval(3700) }
+        store.apply(event("session.info", #"{"running": false}"#))
+
+        #expect(store.workFolds.count == 2)
+        #expect(store.workFolds[first]?.duration == 72)
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer"))] == nil)
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t2"))] != first)
+        let header = store.items.contains {
+            if case .notice(let n) = $0 { return n.text == "Background Process Finished: sleep 6" }
+            return false
+        }
+        #expect(header)
+    }
+
+    @Test func aHydratedBackendTurnIsItsOwnTurn() throws {
+        let store = TranscriptStore()
+        store.hydrate(rows(#"""
+            [{"id":1,"role":"user","content":"go","timestamp":1765200000},
+             {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1","timestamp":1765200030},
+             {"id":3,"role":"assistant","content":"Answer","timestamp":1765200072},
+             {"id":4,"role":"user","content":"[IMPORTANT: done]","display_kind":"process_complete","display_metadata":{"display_text":"Background Process Finished"},"timestamp":1765203600},
+             {"id":5,"role":"tool","tool_name":"terminal","tool_call_id":"c2","timestamp":1765203610},
+             {"id":6,"role":"assistant","content":"Noted","timestamp":1765203620}]
+            """#))
+        #expect(store.workFolds.count == 2)
+        #expect(store.workFolds["row-1"]?.duration == 72)
+        #expect(store.workFolds["row-4"]?.itemIDs == ["row-5"])
+        #expect(store.workFoldByItem["row-3"] == nil)
+    }
+
+    @Test func aSettleWithoutActivityKeepsTheEarlierEnd() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("go")
+        guard case .user(let echo) = store.items[0], let sent = echo.timestamp else {
+            Issue.record("expected the echo first")
+            return
+        }
+        store.apply(event("message.start"))
+        store.runTool("t1")
+        store.clock = { sent.addingTimeInterval(30) }
+        store.apply(event("session.info", #"{"running": false}"#))
+        store.clock = { sent.addingTimeInterval(900) }
+        store.apply(event("session.info", #"{"running": true}"#))
+        store.apply(event("session.info", #"{"running": false}"#))
+        #expect(store.workFolds[first]?.duration == 30)
     }
 }

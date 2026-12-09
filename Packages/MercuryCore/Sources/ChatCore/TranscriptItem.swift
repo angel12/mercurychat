@@ -177,11 +177,18 @@ public struct SystemNotice: Sendable, Equatable, Identifiable {
     /// `PluginCard.key` for a plugin card, so the live notice and its
     /// persisted row are one card.
     public var pluginCardKey: String?
+    /// The header of a turn the backend started on its own (a finished
+    /// background process or subagent, an auto-continue): a turn boundary.
+    public var opensTurn: Bool
 
-    public init(id: String, text: String, level: Level = .info, pluginCardKey: String? = nil) {
+    public init(
+        id: String, text: String, level: Level = .info, pluginCardKey: String? = nil,
+        opensTurn: Bool = false
+    ) {
         self.id = id
         self.text = text
         self.level = level
         self.pluginCardKey = pluginCardKey
+        self.opensTurn = opensTurn
     }
 }

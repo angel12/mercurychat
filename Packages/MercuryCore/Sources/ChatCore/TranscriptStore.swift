@@ -100,6 +100,8 @@ public final class TranscriptStore {
     /// Measured turn starts (`turn_started_at`) and live ends, by turn key.
     private var turnStarts: [String: Date] = [:]
     private var turnEnds: [String: Date] = [:]
+    /// Prompts sent mid-turn and where their turns really began.
+    private var turnBoundaries = TurnBoundaries()
     /// The clock live turn ends are read from. Tests pin it.
     @ObservationIgnored var clock: () -> Date = { Date() }
 
@@ -333,6 +335,11 @@ public final class TranscriptStore {
             }
         }
 
+        let hydratedTurnHeaders = Set(
+            hydrated.compactMap { item -> String? in
+                if case .notice(let notice) = item, notice.opensTurn { return notice.text }
+                return nil
+            })
         let survivors = liveSuffix.enumerated().filter { index, item in
             switch item {
             case .user:
@@ -357,6 +364,8 @@ public final class TranscriptStore {
                 }
                 return t.isRunning
             case .notice(let notice):
+                // A backend turn's live header is persisted as its own row.
+                if notice.opensTurn { return !hydratedTurnHeaders.contains(notice.text) }
                 // Live-only notices (review summaries, /btw answers, errors)
                 // are never persisted: they must outlive every re-hydrate.
                 return notice.pluginCardKey.map { !hydratedCardKeys.contains($0) } ?? true
@@ -392,6 +401,14 @@ public final class TranscriptStore {
     static let noticeDisplayKinds: Set<String> = [
         "model_switch", "async_delegation_complete", "process_complete", "auto_continue",
         "personality_switch", "failed_turn", "plugin_card",
+    ]
+
+    /// The notices that head a turn the backend ran on its own: each is the
+    /// persisted input of that turn (a role-user row), so it is a turn
+    /// boundary. A model or personality switch, a failed turn and a plugin
+    /// card are notes inside or between turns.
+    static let turnOpeningDisplayKinds: Set<String> = [
+        "process_complete", "async_delegation_complete", "auto_continue",
     ]
 
     /// Desktop's copy for a refused turn whose row carries no notice.
@@ -452,7 +469,9 @@ public final class TranscriptStore {
         let text = (message.noticeText ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         return .notice(
-            SystemNotice(id: message.id, text: text, level: kind == "failed_turn" ? .error : .info))
+            SystemNotice(
+                id: message.id, text: text, level: kind == "failed_turn" ? .error : .info,
+                opensTurn: turnOpeningDisplayKinds.contains(kind)))
     }
 
     /// `display_metadata.content_refused.notice`, else Desktop's fallback copy.
@@ -671,7 +690,15 @@ public final class TranscriptStore {
         pendingSudo = nil
         pendingSecret = nil
         pendingConnection = nil
-        if endedLive, let key = WorkLog.turnKey(in: items) { turnEnds[key] = clock() }
+        // Only the turn that just ran, and only once: a settle with no new
+        // boundary (a hidden backend turn, a run that produced nothing) must
+        // not stretch an earlier turn's measured end over the idle gap.
+        if endedLive,
+            let key = WorkLog.turnKey(in: items, boundaries: currentBoundaries(), withActivity: true),
+            turnEnds[key] == nil
+        {
+            turnEnds[key] = clock()
+        }
         recomputeWorkFolds()
     }
 
@@ -699,6 +726,8 @@ public final class TranscriptStore {
                 UserMessage(
                     id: id, text: text, attachments: attachments, sendState: state,
                     timestamp: Date())))
+        // Sent while a turn runs: drawn here, but its own turn starts later.
+        if running || state == .queued { turnBoundaries.deferred.insert(id) }
         lastError = nil
         userEchoCounter += 1
         return id
@@ -825,12 +854,59 @@ public final class TranscriptStore {
     /// `turn_started_at` from a mid-turn resume: the running turn started
     /// then, not at its first row on screen.
     public func seedTurnStart(_ date: Date) {
-        guard let key = WorkLog.turnKey(in: items) else { return }
+        guard let key = WorkLog.turnKey(in: items, boundaries: currentBoundaries()) else { return }
         turnStarts[key] = date
     }
 
+    /// The store's boundaries plus every echo still waiting in the shared
+    /// queue (the view draws those at zero height: `waitingRow(forEcho:)`).
+    private func currentBoundaries() -> TurnBoundaries {
+        var boundaries = turnBoundaries
+        for echoID in echoAdmissions.keys where waitingRow(forEcho: echoID) != nil {
+            boundaries.deferred.insert(echoID)
+        }
+        return boundaries
+    }
+
+    /// `message.start`: the deferred prompt this turn runs, if any. Exact on
+    /// the session authority (the frame's admission); on the legacy wire the
+    /// oldest prompt still marked queued (they drain in order).
+    private func deferredEcho(startedBy event: GatewayEvent) -> String? {
+        let boundaries = currentBoundaries()
+        if let admission = event.admissionID {
+            guard let echoID = echoID(forAdmission: admission),
+                boundaries.deferred.contains(echoID)
+            else { return nil }
+            return echoID
+        }
+        let tracked = Set(echoAdmissions.keys)
+        for item in items {
+            if case .user(let message) = item, message.sendState == .queued,
+                !tracked.contains(message.id), boundaries.deferred.contains(message.id)
+            {
+                return message.id
+            }
+        }
+        return nil
+    }
+
+    /// A backend-started turn's header (`message.start` with a turn-opening
+    /// `display_kind`), drawn as its persisted row will be.
+    private func appendTurnHeader(_ payload: JSONValue) {
+        guard let kind = payload["display_kind"]?.stringValue,
+            Self.turnOpeningDisplayKinds.contains(kind),
+            let text = payload["display_text"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            !text.isEmpty
+        else { return }
+        sealOpenBubble()
+        items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text, opensTurn: true)))
+    }
+
     private func recomputeWorkFolds() {
-        let folds = WorkLog.folds(in: items, running: running, starts: turnStarts, ends: turnEnds)
+        let folds = WorkLog.folds(
+            in: items, running: running, starts: turnStarts, ends: turnEnds,
+            boundaries: currentBoundaries())
         // Keys are item ids, unique in practice; never trap on a duplicate.
         let byID = Dictionary(folds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard byID != workFolds else { return }
@@ -874,12 +950,22 @@ public final class TranscriptStore {
         switch event.type {
         case GatewayEvent.Kind.messageStart:
             let starting = !running
+            let deferredEcho = deferredEcho(startedBy: event)
             running = true
             turnTextRendered = false
             markQueuedPromptsStarted()
-            openBubble()
-            // A turn is live again: whatever it continues unfolds while it runs.
-            if starting { recomputeWorkFolds() }
+            appendTurnHeader(event.payload)
+            let hadOpenBubble = openBubbleIndex != nil
+            let bubbleIndex = openBubble()
+            // A prompt sent mid-turn runs now: its turn begins here, not
+            // where its echo was drawn.
+            if let deferredEcho, !hadOpenBubble {
+                turnBoundaries.anchors[items[bubbleIndex].id] = deferredEcho
+                turnStarts[deferredEcho] = clock()
+            }
+            // A turn is live again: whatever it continues unfolds while it
+            // runs. A new boundary closes the turn before it.
+            if starting || deferredEcho != nil { recomputeWorkFolds() }
 
         case GatewayEvent.Kind.messageDelta:
             appendToBubble(text: event.payload["text"]?.stringValue ?? "")

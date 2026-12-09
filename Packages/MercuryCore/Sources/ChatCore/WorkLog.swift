@@ -28,15 +28,16 @@ public struct WorkFold: Sendable, Equatable, Identifiable {
 
 /// The work-fold rule, applied to a transcript.
 ///
-/// - A turn runs from a user item to the next one (the first turn may start
-///   without one). A steer or correction echo starts a new segment.
+/// - A turn runs from one boundary to the next (the first turn may start
+///   without one). A boundary is a shown user item, a notice for a turn the
+///   backend started itself (`SystemNotice.opensTurn`), or the first item of
+///   a prompt that was sent mid-turn and ran later (`TurnBoundaries`).
 /// - Work is every assistant and tool item up to the turn's last *work*
 ///   item: a drawn tool row, or a reasoning-only bubble. A bubble with text
 ///   after that point is the answer and stays visible, its thinking included.
 /// - A turn with no drawn tool call doesn't fold. Todo tools aren't work.
 /// - User items, notices and error bubbles never fold.
-/// - While `running`, the turn holding the newest assistant or tool item and
-///   every later turn stay open.
+/// - While `running`, the last turn stays open.
 public enum WorkLog {
     /// "Expand work logs" (Settings): folds start expanded.
     public static let expandPreferenceKey = "expandWorkLogs"
@@ -58,51 +59,74 @@ public enum WorkLog {
     /// runs from its earliest to its latest item timestamp (a reloaded chat).
     public static func folds(
         in items: [TranscriptItem], running: Bool,
-        starts: [String: Date] = [:], ends: [String: Date] = [:]
+        starts: [String: Date] = [:], ends: [String: Date] = [:],
+        boundaries: TurnBoundaries = TurnBoundaries()
     ) -> [WorkFold] {
-        let turns = segments(of: items)
-        let liveFrom: Int? =
-            running
-            ? items.lastIndex(where: isActivity).flatMap { last in
-                turns.first { $0.contains(last) }?.lowerBound
-            }
-            : nil
-        var folds: [WorkFold] = []
-        for turn in turns {
-            if let liveFrom, turn.lowerBound >= liveFrom { break }
-            if let fold = fold(items, turn, starts: starts, ends: ends) { folds.append(fold) }
-        }
-        return folds
+        var turns = segments(of: items, boundaries)
+        // The last turn is the live one: it stays open, even before its
+        // first reply lands.
+        if running, !turns.isEmpty { turns.removeLast() }
+        return turns.compactMap { fold(items, $0, starts: starts, ends: ends) }
     }
 
-    /// The key of the turn holding the newest assistant or tool item: the
-    /// one running or just settled.
-    static func turnKey(in items: [TranscriptItem]) -> String? {
-        guard let last = items.lastIndex(where: isActivity) else { return nil }
-        return segments(of: items).first { $0.contains(last) }.map { items[$0.lowerBound].id }
+    /// The key of the last turn: the one running, or the one just settled.
+    /// `withActivity`: nil unless that turn holds an assistant or tool item
+    /// (a run that produced nothing measures nothing).
+    static func turnKey(
+        in items: [TranscriptItem], boundaries: TurnBoundaries = TurnBoundaries(),
+        withActivity: Bool = false
+    ) -> String? {
+        guard let last = segments(of: items, boundaries).last else { return nil }
+        if withActivity, !last.range.contains(where: { isActivity(items[$0]) }) { return nil }
+        return last.key
     }
 
-    static func segments(of items: [TranscriptItem]) -> [Range<Int>] {
+    struct Segment: Equatable {
+        var range: Range<Int>
+        var key: String
+    }
+
+    static func segments(of items: [TranscriptItem], _ boundaries: TurnBoundaries) -> [Segment] {
         guard !items.isEmpty else { return [] }
-        var bounds = [0]
+        var starts: [(index: Int, key: String)] = [(0, boundaries.anchors[items[0].id] ?? items[0].id)]
         for (index, item) in items.enumerated() where index > 0 {
-            if case .user = item { bounds.append(index) }
+            if let key = boundaries.anchors[item.id] {
+                starts.append((index, key))
+            } else if opensTurn(item, boundaries) {
+                starts.append((index, item.id))
+            }
         }
-        bounds.append(items.count)
-        return zip(bounds, bounds.dropFirst()).map { $0..<$1 }
+        return starts.indices.map { position in
+            let end = position + 1 < starts.count ? starts[position + 1].index : items.count
+            return Segment(range: starts[position].index..<end, key: starts[position].key)
+        }
+    }
+
+    private static func opensTurn(_ item: TranscriptItem, _ boundaries: TurnBoundaries) -> Bool {
+        switch item {
+        case .user(let message): !boundaries.deferred.contains(message.id)
+        case .notice(let notice): notice.opensTurn
+        case .assistant, .tool: false
+        }
     }
 
     private static func fold(
-        _ items: [TranscriptItem], _ turn: Range<Int>,
+        _ items: [TranscriptItem], _ segment: Segment,
         starts: [String: Date], ends: [String: Date]
     ) -> WorkFold? {
+        let turn = segment.range
         guard turn.contains(where: { isCountedTool(items[$0]) }),
             let boundary = turn.last(where: { isWork(items[$0]) })
         else { return nil }
         let folded = (turn.lowerBound...boundary).filter { isFoldable(items[$0]) }
         guard let first = folded.first else { return nil }
-        let key = items[turn.lowerBound].id
-        let stamps = turn.compactMap { timestamp(items[$0]) }
+        let key = segment.key
+        // A prompt sent mid-turn sits inside the turn it interrupted: its
+        // send time is not that turn's.
+        let stamps = turn.compactMap { index -> Date? in
+            if index != turn.lowerBound, case .user = items[index] { return nil }
+            return timestamp(items[index])
+        }
         let start = starts[key] ?? stamps.min()
         let end = ends[key] ?? stamps.max()
         var duration: TimeInterval?
@@ -150,5 +174,22 @@ public enum WorkLog {
         case .tool(let tool): tool.timestamp
         case .notice: nil
         }
+    }
+}
+
+/// Where turns begin besides a shown user item, kept by the store from live
+/// events (a reloaded transcript is in order and needs none).
+public struct TurnBoundaries: Sendable, Equatable {
+    /// Prompts sent while a turn ran (or still waiting in the queue): drawn
+    /// where they were sent, which is inside the running turn, so their own
+    /// position is no boundary.
+    public var deferred: Set<String>
+    /// The first item of a deferred prompt's turn, once it ran → the
+    /// prompt's id (its turn key).
+    public var anchors: [String: String]
+
+    public init(deferred: Set<String> = [], anchors: [String: String] = [:]) {
+        self.deferred = deferred
+        self.anchors = anchors
     }
 }
