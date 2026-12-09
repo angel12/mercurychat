@@ -193,6 +193,13 @@ final class ChatController: Identifiable {
     private var resumeBarrierGeneration: Int?
     private var resumeBarrierBuffer: [GatewayEvent] = []
 
+    /// The last resume found a turn running but sent no `inflight` snapshot
+    /// of it (a session authority never does). What streamed before the
+    /// resume, or while the socket was down, is missing or out of place on
+    /// screen and no later event carries it, so the saved transcript is
+    /// refetched once that turn ends.
+    private var refetchWhenTurnEnds = false
+
     /// Attachments for echoes still in flight or failed, keyed by echo id, so
     /// a retry re-uploads the same bytes. The failure path always detaches
     /// staged images server-side, so re-attaching on retry never doubles up.
@@ -262,6 +269,7 @@ final class ChatController: Identifiable {
         // snapshot, like the held events above.
         replayGeneration = nil
         replayBuffer = []
+        refetchWhenTurnEnds = false
         isLoading = true
         openingGeneration = generation
         defer {
@@ -429,6 +437,7 @@ final class ChatController: Identifiable {
                         "Couldn't load this session's history: \(Self.describe(error))"
                 }
                 applyResumeExtras(handle)
+                refetchWhenTurnEnds = store.running && handle.raw["inflight"]?.objectValue == nil
                 refreshForkPoint()
                 releaseResumeBarrier()
     }
@@ -957,6 +966,10 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
+        }
+        if refetchWhenTurnEnds, !store.running {
+            refetchWhenTurnEnds = false
+            Task { await reloadHistory() }
         }
         if let change = SessionHistoryChange(event: event) {
             // Another viewer rewound (checkpoint restore, /undo), reset or

@@ -558,6 +558,65 @@ struct AuthorityChatTests {
         #expect(notices(chat).isEmpty)
     }
 
+    /// A reconnect that can't replay re-resumes while a reply is streaming.
+    /// The authority's resume has no `inflight` snapshot, so the deltas sent
+    /// while the socket was down are gone: the reply on screen has a hole
+    /// (or, when hydrate drops the partial, only its tail). When the turn
+    /// ends, the saved transcript is refetched and the whole reply shows.
+    @Test(arguments: [
+        // The partial survives hydrate; " is" was sent while away.
+        ("first reply", "The answer"),
+        // The partial is a prefix of the previous reply, so hydrate drops it
+        // and the tail opens a bubble of its own.
+        ("The answer was 41.", "The answer"),
+    ])
+    func aFullResumeMidReplyShowsTheWholeReplyWhenTheTurnEnds(
+        previousReply: String, beforeDrop: String
+    ) async throws {
+        let script = Script()
+        let earlier: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": .string(previousReply)],
+        ]
+        script.setHistory(earlier)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        server.pushEvent("message.start", sessionID: "local-abc", payload: [:])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": .string(beforeDrop)])
+        #expect(await eventually { assistantTexts(chat).last == beforeDrop })
+
+        // The socket drops; the reconnect can't replay and re-resumes. The
+        // turn is still running and nothing of it is saved yet.
+        script.setHistory(earlier + [["id": 3, "role": "user", "content": "second ask"]])
+        script.set(
+            "session.resume",
+            .result([
+                "session_id": "local-abc", "stored_session_id": "local-abc", "messages": [],
+                "running": true, "authority_epoch": 1, "replay_epoch": "ep2", "last_sequence": 9,
+                "subscription_id": "sub-2", "revision": 4, "execution_generation": 3,
+                "pending": [], "prompts": [], "info": ["desktop_protocol": "hermes-gateway-v1"],
+            ]))
+        await chat.connectionBecameReady(isReconnect: true)
+        #expect(chat.store.running)
+
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": " 42."])
+        script.setHistory(
+            earlier + [
+                ["id": 3, "role": "user", "content": "second ask"],
+                ["id": 4, "role": "assistant", "content": "The answer is 42."],
+            ])
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc", payload: ["text": "The answer is 42."])
+        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
+        let whole = await eventually {
+            assistantTexts(chat).filter { !$0.isEmpty } == [previousReply, "The answer is 42."]
+        }
+        #expect(whole, "\(assistantTexts(chat))")
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+    }
+
     /// A rewind notice for another session on the socket is not this chat's.
     @Test func aRewindOfAnotherSessionIsIgnored() async throws {
         let script = Script()
