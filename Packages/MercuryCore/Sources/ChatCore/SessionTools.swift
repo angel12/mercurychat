@@ -1,8 +1,8 @@
 import Observation
 
-/// The canonical-only session tools (Phase 3).
+/// The canonical-only session tools (Phases 3–4).
 public enum SessionTool: Hashable, Sendable {
-    case branch, accountUsage, worktrees
+    case branch, accountUsage, worktrees, subagents, checkpoints
 }
 
 /// Which session tools this connection offers. Each needs the session
