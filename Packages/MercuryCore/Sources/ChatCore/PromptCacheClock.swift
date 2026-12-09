@@ -26,17 +26,40 @@ public enum PromptCacheClock {
         return "\(minutes)m"
     }
 
-    /// Every instant after `now` at which `timeLeft` changes: as each whole
-    /// minute left runs out, the last at the deadline itself (where the pill
-    /// turns cold). A `TimelineView(.explicit(...))` over these wakes once
-    /// per visible change and never per second.
-    public static func changeDates(until deadline: Date, from now: Date) -> [Date] {
+    /// How far past a minute boundary a wake lands. `timeLeft` floors, so
+    /// at the boundary instant itself (exactly `60k` left) the label still
+    /// reads `km`; it changes the instant after. `TimelineView` renders an
+    /// entry at exactly its date, so a wake ON the boundary would show the
+    /// old label for the whole following minute.
+    static let wakeLead: TimeInterval = 0.001
+
+    /// The first instant after `now` to render at so the pill shows the
+    /// label's next change (Desktop `promptCacheNextChangeMs`, nudged past
+    /// the boundary by `wakeLead`): as each whole minute left runs out, the
+    /// last at the deadline itself, where the pill turns cold. Nil at or past
+    /// the deadline.
+    public static func nextChange(until deadline: Date, from now: Date) -> Date? {
         let left = deadline.timeIntervalSince(now)
-        guard left > 0 else { return [] }
-        let steps = Int((left / 60).rounded(.down))
-        return (0...steps).reversed()
-            .map { deadline.addingTimeInterval(-60 * Double($0)) }
-            .filter { $0 > now }
+        guard left > 0 else { return nil }
+        let minutes = Int(left.rounded(.down)) / 60
+        guard minutes > 0 else { return deadline }
+        return deadline.addingTimeInterval(-60 * Double(minutes) + wakeLead)
+    }
+
+    /// Every `nextChange` from `now` to the deadline. A
+    /// `TimelineView(.explicit(...))` over these wakes once per visible
+    /// change and never per second; each wake renders the label that holds
+    /// until the next.
+    public static func changeDates(until deadline: Date, from now: Date) -> [Date] {
+        var dates: [Date] = []
+        var cursor = now
+        // `wakeLead > 0` makes each wake strictly later; the guard keeps a
+        // future edit from turning this into an endless loop.
+        while let next = nextChange(until: deadline, from: cursor), next > cursor {
+            dates.append(next)
+            cursor = next
+        }
+        return dates
     }
 
     /// VoiceOver label and tap detail. `time` formats the deadline's clock time.

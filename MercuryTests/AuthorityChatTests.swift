@@ -196,6 +196,27 @@ struct AuthorityChatTests {
         #expect(requests(server, "session.stats").last?.params == ["session_id": "local-abc"])
     }
 
+    /// Frames and replies can arrive out of order: a live usage frame that
+    /// lands while `session.stats` is in flight is newer than the reply, so
+    /// the reply is dropped.
+    @Test func aLiveFrameDuringStatsBeatsTheReply() async throws {
+        let script = Script()
+        let gate = TestReplyGate()
+        script.set("session.stats", .held(.result(["api_calls": 2, "prompt_cache_warm_until": 0.0]), gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let fresh = Date(timeIntervalSince1970: 1_765_200_421)
+        let refresh = Task { await chat.refreshCacheDeadline() }
+        #expect(await gate.reached.wait())
+        server.pushEvent(
+            "session.usage", sessionID: "local-abc",
+            payload: ["usage": ["calls": 3, "input": 1, "output": 1, "cache_warm_until": 1765200421.0]])
+        #expect(await eventually { chat.store.cacheWarmUntil == fresh })
+        gate.open()
+        await refresh.value
+        #expect(chat.store.cacheWarmUntil == fresh)
+    }
+
     @Test func aReconnectRefreshesTheCacheDeadline() async throws {
         let script = Script()
         script.set("session.stats", .result(["api_calls": 2, "prompt_cache_warm_until": 1765200421.0]))

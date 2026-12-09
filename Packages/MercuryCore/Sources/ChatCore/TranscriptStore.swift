@@ -90,6 +90,12 @@ public final class TranscriptStore {
     /// (`0.0` on the wire) means cold; nil means unknown.
     public private(set) var cacheWarmUntil: Date?
 
+    /// Bumped on every usage write (`applyUsageTick`). A caller that asks
+    /// for usage out of band (`session.stats`) captures it before the
+    /// request and drops the reply if a live frame landed meanwhile: frames
+    /// and replies can arrive out of order, and the frame is newer.
+    public private(set) var usageRevision = 0
+
     /// Latest turn error (`message.complete` with `status: "error"`).
     public private(set) var lastError: String?
 
@@ -788,6 +794,7 @@ public final class TranscriptStore {
     public func applyUsageTick(_ tick: UsageTick) {
         if let usage = tick.usage { sessionUsage = usage }
         cacheWarmUntil = tick.merged(into: cacheWarmUntil)
+        usageRevision += 1
     }
 
     private func applyTodos(_ state: TodoState) {

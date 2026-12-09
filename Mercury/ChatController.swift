@@ -598,12 +598,17 @@ final class ChatController: Identifiable {
 
     /// Re-read the prompt-cache deadline (`session.stats`). Keep-alive
     /// `session.usage` frames sent while the socket was down or the app was
-    /// suspended were never seen, so the held deadline can be stale.
+    /// suspended were never seen, so the held deadline can be stale. A live
+    /// usage frame applied while the request is in flight is newer than the
+    /// reply (frames and results can arrive out of order), so the reply is
+    /// dropped then.
     func refreshCacheDeadline() async {
         guard let runtimeID, !isInvalidated else { return }
         let generation = beginGeneration
+        let usageRevision = store.usageRevision
         guard let tick = try? await connection.sessionStats(sessionID: runtimeID),
-            generation == beginGeneration, runtimeID == self.runtimeID
+            generation == beginGeneration, runtimeID == self.runtimeID,
+            usageRevision == store.usageRevision
         else { return }
         store.applyUsageTick(tick)
     }

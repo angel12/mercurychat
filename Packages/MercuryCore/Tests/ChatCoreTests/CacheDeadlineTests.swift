@@ -60,6 +60,21 @@ struct CacheDeadlineTests {
         #expect(store.sessionUsage?.calls == 4)
     }
 
+    @Test func everyUsageWriteBumpsTheRevision() throws {
+        let store = TranscriptStore()
+        #expect(store.usageRevision == 0)
+        store.apply(event("session.usage", #"{"prompt_cache_warm_until":0.0}"#))
+        #expect(store.usageRevision == 1)
+        store.apply(event("message.start"))
+        store.apply(event("message.complete", #"{"text":"ok","status":"complete","usage":{"calls":1}}"#))
+        #expect(store.usageRevision == 2)
+        store.applyUsageTick(try #require(UsageTick(usage: json(#"{"calls":2}"#))))
+        #expect(store.usageRevision == 3)
+        // A frame that is not usage at all writes nothing.
+        store.apply(event("session.usage", "[]"))
+        #expect(store.usageRevision == 3)
+    }
+
     @Test func countdownLabels() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(30), now: now) == "<1m")
@@ -81,10 +96,67 @@ struct CacheDeadlineTests {
 
     @Test func oneWakePerChange() {
         let now = Date(timeIntervalSince1970: 1_000_000)
+        let lead = PromptCacheClock.wakeLead
         #expect(PromptCacheClock.changeDates(until: now.addingTimeInterval(150), from: now) == [
-            now.addingTimeInterval(30), now.addingTimeInterval(90), now.addingTimeInterval(150),
+            now.addingTimeInterval(30 + lead), now.addingTimeInterval(90 + lead), now.addingTimeInterval(150),
         ])
         #expect(PromptCacheClock.changeDates(until: now.addingTimeInterval(-1), from: now).isEmpty)
+    }
+
+    /// The label and the next wake at points across a countdown: each wake
+    /// lands just past the boundary where the label text changes, the last
+    /// at the deadline itself (the switch to cold).
+    @Test func labelAndNextWake() {
+        let deadline = Date(timeIntervalSince1970: 2_000_000)
+        let lead = PromptCacheClock.wakeLead
+        func at(_ left: TimeInterval) -> (String, Date?) {
+            let now = deadline.addingTimeInterval(-left)
+            return (
+                PromptCacheClock.timeLeft(until: deadline, now: now),
+                PromptCacheClock.nextChange(until: deadline, from: now)
+            )
+        }
+        #expect(at(30) == ("<1m", deadline))
+        #expect(at(59.9) == ("<1m", deadline))
+        // Exactly 60 left is the last instant of "1m": "<1m" starts right after.
+        #expect(at(60) == ("1m", deadline.addingTimeInterval(-60 + lead)))
+        #expect(at(61) == ("1m", deadline.addingTimeInterval(-60 + lead)))
+        #expect(at(119) == ("1m", deadline.addingTimeInterval(-60 + lead)))
+        #expect(at(150) == ("2m", deadline.addingTimeInterval(-120 + lead)))
+        #expect(at(3930) == ("1h 5m", deadline.addingTimeInterval(-3900 + lead)))
+        // Past (or at) the deadline: cold, nothing left to wake for.
+        let past = deadline.addingTimeInterval(5)
+        #expect(PromptCacheClock.phase(until: deadline, now: past) == .cold)
+        #expect(PromptCacheClock.nextChange(until: deadline, from: past) == nil)
+        #expect(PromptCacheClock.nextChange(until: deadline, from: deadline) == nil)
+        #expect(PromptCacheClock.changeDates(until: deadline, from: past).isEmpty)
+    }
+
+    /// What the TimelineView relies on: the label rendered AT each wake is
+    /// the one that holds until the next wake, and differs from the label
+    /// just before it. The live pill reaches `<1m` before turning cold.
+    @Test func eachWakeRendersTheLabelThatHoldsUntilTheNext() {
+        let deadline = Date(timeIntervalSince1970: 2_000_000)
+        // Probes one lead before a wake sit before its boundary (the label
+        // changes only past it).
+        let probe = 2 * PromptCacheClock.wakeLead
+        for left in [30.0, 60, 61, 125.5, 3600, 3930] {
+            let now = deadline.addingTimeInterval(-left)
+            let wakes = PromptCacheClock.changeDates(until: deadline, from: now)
+            #expect(wakes.last == deadline)
+            #expect(wakes == wakes.sorted() && Set(wakes).count == wakes.count)
+            var labels: [String] = []
+            for (index, wake) in wakes.enumerated() where wake < deadline {
+                let label = PromptCacheClock.timeLeft(until: deadline, now: wake)
+                let next = index + 1 < wakes.count ? wakes[index + 1] : deadline
+                // Holds through the interval up to the next wake.
+                #expect(PromptCacheClock.timeLeft(until: deadline, now: next.addingTimeInterval(-probe)) == label)
+                // And is a change from just before this wake.
+                #expect(PromptCacheClock.timeLeft(until: deadline, now: wake.addingTimeInterval(-probe)) != label)
+                labels.append(label)
+            }
+            if left >= 60 { #expect(labels.last == "<1m") }
+        }
     }
 
     @Test func detailCopy() {
