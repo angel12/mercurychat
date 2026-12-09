@@ -179,6 +179,26 @@ struct MultiWindowChatTests {
         #expect(a.store.title == nil)
     }
 
+    // MARK: Resume title
+
+    /// A resume whose handle carries no title (a fresh branch's info is
+    /// lazy) heads the chat with the listed row's title, not "Session"; a
+    /// later session.info title still wins.
+    @Test func aResumeWithoutATitleSeedsTheRowsTitle() async throws {
+        let (model, server, cleanup) = try await connectedModel(Script())
+        defer { cleanup() }
+        let chat = try #require(model.openChat(profile: nil))
+        let row = try #require(
+            SessionSummary(json: ["session_id": "stored-t", "title": "Parent chat #2"]))
+
+        await chat.begin(.resume(row))
+        try #require(chat.runtimeID != nil)
+        #expect(chat.store.title == "Parent chat #2")
+
+        server.pushEvent("session.info", sessionID: "rt-t", payload: ["title": "Fix the bug"])
+        #expect(await eventually { chat.store.title == "Fix the bug" })
+    }
+
     // MARK: Shared runtimes
 
     @Test func aSharedRuntimeIsClosedOnlyByTheLastChat() async throws {

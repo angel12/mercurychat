@@ -138,6 +138,7 @@ private struct ChatContentView: View {
     /// (desktop parity) and offers the Routines sheet from the toolbar.
     var botContext: ChatView.BotChatContext?
     @State private var routinesShown = false
+    @State private var branchFailure: BranchFailure?
     @State private var settingsShown = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var isOnScreen = false
@@ -215,12 +216,24 @@ private struct ChatContentView: View {
         .onChange(of: controller.store.pendingSecret) { _, request in
             if let request { activeSheet = .secret(request) } else if isSecret { activeSheet = nil }
         }
+        .alert(
+            "Couldn't branch this chat",
+            isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
+            presenting: branchFailure
+        ) { failure in
+            Button("Retry") { startBranch(failure.request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(failure.message)
+        }
     }
 
     /// The chat column and the modifiers that keep it and the controller in step.
     private var chatSurface: some View {
         VStack(spacing: 0) {
             transcript
+                .environment(\.branchAction, branchAction)
+                .environment(\.openForkParent, openForkParent)
             promptCards
             SessionStatusStack(controller: controller)
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
@@ -417,6 +430,9 @@ private struct ChatContentView: View {
                 .buttonStyle(.borderless)
                 .frame(maxWidth: .infinity)
             }
+            if controller.store.forkMarkerPlacement == .top, let fork = controller.store.forkPoint {
+                forkMarker(fork)
+            }
             ForEach(controller.store.items) { item in
                 if isWaitingInQueue(item) {
                     // Shown in the queue panel until its turn starts. The row
@@ -434,6 +450,11 @@ private struct ChatContentView: View {
                 } else {
                     itemView(item)
                         .id(item.id)
+                }
+                if case .after(let anchor)? = controller.store.forkMarkerPlacement, anchor == item.id,
+                    let fork = controller.store.forkPoint
+                {
+                    forkMarker(fork)
                 }
             }
             if let generating = controller.store.generatingToolName {
@@ -473,7 +494,53 @@ private struct ChatContentView: View {
     private func itemView(_ item: TranscriptItem) -> some View {
         TranscriptItemView(
             item: item,
-            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } })
+            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } },
+            branch: branchState(for: item))
+    }
+
+    /// The reply's branch item as a plain value. `running` and the gating
+    /// are read here, at the list level, not inside each bubble.
+    private func branchState(for item: TranscriptItem) -> BranchMenuState {
+        guard case .assistant(let message) = item else { return .hidden }
+        return BranchMenuState(
+            isAvailable: controller.sessionTools.isAvailable(.branch),
+            running: controller.store.running, rowID: message.rowID)
+    }
+
+    /// The tap behind every reply's "Branch in new chat"; equal across body
+    /// passes for the same chat, so setting it doesn't redraw the bubbles.
+    private var branchAction: BranchAction {
+        BranchAction(chatID: controller.id) { [controller] rowID in
+            guard let sessionID = controller.branchSessionID else { return }
+            startBranch(
+                BranchRequest(
+                    sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
+                    replacesOpenChat: true))
+        }
+    }
+
+    /// The "Branched from …" divider: an ordinary row, keyed by the branch.
+    private func forkMarker(_ fork: ForkPoint) -> some View {
+        ForkMarkerRow(parentTitle: fork.parentTitle, parentID: fork.parentID)
+            .id(ForkMarker.rowID(sessionID: fork.sessionID))
+    }
+
+    /// The fork marker's parent-title tap; equal across body passes for the
+    /// same chat, like `branchAction`.
+    private var openForkParent: OpenForkParentAction {
+        OpenForkParentAction(chatID: controller.id) { [model, navigation, controller] parentID in
+            if let parent = model.sessionSummary(for: parentID, profile: controller.branchProfile) {
+                navigation.route = .session(parent)
+            }
+        }
+    }
+
+    private func startBranch(_ request: BranchRequest) {
+        Task {
+            if case .failed(let message) = await model.branch(request, in: navigation) {
+                branchFailure = BranchFailure(request: request, message: message)
+            }
+        }
     }
 
     private func workFold(for item: TranscriptItem) -> WorkFold? {

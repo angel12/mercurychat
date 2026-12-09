@@ -494,6 +494,25 @@ struct TranscriptStoreTests {
         #expect(store.running)
     }
 
+    @Test func aSeededTitleFillsInUntilSessionInfoSuppliesOne() {
+        let store = TranscriptStore()
+        store.seedTitle("")
+        store.seedTitle(nil)
+        #expect(store.title == nil)
+
+        store.apply(event("session.info", #"{"lazy": true, "title": "placeholder"}"#))
+        store.seedTitle("Parent chat #2")
+        #expect(store.title == "Parent chat #2")
+
+        store.seedTitle("Something else")  // never replaces a title
+        #expect(store.title == "Parent chat #2")
+
+        store.apply(event("session.info", #"{"title": "Fix the bug"}"#))
+        #expect(store.title == "Fix the bug")  // session.info wins
+        store.seedTitle("Parent chat #2")
+        #expect(store.title == "Fix the bug")
+    }
+
     @Test func unknownEventsAreTolerated() {
         let store = TranscriptStore()
         store.apply(event("pet.changed", #"{"mood": "happy"}"#))
@@ -573,6 +592,63 @@ struct TranscriptHydrationTests {
         }
         #expect(bubble.reasoning == "greet")
         #expect(bubble.rowID == 2)
+    }
+
+    /// A rewind reload (checkpoint restore that removed the newest turn):
+    /// the page is the whole truth, so a turn that streamed live and is no
+    /// longer on it goes; a prompt not yet accepted stays. The default
+    /// hydrate keeps that live turn, as it always has.
+    @Test func replacingHydrateDropsTheLiveTurnButKeepsUnsentPrompts() {
+        func liveTurn(_ store: TranscriptStore) {
+            store.hydrate(rows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#))
+            store.appendUserMessage("second ask")
+            store.apply(event("message.start", #"{"turn_id": "t2"}"#))
+            store.apply(event("tool.start", #"{"tool_id": "c1", "name": "terminal", "context": "ls"}"#))
+            store.apply(event("tool.complete", #"{"tool_id": "c1", "name": "terminal", "result": "files"}"#))
+            store.apply(event("message.delta", #"{"text": "second reply"}"#))
+            store.apply(event("message.complete", #"{"text": "second reply", "status": "complete"}"#))
+            store.apply(event("session.info", #"{"running": false}"#))
+            store.appendUserMessage("never sent", state: .failed)
+        }
+        let rewound = rows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#)
+        func texts(_ store: TranscriptStore) -> [String] {
+            store.items.compactMap { item in
+                switch item {
+                case .user(let m): return "u:" + m.text
+                case .assistant(let m): return "a:" + m.text
+                case .tool: return "tool"
+                case .notice: return nil
+                }
+            }
+        }
+
+        let kept = TranscriptStore()
+        liveTurn(kept)
+        kept.hydrate(rewound)
+        #expect(texts(kept).contains("u:second ask"))
+        #expect(texts(kept).contains("a:second reply"))
+
+        let replaced = TranscriptStore()
+        liveTurn(replaced)
+        #expect(!replaced.running)
+        replaced.hydrate(rewound, replacingLive: true)
+        #expect(texts(replaced) == ["u:first ask", "a:first reply", "u:never sent"])
+        #expect(replaced.items.count == 3)  // the live turn's header notice is gone too
+        guard case .user(let failed) = replaced.items[2] else {
+            Issue.record("expected the failed echo last")
+            return
+        }
+        #expect(failed.sendState == .failed)
+
+        // The store keeps working: the next live turn appends after the page.
+        replaced.apply(event("message.start", #"{"turn_id": "t3"}"#))
+        replaced.apply(event("message.delta", #"{"text": "third"}"#))
+        #expect(texts(replaced).last == "a:third")
+        // A later default hydrate still reconciles against the new prefix.
+        replaced.apply(event("message.complete", #"{"text": "third", "status": "complete"}"#))
+        replaced.apply(event("session.info", #"{"running": false}"#))
+        replaced.hydrate(rewound + rows(#"[{"id": 3, "role": "assistant", "content": "third"}]"#))
+        #expect(texts(replaced) == ["u:first ask", "a:first reply", "a:third", "u:never sent"])
     }
 
     @Test func hydrationDropsPersistedLiveEchoesKeepsStreaming() {

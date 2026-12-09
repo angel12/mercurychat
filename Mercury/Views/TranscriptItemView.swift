@@ -7,6 +7,10 @@ struct TranscriptItemView: View {
     let item: TranscriptItem
     /// Called with the message id when the user taps retry on a failed send.
     var onRetryUser: ((String) -> Void)? = nil
+    /// "Branch in new chat" on assistant replies. A plain value (the tap
+    /// goes through `\.branchAction`), so unchanged bubbles still diff out
+    /// on every streamed token.
+    var branch: BranchMenuState = .hidden
 
     var body: some View {
         switch item {
@@ -19,13 +23,102 @@ struct TranscriptItemView: View {
             {
                 EmptyView()
             } else {
-                AssistantBubble(message: message)
+                AssistantBubble(message: message, branch: branch)
             }
         case .tool(let tool):
             ToolRow(tool: tool)
         case .notice(let notice):
             NoticeRow(notice: notice)
         }
+    }
+}
+
+/// "Branched from Parent title": the divider where a branch's copied
+/// history ends. The parent title opens the parent chat through
+/// `\.openForkParent`, so the row holds only values and diffs out while a
+/// reply streams.
+struct ForkMarkerRow: View {
+    let parentTitle: String
+    let parentID: String
+    @Environment(\.openForkParent) private var openForkParent
+
+    var body: some View {
+        HStack(spacing: 8) {
+            rule
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                    .accessibilityHidden(true)
+                Text("Branched from")
+                Button {
+                    openForkParent?(parentID)
+                } label: {
+                    Text(parentTitle).italic().lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .disabled(openForkParent == nil)
+                .accessibilityHint("Opens the parent chat")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .layoutPriority(1)
+            rule
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var rule: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.3))
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Opens a branch's parent chat from the fork marker, by the parent's
+/// stored id. Set once per chat by `ChatContentView`; Equatable by the chat
+/// it belongs to, like `BranchAction`.
+struct OpenForkParentAction: Equatable {
+    let chatID: UUID
+    let perform: @MainActor (String) -> Void
+
+    @MainActor func callAsFunction(_ parentID: String) { perform(parentID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
+}
+
+private struct OpenForkParentKey: EnvironmentKey {
+    static let defaultValue: OpenForkParentAction? = nil
+}
+
+extension EnvironmentValues {
+    var openForkParent: OpenForkParentAction? {
+        get { self[OpenForkParentKey.self] }
+        set { self[OpenForkParentKey.self] = newValue }
+    }
+}
+
+/// "Branch in new chat" from a reply, through the given persisted row id.
+/// Set once per chat by `ChatContentView`; Equatable by the chat it belongs
+/// to, so re-setting it on each body pass doesn't invalidate the bubbles.
+struct BranchAction: Equatable {
+    let chatID: UUID
+    let perform: @MainActor (Int) -> Void
+
+    @MainActor func callAsFunction(_ rowID: Int) { perform(rowID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
+}
+
+private struct BranchActionKey: EnvironmentKey {
+    static let defaultValue: BranchAction? = nil
+}
+
+extension EnvironmentValues {
+    var branchAction: BranchAction? {
+        get { self[BranchActionKey.self] }
+        set { self[BranchActionKey.self] = newValue }
     }
 }
 
@@ -129,6 +222,8 @@ private struct UserBubble: View {
 
 private struct AssistantBubble: View {
     let message: AssistantMessage
+    var branch: BranchMenuState = .hidden
+    @Environment(\.branchAction) private var branchAction
     @State private var showThinking = false
 
     var body: some View {
@@ -156,6 +251,41 @@ private struct AssistantBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal)
+        .replyMenu(shown: branch.showsReplyMenu) { menu }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        // A context menu takes the long-press from the selectable text on
+        // iOS (and replaces its menu on macOS), so it offers Copy itself.
+        // Attached only where Branch is offered: everywhere else the bubble
+        // keeps the text-selection behavior.
+        Button {
+            copyToPasteboard(message.text)
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+        }
+        .disabled(message.text.isEmpty)
+        if branch != .hidden, let branchAction {
+            Button {
+                if case .enabled(let rowID) = branch { branchAction(rowID) }
+            } label: {
+                Label("Branch in new chat", systemImage: "arrow.triangle.branch")
+            }
+            .disabled(branch.disabledReason != nil)
+            if let reason = branch.disabledReason {
+                Text(reason)
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(string, forType: .string)
+        #else
+            UIPasteboard.general.string = string
+        #endif
     }
 
     private var thinkingSection: some View {
@@ -363,5 +493,18 @@ struct WorkLogRow: View {
         .padding(.horizontal)
         .accessibilityLabel("\(fold.title), \(expanded ? "expanded" : "collapsed")")
         .accessibilityHint(expanded ? "Hides this turn's work" : "Shows this turn's work")
+    }
+}
+
+private extension View {
+    /// The reply's context menu, only when `shown`. The gating behind it
+    /// flips rarely (per connection), so the identity change is cheap.
+    @ViewBuilder
+    func replyMenu<Menu: View>(shown: Bool, @ViewBuilder _ menu: () -> Menu) -> some View {
+        if shown {
+            contextMenu { menu() }
+        } else {
+            self
+        }
     }
 }

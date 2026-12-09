@@ -83,7 +83,12 @@ final class ChatController: Identifiable {
         return runtimeID == nil ? "Opening session…" : "Loading history…"
     }
     private var openingGeneration: Int?
-    private(set) var canLoadOlder = false
+    /// Sends parked while the session opens: resumed when a runtime is
+    /// adopted, when the open ends either way, or when the chat is discarded.
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var canLoadOlder = false {
+        didSet { store.setHasOlderHistory(canLoadOlder) }
+    }
     var errorMessage: String?
     /// Transcript history couldn't be fetched (initial hydration or an
     /// older page). Tracked separately from `errorMessage` so the retry
@@ -102,6 +107,22 @@ final class ChatController: Identifiable {
     /// `/new` or `/reset` in a regular chat: the view opens a new session
     /// (the server's slash worker can't fork this socket's session).
     var onNewChatRequested: (() -> Void)?
+    /// The connection's session-tool gating (AppModel hands every chat the
+    /// same instance; a chat made elsewhere keeps its own, never available).
+    @ObservationIgnored var sessionTools = SessionToolSupport()
+    /// The id a branch of this chat names: the canonical runtime id is the
+    /// stored id.
+    var branchSessionID: String? { runtimeID ?? storedID }
+    var branchProfile: String? { effectiveProfile ?? profile }
+    /// This chat's fork point from the session lists (AppModel).
+    @ObservationIgnored var forkPointLookup: ((String) -> ForkPoint?)?
+
+    /// Look the fork point up again. A session's fork point never changes,
+    /// so a list that no longer holds the row leaves the marker alone.
+    func refreshForkPoint() {
+        guard let storedID, let point = forkPointLookup?(storedID) else { return }
+        store.setForkPoint(point)
+    }
     /// Bare `/model` or `/reasoning`: the view presents the session settings.
     var settingsRequested = false
     /// A slash command asked to put text in the composer (`/undo`). The view
@@ -125,6 +146,9 @@ final class ChatController: Identifiable {
     /// Opaque cursor for the next older page (v1 gateway, latest-order pages);
     /// nil from older servers, which keeps the offset path.
     private var olderCursor: String?
+    /// Bumped when the server rewrites this session's history (a rewind
+    /// reload): a page fetched before then is stale and must not land.
+    private var historyGeneration = 0
     private static let pageSize = 100
 
     /// Profile the current session was actually resumed under
@@ -173,6 +197,13 @@ final class ChatController: Identifiable {
     private var resumeBarrierGeneration: Int?
     private var resumeBarrierBuffer: [GatewayEvent] = []
 
+    /// The last resume found a turn running but sent no `inflight` snapshot
+    /// of it (a session authority never does). What streamed before the
+    /// resume, or while the socket was down, is missing or out of place on
+    /// screen and no later event carries it, so the saved transcript is
+    /// refetched once that turn ends.
+    private var refetchWhenTurnEnds = false
+
     /// Attachments for echoes still in flight or failed, keyed by echo id, so
     /// a retry re-uploads the same bytes. The failure path always detaches
     /// staged images server-side, so re-attaching on retry never doubles up.
@@ -210,6 +241,21 @@ final class ChatController: Identifiable {
         isInvalidated = true
         beginGeneration += 1
         processMonitor.detach()
+        releaseOpenWaiters()
+    }
+
+    /// Wake every send parked behind the open; each re-checks `runtimeID`.
+    private func releaseOpenWaiters() {
+        let waiters = openWaiters
+        openWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Parks the caller until the open in flight adopts a runtime or ends.
+    /// Returns at once when no open is running.
+    private func waitForOpen() async {
+        guard runtimeID == nil, openingGeneration != nil, !isInvalidated else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
     }
 
     func begin(_ mode: Mode) async {
@@ -231,12 +277,14 @@ final class ChatController: Identifiable {
         // snapshot, like the held events above.
         replayGeneration = nil
         replayBuffer = []
+        refetchWhenTurnEnds = false
         isLoading = true
         openingGeneration = generation
         defer {
             if generation == beginGeneration {
                 isLoading = false
                 openingGeneration = nil
+                releaseOpenWaiters()
             }
         }
         // Learn the epoch this session's seqs are stamped under (#93). The
@@ -360,6 +408,10 @@ final class ChatController: Identifiable {
                     storedID: session.storedID, profile: profile)
                 guard generation == beginGeneration else { return }
                 adopt(handle)
+                // A fresh branch (or any session whose resume info is lazy
+                // or untitled) would otherwise head as "Session".
+                store.seedTitle(handle.title)
+                store.seedTitle(session.title)
                 resumeBarrierGeneration = generation
                 resumeBarrierBuffer = []
                 var page = await hydration
@@ -393,6 +445,8 @@ final class ChatController: Identifiable {
                         "Couldn't load this session's history: \(Self.describe(error))"
                 }
                 applyResumeExtras(handle)
+                refetchWhenTurnEnds = store.running && handle.raw["inflight"]?.objectValue == nil
+                refreshForkPoint()
                 releaseResumeBarrier()
     }
 
@@ -454,26 +508,60 @@ final class ChatController: Identifiable {
     func retryHistory() async {
         historyError = nil
         if loadedOffset == 0 {
-            guard let storedID, !isLoading else { return }
-            let generation = beginGeneration
-            isLoading = true
-            defer { if generation == beginGeneration { isLoading = false } }
-            let page = await Self.fetchPage(
-                connection, storedID: storedID, offset: 0,
-                profile: effectiveProfile ?? profile)
-            guard generation == beginGeneration else { return }
-            switch page {
-            case .success(let page):
-                store.hydrate(page.messages)
-                loadedOffset = page.messages.count
-                olderCursor = page.nextCursor
-                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
-            case .failure(let error):
-                historyError =
-                    "Couldn't load this session's history: \(Self.describe(error))"
-            }
+            await loadFirstPage()
         } else {
             await loadOlderMessages()
+        }
+    }
+
+    /// Refetch the newest page after the server rewound this session's
+    /// history (checkpoint restore), replacing the transcript: hydrated
+    /// rows, older pages already scrolled in, and live rows alike. Runs even
+    /// while an older-page fetch is in flight; bumping `historyGeneration`
+    /// discards that page when it lands.
+    private func reloadHistory() async {
+        historyError = nil
+        historyGeneration += 1
+        await loadFirstPage(replacingLive: true)
+    }
+
+    /// Fetch the newest transcript page and hydrate the store from it.
+    /// `hydrate` replaces the whole hydrated prefix, so older pages already
+    /// prepended go too; paging restarts from this page. A failure resets
+    /// paging so a retry hydrates from the top. `replacingLive` is the
+    /// rewind reload: it also drops live rows and doesn't wait its turn
+    /// behind `isLoading`.
+    private func loadFirstPage(replacingLive: Bool = false) async {
+        guard let storedID, replacingLive || !isLoading else { return }
+        let generation = beginGeneration
+        let history = historyGeneration
+        // An open in flight owns `isLoading` (and its progress row).
+        let ownsLoading = openingGeneration != beginGeneration
+        isLoading = true
+        defer {
+            if ownsLoading, generation == beginGeneration, history == historyGeneration {
+                isLoading = false
+            }
+        }
+        let page = await Self.fetchPage(
+            connection, storedID: storedID, offset: 0,
+            profile: effectiveProfile ?? profile)
+        guard generation == beginGeneration, history == historyGeneration else { return }
+        switch page {
+        case .success(let page):
+            // A turn may have started during the restore RPC or this fetch
+            // (another device, a released queue row): its live rows are
+            // not in the page, so keep them and merge as usual.
+            store.hydrate(page.messages, replacingLive: replacingLive && !store.running)
+            loadedOffset = page.messages.count
+            olderCursor = page.nextCursor
+            canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
+        case .failure(let error):
+            loadedOffset = 0
+            olderCursor = nil
+            canLoadOlder = false
+            historyError =
+                "Couldn't load this session's history: \(Self.describe(error))"
         }
     }
 
@@ -490,6 +578,7 @@ final class ChatController: Identifiable {
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
+        releaseOpenWaiters()
         if handle.desktopContract != nil {
             // session.info payloads flow through the store; seed the header
             // chips from the handle for the first paint.
@@ -898,6 +987,19 @@ final class ChatController: Identifiable {
             flushPendingDeltas()
             store.apply(event)
         }
+        if refetchWhenTurnEnds, !store.running {
+            refetchWhenTurnEnds = false
+            Task { await reloadHistory() }
+        }
+        if let change = SessionHistoryChange(event: event) {
+            // Another viewer rewound (checkpoint restore, /undo), reset or
+            // compacted this chat. A restore or compaction made here
+            // refetches too; the newer reload wins.
+            Task {
+                await reloadHistory()
+                if let notice = change.notice { store.appendNotice(notice) }
+            }
+        }
         // A session.title event may also rename; keep the stored id fresh
         // if the server re-anchors it.
         if event.type == GatewayEvent.Kind.sessionInfo,
@@ -1015,6 +1117,10 @@ final class ChatController: Identifiable {
     }
 
     private func performDispatch(text: String, echoID: String) async {
+        // Sent while the chat is still opening (Send only checks for text):
+        // hold the echo at "sending" until the open settles, rather than
+        // failing it with nothing sent.
+        if runtimeID == nil { await waitForOpen() }
         guard let runtimeID else {
             store.setUserMessageState(id: echoID, .failed)
             return
@@ -1236,6 +1342,96 @@ final class ChatController: Identifiable {
         try await connection.loadModelOptions(sessionID: runtimeID)
     }
 
+    /// `session.account_usage` for this chat. A -32601 hides the row.
+    func loadAccountUsage() async throws -> AccountUsage {
+        guard let runtimeID else { throw HermesError.notConnected }
+        do {
+            return try await connection.accountUsage(sessionID: runtimeID)
+        } catch let error as HermesError where error.isMethodNotFound {
+            sessionTools.noteMissing(.accountUsage)
+            throw error
+        }
+    }
+
+    /// `session.worktrees` for this chat; empty when unavailable or on any
+    /// error (a secondary surface: logged, never shown). A -32601 hides it.
+    func loadWorktrees() async -> [SessionWorktree] {
+        guard let runtimeID, sessionTools.isAvailable(.worktrees) else { return [] }
+        do {
+            return try await connection.sessionWorktrees(sessionID: runtimeID)
+        } catch is CancellationError {
+            return []  // the sheet's task was cancelled (push/pop); not a failure
+        } catch {
+            if (error as? HermesError)?.isMethodNotFound == true { sessionTools.noteMissing(.worktrees) }
+            Self.logger.error("session.worktrees failed: \(Self.describe(error))")
+            return []
+        }
+    }
+
+    /// Runs a canonical session-tool call for this chat: notes -32601 as
+    /// missing (hiding the surface) and rethrows everything.
+    private func sessionToolCall<T>(
+        _ tool: SessionTool, _ body: (String) async throws -> T
+    ) async throws -> T {
+        guard let runtimeID else { throw HermesError.notConnected }
+        guard sessionTools.isAvailable(tool) else { throw SessionToolUnavailable() }
+        do {
+            return try await body(runtimeID)
+        } catch let error as HermesError where error.isMethodNotFound {
+            sessionTools.noteMissing(tool)
+            throw error
+        }
+    }
+
+    func loadSubagents() async throws -> SubagentRoster {
+        try await sessionToolCall(.subagents) { try await connection.listSubagents(sessionID: $0) }
+    }
+
+    func loadSubagentTail(_ subagentID: String) async throws -> SubagentTail {
+        try await sessionToolCall(.subagents) {
+            try await connection.subagentTail(sessionID: $0, subagentID: subagentID)
+        }
+    }
+
+    func steerSubagent(_ subagentID: String, text: String) async throws -> SteerOutcome {
+        try await sessionToolCall(.subagents) {
+            try await connection.steerSubagent(sessionID: $0, subagentID: subagentID, text: text)
+        }
+    }
+
+    /// Hard-interrupts one child. False when it had already finished.
+    func stopSubagent(_ subagentID: String) async throws -> Bool {
+        try await sessionToolCall(.subagents) {
+            try await connection.interruptSubagent(sessionID: $0, subagentID: subagentID)
+        }
+    }
+
+    func loadCheckpoints() async throws -> CheckpointList {
+        try await sessionToolCall(.checkpoints) { try await connection.listCheckpoints(sessionID: $0) }
+    }
+
+    func loadCheckpointDiff(_ hash: String) async throws -> CheckpointDiff {
+        try await sessionToolCall(.checkpoints) { try await connection.checkpointDiff(sessionID: $0, hash: hash) }
+    }
+
+    /// True while a restore (its RPC and any transcript refetch) runs.
+    private(set) var restoreInFlight = false
+
+    /// Whole-tree safe restore. The server may remove the newest turn; when
+    /// it does, the transcript is refetched so the removed rows go away.
+    /// One at a time: each server restore rewinds a turn, so a second one
+    /// overlapping the first would drop a turn the user never chose.
+    func restoreCheckpoint(_ hash: String) async throws -> CheckpointRestore {
+        guard !store.running, !restoreInFlight else { throw HermesError.sessionBusy(message: nil) }
+        restoreInFlight = true
+        defer { restoreInFlight = false }
+        let result = try await sessionToolCall(.checkpoints) {
+            try await connection.restoreCheckpoint(sessionID: $0, hash: hash)
+        }
+        if result.historyRemoved > 0 { await reloadHistory() }
+        return result
+    }
+
     /// Switch this chat's model only; the profile default stays. The new
     /// model shows once the server's `session.info` reports it.
     func switchModel(_ model: String, provider: String, confirmed: Bool = false) async
@@ -1346,12 +1542,14 @@ final class ChatController: Identifiable {
         // session — while it is in flight, and the late page belongs to the
         // session it was fetched for, not to the one now on screen.
         let generation = beginGeneration
+        let history = historyGeneration
         isLoading = true
-        defer { if generation == beginGeneration { isLoading = false } }
+        defer { if generation == beginGeneration, history == historyGeneration { isLoading = false } }
         let result = await Self.fetchPage(
             connection, storedID: storedID, offset: olderCursor == nil ? loadedOffset : 0,
             beforeCursor: olderCursor, profile: effectiveProfile ?? profile)
-        guard generation == beginGeneration, storedID == self.storedID else { return }
+        guard generation == beginGeneration, history == historyGeneration, storedID == self.storedID
+        else { return }
         switch result {
         case .success(let page):
             store.prependOlder(page.messages)
@@ -1688,4 +1886,10 @@ enum ApprovalChoiceCopy {
         default: return choice.capitalized
         }
     }
+}
+
+/// A session tool was already hidden (the server answered -32601 before),
+/// so the call wasn't sent.
+struct SessionToolUnavailable: LocalizedError, Equatable {
+    var errorDescription: String? { "Not available on this server." }
 }

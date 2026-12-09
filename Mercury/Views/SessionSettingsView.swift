@@ -12,6 +12,9 @@ struct SessionSettingsView: View {
     @State private var approvalMode: ApprovalMode?
     @State private var error: String?
     @State private var busy = false
+    @State private var accountUsageShown = false
+    @State private var worktreeRows: [WorktreeRow] = []
+    @State private var subagentRoster: SubagentRoster?
 
     private var store: TranscriptStore { controller.store }
 
@@ -57,6 +60,46 @@ struct SessionSettingsView: View {
                     )
                 }
 
+                if controller.sessionTools.isAvailable(.accountUsage) {
+                    Section {
+                        Button("Account usage") { accountUsageShown = true }
+                    }
+                }
+
+                if !worktreeRows.isEmpty {
+                    Section("Worktrees") {
+                        ForEach(worktreeRows) { row in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.folder)
+                                Text("\(row.branch) · \(row.lanes)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(row.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+
+                if controller.sessionTools.isAvailable(.subagents), let roster = subagentRoster, !roster.isEmpty {
+                    Section {
+                        NavigationLink {
+                            SubagentsView(controller: controller)
+                        } label: {
+                            LabeledContent("Subagents") { Text(SubagentRows.summary(roster)) }
+                        }
+                    }
+                }
+
+                if controller.sessionTools.isAvailable(.checkpoints) {
+                    Section {
+                        NavigationLink("Checkpoints") { CheckpointsView(controller: controller) }
+                    }
+                }
+
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -65,6 +108,7 @@ struct SessionSettingsView: View {
             }
             .formStyle(.grouped)
             .disabled(busy)
+            .sheet(isPresented: $accountUsageShown) { AccountUsageSheet(controller: controller) }
             .navigationTitle("Session Settings")
             #if !os(macOS)
                 .navigationBarTitleDisplayMode(.inline)
@@ -77,6 +121,29 @@ struct SessionSettingsView: View {
             .task {
                 approvalMode = await controller.loadApprovalMode()
                     ?? store.approvalMode.flatMap(ApprovalMode.init(rawValue:))
+            }
+            // Keyed by the runtime and the gating: a sheet opened before
+            // the resume finished loads once the session is open.
+            .task(id: "\(controller.runtimeID ?? "")|\(controller.sessionTools.isAvailable(.worktrees))") {
+                let worktrees = await controller.loadWorktrees()
+                guard !Task.isCancelled else { return }
+                worktreeRows = WorktreeRows.rows(worktrees)
+            }
+            .task(id: "\(controller.runtimeID ?? "")|\(controller.sessionTools.isAvailable(.subagents))") {
+                guard controller.sessionTools.isAvailable(.subagents) else {
+                    subagentRoster = nil
+                    return
+                }
+                // Polled while the sheet's root is on screen, so a child that
+                // starts (or the last one ending) shows without reopening. A
+                // failed poll keeps the last roster rather than flicker.
+                while !Task.isCancelled {
+                    if let roster = try? await controller.loadSubagents() {
+                        guard !Task.isCancelled else { return }
+                        subagentRoster = roster
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                }
             }
         }
         #if os(macOS)
@@ -174,7 +241,9 @@ private struct ModelPickerView: View {
                         ProviderHeader(
                             name: provider.name,
                             count: provider.models.count,
-                            isExpanded: expanded.contains(provider.slug)
+                            isExpanded: expanded.contains(provider.slug),
+                            caption: controller.sessionTools.isAuthority
+                                ? UsageCaption.make(usage: provider.usage, limit: provider.limit) : nil
                         ) {
                             withAnimation {
                                 if expanded.contains(provider.slug) {
@@ -206,7 +275,14 @@ private struct ModelPickerView: View {
                 options = loaded
             } catch {
                 loadError = (error as? HermesError)?.errorDescription ?? error.localizedDescription
+                return
             }
+            // The server refreshes plan usage in the background after this
+            // call; read it once more while the picker is still open. The
+            // task (and the sleep) is cancelled when the picker closes.
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let refreshed = try? await controller.loadModelOptions() else { return }
+            options = refreshed
         }
         .alert(
             "Switch to a more expensive model?",
@@ -289,26 +365,114 @@ private struct ProviderHeader: View {
     let name: String
     let count: Int
     let isExpanded: Bool
+    var caption: UsageCaption? = nil
     let toggle: () -> Void
 
     var body: some View {
         Button(action: toggle) {
-            HStack {
-                Text(name)
-                Spacer()
-                if !isExpanded {
-                    Text("\(count)")
-                        .monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(name)
+                    Spacer()
+                    if !isExpanded {
+                        Text("\(count)")
+                            .monospacedDigit()
+                    }
+                    Image(systemName: "chevron.right")
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
-                Image(systemName: "chevron.right")
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                if let caption {
+                    Text(caption.text)
+                        .font(.caption)
+                        .foregroundStyle(caption.tone == .warning ? Color.orange : Color.secondary)
+                }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .accessibilityLabel(name)
-        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed, \(count) models")
+        .accessibilityValue(
+            [isExpanded ? "Expanded" : "Collapsed, \(count) models", caption?.text].compactMap { $0 }
+                .joined(separator: ", "))
         .accessibilityHint(isExpanded ? "Hides its models" : "Shows its models")
+    }
+}
+
+/// `session.account_usage`: the provider's plan-usage report, line by line.
+private struct AccountUsageSheet: View {
+    let controller: ChatController
+    @Environment(\.dismiss) private var dismiss
+    @State private var lines: [String]?
+    @State private var loadError: String?
+    @State private var loading = false
+
+    private var hasContent: Bool {
+        lines?.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? false
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let loadError {
+                    VStack(spacing: 12) {
+                        Text(loadError)
+                            .multilineTextAlignment(.center)
+                        Button("Retry") { Task { await load() } }
+                    }
+                    .padding()
+                } else if let lines, hasContent {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .textSelection(.enabled)
+                        .padding()
+                    }
+                } else if lines != nil {
+                    Text("This provider doesn't report plan usage.")
+                        .foregroundStyle(.secondary)
+                        .padding()
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Account usage")
+            #if !os(macOS)
+                .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await load() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(loading)
+                }
+            }
+            .task { await load() }
+        }
+        #if os(macOS)
+            .frame(minWidth: 420, minHeight: 320)
+        #endif
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        do {
+            lines = try await controller.loadAccountUsage().lines
+            loadError = nil
+        } catch {
+            loadError = (error as? HermesError)?.errorDescription ?? error.localizedDescription
+        }
     }
 }

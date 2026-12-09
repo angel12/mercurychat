@@ -14,6 +14,55 @@ struct AuthorityChatTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var replies: [String: TestRPCReply] = [:]
+        private var history = #"{"messages": []}"#
+        private var historyFetches = 0
+
+        /// The REST transcript page (`/api/sessions/<id>/messages`) served from now on.
+        func setHistory(_ rows: [JSONValue], hasMore: Bool = false) {
+            let text = Self.page(rows, hasMore: hasMore)
+            lock.withLock { history = text }
+        }
+
+        /// Hold every older-page request (one with `offset=` or a cursor)
+        /// until `olderGate` is signalled, then answer with `rows`.
+        func holdOlderPages(answering rows: [JSONValue]) {
+            let text = Self.page(rows, hasMore: false)
+            lock.withLock { olderPage = text }
+        }
+
+        let olderGate = DispatchSemaphore(value: 0)
+        private var olderPage: String?
+        private var olderRequests = 0
+
+        var historyFetchCount: Int { lock.withLock { historyFetches } }
+        var olderRequestCount: Int { lock.withLock { olderRequests } }
+
+        func historyPage(query: String) -> String {
+            let isOlder = query.contains("offset=") || query.contains("cursor")
+            let older: String? = lock.withLock {
+                guard isOlder, let olderPage else { return nil }
+                olderRequests += 1
+                return olderPage
+            }
+            if let older {
+                olderGate.wait()
+                return older
+            }
+            return lock.withLock {
+                historyFetches += 1
+                return history
+            }
+        }
+
+        private static func page(_ rows: [JSONValue], hasMore: Bool) -> String {
+            let body: JSONValue = [
+                "messages": .array(rows),
+                "pagination": [
+                    "limit": 100, "offset": 0, "returned": .number(Double(rows.count)), "has_more": .bool(hasMore),
+                ],
+            ]
+            return String(decoding: (try? JSONEncoder().encode(body)) ?? Data(), as: UTF8.self)
+        }
 
         func set(_ method: String, _ reply: TestRPCReply) {
             lock.withLock { replies[method] = reply }
@@ -40,7 +89,9 @@ struct AuthorityChatTests {
         ) { request in
             request.path == "/api/status"
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
-                : TestHTTPResponse(200, #"{"messages": []}"#)
+                : request.path.hasPrefix("/api/sessions/local-abc/messages")
+                    ? TestHTTPResponse(200, script.historyPage(query: request.query))
+                    : TestHTTPResponse(200, #"{"messages": []}"#)
         }
         server.sessionAuthority = true
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
@@ -72,6 +123,20 @@ struct AuthorityChatTests {
     private func users(_ chat: ChatController) -> [UserMessage] {
         chat.store.items.compactMap { item in
             if case .user(let message) = item { return message }
+            return nil
+        }
+    }
+
+    private func assistantTexts(_ chat: ChatController) -> [String] {
+        chat.store.items.compactMap { item in
+            if case .assistant(let message) = item { return message.text }
+            return nil
+        }
+    }
+
+    private func notices(_ chat: ChatController) -> [String?] {
+        chat.store.items.compactMap { item in
+            if case .notice(let notice) = item { return notice.text }
             return nil
         }
     }
@@ -227,6 +292,507 @@ struct AuthorityChatTests {
         #expect(await eventually { requests(server, "session.stats").count > before })
         // The request lands before its reply is applied.
         #expect(await eventually { chat.store.cacheWarmUntil == Date(timeIntervalSince1970: 1_765_200_421) })
+    }
+
+    @Test func accountUsageAsksForThisChatAndHidesOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("session.account_usage", .result(["lines": ["Plan: Pro", "5h: 38% left"], "nous_lines": []]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        let usage = try await chat.loadAccountUsage()
+        #expect(usage.lines == ["Plan: Pro", "5h: 38% left"])
+        #expect(requests(server, "session.account_usage").last?.params["session_id"] == "local-abc")
+
+        script.set("session.account_usage", .error(code: -32601, message: "unknown method"))
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        _ = try? await chat.loadAccountUsage()
+        #expect(!chat.sessionTools.isAvailable(.accountUsage))
+    }
+
+    @Test func worktreesLoadForThisChatAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("session.worktrees", .result(["worktrees": [
+            ["path": "/srv/repo-feature", "branch": "feature", "repo": "/srv/repo", "subagent_id": .null, "goal": .null],
+        ]]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let worktrees = await chat.loadWorktrees()
+        #expect(worktrees.map(\.path) == ["/srv/repo-feature"])
+        #expect(requests(server, "session.worktrees").last?.params["session_id"] == "local-abc")
+
+        script.set("session.worktrees", .error(code: -32601, message: "unknown method"))
+        #expect(await chat.loadWorktrees().isEmpty)
+        #expect(!chat.sessionTools.isAvailable(.worktrees))
+        #expect(requests(server, "session.worktrees").count == 2)
+        #expect(await chat.loadWorktrees().isEmpty)
+        #expect(requests(server, "session.worktrees").count == 2)  // hidden: not asked again
+    }
+
+    @Test func subagentsLoadAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("subagent.list", .result(["subagents": [
+            ["subagent_id": "sa1", "goal": "index the repo", "status": "running", "accepting_steer": true],
+        ], "delegations": []]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let roster = try await chat.loadSubagents()
+        #expect(roster.subagents.map(\.id) == ["sa1"])
+        #expect(roster.subagents.first?.status == .running)
+        #expect(requests(server, "subagent.list").last?.params["session_id"] == "local-abc")
+
+        script.set("subagent.list", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.loadSubagents() }
+        #expect(!chat.sessionTools.isAvailable(.subagents))
+        #expect(requests(server, "subagent.list").count == 2)
+        // Hidden: not asked again, and the error reads as plain copy.
+        let hidden = await #expect(throws: SessionToolUnavailable.self) { try await chat.loadSubagents() }
+        #expect(hidden?.localizedDescription == "Not available on this server.")
+        #expect(requests(server, "subagent.list").count == 2)
+    }
+
+    @Test func subagentTailSteerAndStopCarryTheIDs() async throws {
+        let script = Script()
+        script.set("subagent.tail", .result(["available": true, "text": "step 3", "truncated": false]))
+        script.set("subagent.steer", .result(["status": "queued"]))
+        script.set("subagent.interrupt", .result(["found": true]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let tail = try await chat.loadSubagentTail("sa1")
+        #expect(tail == SubagentTail(available: true, text: "step 3", truncated: false))
+        let tailParams = try #require(requests(server, "subagent.tail").last?.params)
+        #expect(tailParams["session_id"] == "local-abc")
+        #expect(tailParams["subagent_id"] == "sa1")
+
+        #expect(try await chat.steerSubagent("sa1", text: "go") == .queued)
+        let steer = try #require(requests(server, "subagent.steer").last?.params)
+        #expect(steer["session_id"] == "local-abc")
+        #expect(steer["subagent_id"] == "sa1")
+        #expect(steer["text"] == "go")
+
+        #expect(try await chat.stopSubagent("sa1"))
+        let stop = try #require(requests(server, "subagent.interrupt").last?.params)
+        #expect(stop["session_id"] == "local-abc")
+        #expect(stop["subagent_id"] == "sa1")
+
+        script.set("subagent.steer", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.steerSubagent("sa1", text: "go") }
+        #expect(!chat.sessionTools.isAvailable(.subagents))
+    }
+
+    @Test func checkpointsLoadDiffAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("rollback.list", .result(["enabled": true, "checkpoints": [
+            ["hash": "abcdef1234567890", "timestamp": "2026-12-08T10:00:00", "message": "before edit"],
+        ]]))
+        script.set("rollback.diff", .result(["stat": " a.txt | 2 +-", "diff": "-old\n+new"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let list = try await chat.loadCheckpoints()
+        #expect(list.enabled)
+        #expect(list.checkpoints.map(\.hash) == ["abcdef1234567890"])
+        #expect(requests(server, "rollback.list").last?.params["session_id"] == "local-abc")
+
+        let diff = try await chat.loadCheckpointDiff("abcdef1234567890")
+        #expect(diff.stat == " a.txt | 2 +-")
+        #expect(diff.diff == "-old\n+new")
+        let diffParams = try #require(requests(server, "rollback.diff").last?.params)
+        #expect(diffParams["session_id"] == "local-abc")
+        #expect(diffParams["hash"] == "abcdef1234567890")
+
+        script.set("rollback.list", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.loadCheckpoints() }
+        #expect(!chat.sessionTools.isAvailable(.checkpoints))
+    }
+
+    @Test func restoreWhileRunningRefusesLocally() async throws {
+        let script = Script()
+        script.set("rollback.restore", .result(["success": true, "history_removed": 0]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        server.pushEvent(
+            "message.start", sessionID: "local-abc", payload: ["execution_generation": 2, "turn_id": "t1"])
+        #expect(await eventually { chat.store.running })
+
+        do {
+            _ = try await chat.restoreCheckpoint("h")
+            Issue.record("restore should refuse while a turn runs")
+        } catch HermesError.sessionBusy {
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        #expect(requests(server, "rollback.restore").isEmpty)
+    }
+
+    @Test func restoreThatRewindsReloadsTheTranscript() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()  // hydrate from the REST page
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        // No rows removed: the transcript is left alone.
+        script.set("rollback.restore", .result(["success": true, "history_removed": 0, "restored_files": ["a.txt"]]))
+        let fetchesBefore = script.historyFetchCount
+        let kept = try await chat.restoreCheckpoint("h0")
+        #expect(kept.historyRemoved == 0)
+        #expect(script.historyFetchCount == fetchesBefore)
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2, "restored_files": ["a.txt"]]))
+        script.setHistory(firstTurn)
+        let result = try await chat.restoreCheckpoint("h1")
+        #expect(result.historyRemoved == 2)
+        #expect(result.restoredFiles == ["a.txt"])
+        let restore = try #require(requests(server, "rollback.restore").last?.params)
+        #expect(restore["session_id"] == "local-abc")
+        #expect(restore["hash"] == "h1")
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.store.items.contains { item in
+            if case .assistant(let message) = item { return message.text == "second reply" }
+            return false
+        })
+    }
+
+    /// Another viewer restored a checkpoint (or ran /undo): the server's
+    /// `session.updated` rewind notice makes this chat refetch, so the
+    /// removed turn goes here too.
+    @Test func anotherViewersRewindReloadsTheTranscript() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+        let fetchesBefore = script.historyFetchCount
+
+        script.setHistory(firstTurn)
+        // Not a rewind: a rename leaves the transcript alone.
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "title", "title": "Renamed", "revision": 4])
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "rewind", "rewound_count": 2, "revision": 5, "execution_generation": 3])
+        #expect(await eventually { users(chat).map(\.text) == ["first ask"] })
+        #expect(assistantTexts(chat) == ["first reply"])
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+    }
+
+    /// Another viewer reset the chat: the session keeps its id but continues
+    /// in a fresh conversation, so the refetched page is empty, and a notice
+    /// says why the messages went.
+    @Test func anotherViewersResetEmptiesTheTranscript() async throws {
+        let script = Script()
+        script.setHistory([
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ])
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        #expect(users(chat).map(\.text) == ["first ask"])
+
+        script.setHistory([])
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: [
+                "operation": "reset", "revision": 5, "execution_generation": 3,
+                "target_session_id": "t2", "previous_target_session_id": "local-abc",
+            ])
+        #expect(await eventually { users(chat).isEmpty && assistantTexts(chat).isEmpty })
+        #expect(await eventually { notices(chat) == [SessionHistoryChange.reset.notice] })
+    }
+
+    /// Another viewer compacted the chat: the transcript is refetched, with
+    /// no notice (the conversation itself goes on).
+    @Test func anotherViewersCompactionReloadsTheTranscript() async throws {
+        let script = Script()
+        let rows: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(rows)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        let fetchesBefore = script.historyFetchCount
+
+        script.setHistory(Array(rows.suffix(2)))
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "compress", "revision": 5, "message_count": 2])
+        #expect(await eventually { users(chat).map(\.text) == ["second ask"] })
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+        #expect(notices(chat).isEmpty)
+    }
+
+    /// A reconnect that can't replay re-resumes while a reply is streaming.
+    /// The authority's resume has no `inflight` snapshot, so the deltas sent
+    /// while the socket was down are gone: the reply on screen has a hole
+    /// (or, when hydrate drops the partial, only its tail). When the turn
+    /// ends, the saved transcript is refetched and the whole reply shows.
+    @Test(arguments: [
+        // The partial survives hydrate; " is" was sent while away.
+        ("first reply", "The answer"),
+        // The partial is a prefix of the previous reply, so hydrate drops it
+        // and the tail opens a bubble of its own.
+        ("The answer was 41.", "The answer"),
+    ])
+    func aFullResumeMidReplyShowsTheWholeReplyWhenTheTurnEnds(
+        previousReply: String, beforeDrop: String
+    ) async throws {
+        let script = Script()
+        let earlier: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": .string(previousReply)],
+        ]
+        script.setHistory(earlier)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        server.pushEvent("message.start", sessionID: "local-abc", payload: [:])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": .string(beforeDrop)])
+        #expect(await eventually { assistantTexts(chat).last == beforeDrop })
+
+        // The socket drops; the reconnect can't replay and re-resumes. The
+        // turn is still running and nothing of it is saved yet.
+        script.setHistory(earlier + [["id": 3, "role": "user", "content": "second ask"]])
+        script.set(
+            "session.resume",
+            .result([
+                "session_id": "local-abc", "stored_session_id": "local-abc", "messages": [],
+                "running": true, "authority_epoch": 1, "replay_epoch": "ep2", "last_sequence": 9,
+                "subscription_id": "sub-2", "revision": 4, "execution_generation": 3,
+                "pending": [], "prompts": [], "info": ["desktop_protocol": "hermes-gateway-v1"],
+            ]))
+        await chat.connectionBecameReady(isReconnect: true)
+        #expect(chat.store.running)
+
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": " 42."])
+        script.setHistory(
+            earlier + [
+                ["id": 3, "role": "user", "content": "second ask"],
+                ["id": 4, "role": "assistant", "content": "The answer is 42."],
+            ])
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc", payload: ["text": "The answer is 42."])
+        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
+        let whole = await eventually {
+            assistantTexts(chat).filter { !$0.isEmpty } == [previousReply, "The answer is 42."]
+        }
+        #expect(whole, "\(assistantTexts(chat))")
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+    }
+
+    /// A rewind notice for another session on the socket is not this chat's.
+    @Test func aRewindOfAnotherSessionIsIgnored() async throws {
+        let script = Script()
+        let turn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        script.setHistory(turn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        let fetchesBefore = script.historyFetchCount
+
+        server.pushEvent(
+            "session.updated", sessionID: "other-session",
+            payload: ["operation": "rewind", "rewound_count": 2])
+        // A later event for this chat proves the first was handled.
+        server.pushEvent("session.title", sessionID: "local-abc", payload: ["title": "Marker"])
+        #expect(await eventually { chat.store.title == "Marker" })
+        #expect(script.historyFetchCount == fetchesBefore)
+        #expect(users(chat).map(\.text) == ["first ask"])
+    }
+
+    /// The usual restore: the turn being rewound streamed live in this chat,
+    /// so its rows were never hydrated. They go once the page is refetched.
+    @Test func restoreRemovesATurnThatStreamedLive() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        script.setHistory(firstTurn)
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+
+        await chat.submit("second ask")
+        server.pushEvent(
+            "message.start", sessionID: "local-abc",
+            payload: ["execution_generation": 2, "turn_id": "t2", "admission_id": "a1"])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": "second reply"])
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc",
+            payload: ["admission_id": "a1", "text": "second reply", "status": "complete"])
+        server.pushEvent(
+            "session.info", sessionID: "local-abc",
+            payload: ["revision": 4, "execution_generation": 2, "running": false, "pending": []])
+        #expect(await eventually { !chat.store.running && assistantTexts(chat).contains("second reply") })
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2, "restored_files": ["a.txt"]]))
+        _ = try await chat.restoreCheckpoint("h1")
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(assistantTexts(chat) == ["first reply"])
+    }
+
+    /// A rewind lands while an older page is loading: the reload doesn't wait
+    /// or skip, and the stale older page is dropped when it arrives.
+    @Test func aRewindReloadSupersedesAnOlderPageInFlight() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 11, "role": "user", "content": "first ask"],
+            ["id": 12, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 13, "role": "user", "content": "second ask"],
+            ["id": 14, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn, hasMore: true)
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+        #expect(chat.canLoadOlder)
+
+        script.holdOlderPages(answering: [["id": 5, "role": "user", "content": "stale older"]])
+        defer { script.olderGate.signal() }  // never strand the server thread
+        let older = Task { await chat.loadOlderMessages() }
+        #expect(await eventually { script.olderRequestCount == 1 })
+        #expect(chat.isLoading)
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2]))
+        script.setHistory(firstTurn)
+        _ = try await chat.restoreCheckpoint("h1")
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.canLoadOlder)
+
+        script.olderGate.signal()
+        await older.value
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.isLoading)
+    }
+
+    /// A turn that starts while the restore is in flight (the shared queue
+    /// released a row, another device sent) keeps its live rows: the reload
+    /// falls back to the ordinary merge instead of replacing them.
+    @Test func aTurnStartedDuringTheRestoreKeepsItsLiveRows() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let gate = TestReplyGate()
+        script.set("rollback.restore", .held(.result(["success": true, "history_removed": 2]), gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+
+        let restore = Task { try await chat.restoreCheckpoint("h1") }
+        #expect(await gate.reached.wait())
+        server.pushEvent(
+            "message.start", sessionID: "local-abc", payload: ["execution_generation": 2, "turn_id": "t9"])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": "still streaming"])
+        #expect(await eventually { assistantTexts(chat).contains("still streaming") })
+        script.setHistory(firstTurn)
+        gate.open()
+        _ = try await restore.value
+
+        #expect(chat.store.running)
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(assistantTexts(chat) == ["first reply", "still streaming"])
+        #expect(chat.store.items.contains { item in
+            if case .assistant(let message) = item { return message.isStreaming }
+            return false
+        })
+    }
+
+    /// Each server restore rewinds a turn, so a second restore while the
+    /// first is in flight is refused locally and never sent.
+    @Test func overlappingRestoresAreRefusedLocally() async throws {
+        let script = Script()
+        let gate = TestReplyGate()
+        script.set("rollback.restore", .held(.result(["success": true, "history_removed": 0]), gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let first = Task { try await chat.restoreCheckpoint("h1") }
+        #expect(await gate.reached.wait())
+        #expect(chat.restoreInFlight)
+        do {
+            _ = try await chat.restoreCheckpoint("h2")
+            Issue.record("a second restore should refuse while the first runs")
+        } catch HermesError.sessionBusy {
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        gate.open()
+        _ = try await first.value
+        #expect(!chat.restoreInFlight)
+        #expect(requests(server, "rollback.restore").map { $0.params["hash"] } == ["h1"])
+    }
+
+    @Test func restoreFailureSurfacesTheMessage() async throws {
+        let script = Script()
+        script.set("rollback.restore", .result(["success": false, "error": "nope"]))
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        do {
+            _ = try await chat.restoreCheckpoint("h")
+            Issue.record("restore should fail")
+        } catch HermesError.checkpointRestoreFailed(let message) {
+            #expect(message == "nope")
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
     }
 
     /// Poll until `body` yields a value (main-actor state fed by the event pump).
