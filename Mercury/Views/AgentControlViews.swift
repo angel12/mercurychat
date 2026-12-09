@@ -103,6 +103,9 @@ struct SubagentDetailView: View {
     @State private var tail: SubagentTail?
     @State private var steerText = ""
     @State private var feedback: String?
+    /// Steer results, kept apart from `feedback` so they clear once the
+    /// child finishes ("reads it after its current step" no longer holds).
+    @State private var steerFeedback: String?
     @State private var pollError: String?
     @State private var confirmStop = false
     @State private var busy = false
@@ -111,13 +114,20 @@ struct SubagentDetailView: View {
         snapshot.flatMap { SubagentRows.rows(SubagentRoster(subagents: [$0])).first }
     }
 
+    /// The last snapshot is kept after the child leaves the roster, so its
+    /// status would still read Running.
+    private var statusText: String? {
+        guard let headerRow else { return nil }
+        return finished && headerRow.isLive ? "Finished" : headerRow.statusText
+    }
+
     var body: some View {
         Form {
             if let snapshot {
                 Section {
                     Text(snapshot.goal ?? "Subagent")
-                    if let headerRow {
-                        LabeledContent("Status", value: headerRow.statusText)
+                    if let statusText {
+                        LabeledContent("Status", value: statusText)
                     }
                     if let model = snapshot.model {
                         LabeledContent("Model", value: model)
@@ -133,12 +143,8 @@ struct SubagentDetailView: View {
             } header: {
                 Text("Output")
             } footer: {
-                if let tail {
-                    if !tail.available {
-                        Text("Waiting for output…")
-                    } else if tail.truncated {
-                        Text("Showing the last 16 KB.")
-                    }
+                if let footer = SubagentTailState.footer(tail: tail, finished: finished) {
+                    Text(footer)
                 }
             }
 
@@ -158,7 +164,7 @@ struct SubagentDetailView: View {
                 }
             }
 
-            if let feedback {
+            if let feedback = steerFeedback ?? feedback {
                 Section { Text(feedback).foregroundStyle(.secondary) }
             }
             if let pollError {
@@ -170,14 +176,17 @@ struct SubagentDetailView: View {
         #if !os(macOS)
             .navigationBarTitleDisplayMode(.inline)
         #endif
-        .confirmationDialog("Stop this subagent?", isPresented: $confirmStop) {
+        .confirmationDialog("Stop this subagent?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop", role: .destructive) { stop() }
         } message: {
             Text("It stops immediately and its work so far is kept.")
         }
         .task {
+            // The refresh that sees the child finish also makes the last
+            // tail fetch; after that there is nothing left to poll.
             while !Task.isCancelled {
                 await refresh()
+                if finished { break }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -207,9 +216,7 @@ struct SubagentDetailView: View {
         do {
             let roster = try await controller.loadSubagents()
             guard !Task.isCancelled else { return }
-            let current = roster.subagents.first { $0.id == subagentID }
-            snapshot = current
-            finished = current == nil || current!.status.isTerminal
+            apply(roster)
             pollError = nil
         } catch is CancellationError {
             return
@@ -220,13 +227,22 @@ struct SubagentDetailView: View {
         do {
             let newTail = try await controller.loadSubagentTail(subagentID)
             guard !Task.isCancelled else { return }
-            tail = newTail
+            tail = SubagentTailState.merge(old: tail, new: newTail)
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
             // A finished child's tail is refused; that is not an error to show.
             if !finished { pollError = error.localizedDescription }
         }
+    }
+
+    /// Keeps the last snapshot as a header once the child leaves the roster.
+    private func apply(_ roster: SubagentRoster) {
+        let current = roster.subagents.first { $0.id == subagentID }
+        if let current { snapshot = current }
+        let nowFinished = current.map(\.status.isTerminal) ?? true
+        if nowFinished, !finished { steerFeedback = nil }
+        finished = nowFinished
     }
 
     private func steer() {
@@ -237,13 +253,13 @@ struct SubagentDetailView: View {
             do {
                 switch try await controller.steerSubagent(subagentID, text: text) {
                 case .queued:
-                    feedback = "Steer sent — the subagent reads it after its current step."
+                    steerFeedback = "Steer sent. The subagent reads it after its current step."
                     steerText = ""
                 case .rejected:
-                    feedback = "The subagent isn't taking steering right now."
+                    steerFeedback = "The subagent isn't taking steering right now."
                 }
             } catch {
-                feedback = error.localizedDescription
+                steerFeedback = error.localizedDescription
             }
         }
     }
@@ -253,8 +269,18 @@ struct SubagentDetailView: View {
         Task {
             defer { busy = false }
             do {
-                feedback = try await controller.stopSubagent(subagentID) ? "Stopped." : "It had already finished."
+                let found = try await controller.stopSubagent(subagentID)
+                var roster: SubagentRoster?
+                if !found {
+                    // Not found can mean this chat lost its handle on a child
+                    // that still runs; the roster tells the two apart.
+                    roster = try? await controller.loadSubagents()
+                    if let roster { apply(roster) }
+                }
+                steerFeedback = nil
+                feedback = SubagentStopCopy.result(found: found, subagentID: subagentID, roster: roster)
             } catch {
+                steerFeedback = nil
                 feedback = error.localizedDescription
             }
         }
@@ -400,7 +426,9 @@ struct CheckpointDiffView: View {
         #if !os(macOS)
             .navigationBarTitleDisplayMode(.inline)
         #endif
-        .confirmationDialog("Restore files to this checkpoint?", isPresented: $confirmRestore) {
+        .confirmationDialog(
+            "Restore files to this checkpoint?", isPresented: $confirmRestore, titleVisibility: .visible
+        ) {
             Button("Restore", role: .destructive) { performRestore() }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -425,9 +453,12 @@ struct CheckpointDiffView: View {
     private var restoreControls: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button("Restore…", role: .destructive) { confirmRestore = true }
-                .disabled(busy || controller.store.running)
+                .disabled(busy || controller.store.running || controller.restoreInFlight)
             if controller.store.running {
                 Text("Stop the current turn to restore.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if controller.restoreInFlight, !busy {
+                Text("Another restore is still running.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let restoreError {
@@ -439,7 +470,10 @@ struct CheckpointDiffView: View {
     @ViewBuilder private var restoreResult: some View {
         if let restore {
             VStack(alignment: .leading, spacing: 4) {
-                Text(Self.restoredSummary(restore.restoredFiles.count)).font(.subheadline.bold())
+                Text(CheckpointRestoreCopy.summary(restore)).font(.subheadline.bold())
+                if let note = CheckpointRestoreCopy.note(restore) {
+                    Text(note)
+                }
                 if !restore.skippedUserEdits.isEmpty {
                     Text("Kept your edits to: \(restore.skippedUserEdits.joined(separator: ", "))")
                 }
@@ -460,25 +494,31 @@ struct CheckpointDiffView: View {
         }
     }
 
-    private static func restoredSummary(_ count: Int) -> String {
-        switch count {
-        case 0: "No files needed restoring."
-        case 1: "Restored 1 file."
-        default: "Restored \(count) files."
-        }
-    }
-
     private func performRestore() {
         busy = true
         restoreError = nil
         restore = nil
         Task {
             defer { busy = false }
+            // A local refusal sends nothing, so it isn't the ambiguous
+            // server busy below. Same actor: nothing runs between this check
+            // and the controller's own guard.
+            guard !controller.store.running, !controller.restoreInFlight else {
+                restoreError = controller.restoreInFlight
+                    ? "Another restore is still running." : "Stop the current turn to restore."
+                return
+            }
             do {
                 restore = try await controller.restoreCheckpoint(checkpoint.id)
                 onRestored()
                 diff = nil
                 error = nil
+                await loadDiff()
+            } catch HermesError.sessionBusy {
+                // The server may refuse only the chat rewind, after the files
+                // were restored; the list's pre-rollback snapshot shows that.
+                restoreError = CheckpointRestoreCopy.busyDuringRestore
+                onRestored()
                 await loadDiff()
             } catch {
                 restoreError = error.localizedDescription

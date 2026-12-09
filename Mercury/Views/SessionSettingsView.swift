@@ -134,9 +134,16 @@ struct SessionSettingsView: View {
                     subagentRoster = nil
                     return
                 }
-                let roster = try? await controller.loadSubagents()
-                guard !Task.isCancelled else { return }
-                subagentRoster = roster
+                // Polled while the sheet's root is on screen, so a child that
+                // starts (or the last one ending) shows without reopening. A
+                // failed poll keeps the last roster rather than flicker.
+                while !Task.isCancelled {
+                    if let roster = try? await controller.loadSubagents() {
+                        guard !Task.isCancelled else { return }
+                        subagentRoster = roster
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                }
             }
         }
         #if os(macOS)

@@ -90,3 +90,61 @@ public enum CheckpointRows {
         }
     }
 }
+
+/// The subagent detail page's output tail across polls.
+public enum SubagentTailState {
+    /// A good tail is never replaced by an unavailable one: once a child
+    /// ends, the server refuses its tail, and the last output should stay.
+    public static func merge(old: SubagentTail?, new: SubagentTail) -> SubagentTail {
+        if new.available { return new }
+        if let old, old.available { return old }
+        return new
+    }
+
+    /// The Output section's footer. After `merge`, an unavailable tail means
+    /// no output was ever seen.
+    public static func footer(tail: SubagentTail?, finished: Bool) -> String? {
+        if tail?.available == true {
+            return tail?.truncated == true ? "Showing the last 16 KB." : nil
+        }
+        if finished { return "No output was captured." }
+        return tail == nil ? nil : "Waiting for output…"
+    }
+}
+
+/// Copy for a checkpoint restore's outcome.
+public enum CheckpointRestoreCopy {
+    public static func summary(_ restore: CheckpointRestore) -> String {
+        guard let files = restore.restoredFiles else { return "Restored the folder to this checkpoint." }
+        switch files.count {
+        case 0: return "No files needed restoring."
+        case 1: return "Restored 1 file."
+        default: return "Restored \(files.count) files."
+        }
+    }
+
+    /// A whole-folder restore is a plain checkout, so the user's own edits
+    /// were not kept.
+    public static func note(_ restore: CheckpointRestore) -> String? {
+        restore.restoredFiles == nil ? "Edits you made yourself may have been undone too." : nil
+    }
+
+    /// `session_busy` from a restore may come after the files were restored
+    /// (the server refused only the chat rewind).
+    public static let busyDuringRestore =
+        "The chat got busy during the restore. Files may already be restored. Check the checkpoint list before you try again."
+}
+
+/// Copy after Stop on a subagent.
+public enum SubagentStopCopy {
+    /// `found` false is ambiguous: after a cached-agent rebuild the server
+    /// still lists a running child it can no longer reach. `roster` is a
+    /// fresh list taken after the stop (nil when it failed to load).
+    public static func result(found: Bool, subagentID: String, roster: SubagentRoster?) -> String {
+        if found { return "Stopped." }
+        if let child = roster?.subagents.first(where: { $0.id == subagentID }), !child.status.isTerminal {
+            return "Couldn't stop it from this chat right now."
+        }
+        return "It had already finished."
+    }
+}

@@ -126,7 +126,73 @@ struct AgentControlRowsTests {
         #expect(rows.map(\.shortHash) == ["abcdef12", "01234567"])
         #expect(rows[0].timestamp == list.checkpoints[0].timestamp)
         #expect(rows[1].timestamp == list.checkpoints[1].timestamp)
-        #expect(rows[0].timestamp != nil)
+        #expect(rows[0].timestamp != nil && rows[1].timestamp != nil)
+    }
+
+    // MARK: Subagent detail tail
+
+    private let live = SubagentTail(available: true, text: "step 1\nstep 2", truncated: false)
+    private let gone = SubagentTail(available: false, text: "", truncated: false)
+
+    @Test func anUnavailableTailNeverReplacesAGoodOne() {
+        #expect(SubagentTailState.merge(old: live, new: gone) == live)
+        let newer = SubagentTail(available: true, text: "step 3", truncated: true)
+        #expect(SubagentTailState.merge(old: live, new: newer) == newer)
+        #expect(SubagentTailState.merge(old: nil, new: gone) == gone)
+        #expect(SubagentTailState.merge(old: gone, new: gone) == gone)
+        #expect(SubagentTailState.merge(old: gone, new: live) == live)
+    }
+
+    @Test func tailFooterCopy() {
+        #expect(SubagentTailState.footer(tail: nil, finished: false) == nil)
+        #expect(SubagentTailState.footer(tail: gone, finished: false) == "Waiting for output…")
+        #expect(SubagentTailState.footer(tail: live, finished: false) == nil)
+        #expect(SubagentTailState.footer(tail: live, finished: true) == nil)
+        let long = SubagentTail(available: true, text: "x", truncated: true)
+        #expect(SubagentTailState.footer(tail: long, finished: true) == "Showing the last 16 KB.")
+        // Finished with no output ever seen: don't promise any.
+        #expect(SubagentTailState.footer(tail: gone, finished: true) == "No output was captured.")
+        #expect(SubagentTailState.footer(tail: nil, finished: true) == "No output was captured.")
+    }
+
+    @Test func finishedChildKeepsItsLastOutputAndSaysNothingIsComing() {
+        // Polls while running, then the child ends and its tail is refused.
+        var tail: SubagentTail?
+        tail = SubagentTailState.merge(old: tail, new: live)
+        tail = SubagentTailState.merge(old: tail, new: gone)
+        #expect(tail == live)
+        #expect(SubagentTailState.footer(tail: tail, finished: true) == nil)
+    }
+
+    // MARK: Stop
+
+    @Test func stopCopyTellsAnUnreachableChildFromAFinishedOne() {
+        let running = roster(subagents: [subagent("a")])
+        #expect(SubagentStopCopy.result(found: true, subagentID: "a", roster: nil) == "Stopped.")
+        #expect(SubagentStopCopy.result(found: false, subagentID: "a", roster: running)
+            == "Couldn't stop it from this chat right now.")
+        #expect(SubagentStopCopy.result(found: false, subagentID: "a", roster: roster())
+            == "It had already finished.")
+        #expect(SubagentStopCopy.result(
+            found: false, subagentID: "a", roster: roster(subagents: [subagent("a", status: "completed")]))
+            == "It had already finished.")
+        #expect(SubagentStopCopy.result(found: false, subagentID: "a", roster: nil) == "It had already finished.")
+    }
+
+    // MARK: Restore copy
+
+    @Test func restoreSummaryCopy() {
+        let whole = CheckpointRestore(result: ["success": true, "restored_to": "0123", "reason": "r", "directory": "/w"])
+        #expect(whole.restoredFiles == nil)
+        #expect(CheckpointRestoreCopy.summary(whole) == "Restored the folder to this checkpoint.")
+        #expect(CheckpointRestoreCopy.note(whole) == "Edits you made yourself may have been undone too.")
+
+        let none = CheckpointRestore(restoredFiles: [])
+        #expect(CheckpointRestoreCopy.summary(none) == "No files needed restoring.")
+        #expect(CheckpointRestoreCopy.note(none) == nil)
+        #expect(CheckpointRestoreCopy.summary(CheckpointRestore(restoredFiles: ["a"])) == "Restored 1 file.")
+        #expect(CheckpointRestoreCopy.summary(CheckpointRestore(restoredFiles: ["a", "b"])) == "Restored 2 files.")
+        #expect(CheckpointRestoreCopy.note(CheckpointRestore(restoredFiles: ["a"])) == nil)
     }
 
     @MainActor

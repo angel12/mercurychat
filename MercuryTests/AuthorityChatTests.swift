@@ -342,8 +342,10 @@ struct AuthorityChatTests {
         await #expect(throws: HermesError.self) { try await chat.loadSubagents() }
         #expect(!chat.sessionTools.isAvailable(.subagents))
         #expect(requests(server, "subagent.list").count == 2)
-        await #expect(throws: HermesError.self) { try await chat.loadSubagents() }
-        #expect(requests(server, "subagent.list").count == 2)  // hidden: not asked again
+        // Hidden: not asked again, and the error reads as plain copy.
+        let hidden = await #expect(throws: SessionToolUnavailable.self) { try await chat.loadSubagents() }
+        #expect(hidden?.localizedDescription == "Not available on this server.")
+        #expect(requests(server, "subagent.list").count == 2)
     }
 
     @Test func subagentTailSteerAndStopCarryTheIDs() async throws {
@@ -576,6 +578,32 @@ struct AuthorityChatTests {
             if case .assistant(let message) = item { return message.isStreaming }
             return false
         })
+    }
+
+    /// Each server restore rewinds a turn, so a second restore while the
+    /// first is in flight is refused locally and never sent.
+    @Test func overlappingRestoresAreRefusedLocally() async throws {
+        let script = Script()
+        let gate = TestReplyGate()
+        script.set("rollback.restore", .held(.result(["success": true, "history_removed": 0]), gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let first = Task { try await chat.restoreCheckpoint("h1") }
+        #expect(await gate.reached.wait())
+        #expect(chat.restoreInFlight)
+        do {
+            _ = try await chat.restoreCheckpoint("h2")
+            Issue.record("a second restore should refuse while the first runs")
+        } catch HermesError.sessionBusy {
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        gate.open()
+        _ = try await first.value
+        #expect(!chat.restoreInFlight)
+        #expect(requests(server, "rollback.restore").map { $0.params["hash"] } == ["h1"])
     }
 
     @Test func restoreFailureSurfacesTheMessage() async throws {

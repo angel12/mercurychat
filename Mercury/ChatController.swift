@@ -1332,9 +1332,7 @@ final class ChatController: Identifiable {
         _ tool: SessionTool, _ body: (String) async throws -> T
     ) async throws -> T {
         guard let runtimeID else { throw HermesError.notConnected }
-        guard sessionTools.isAvailable(tool) else {
-            throw HermesError.rpcError(code: -32601, message: "unavailable", data: nil)
-        }
+        guard sessionTools.isAvailable(tool) else { throw SessionToolUnavailable() }
         do {
             return try await body(runtimeID)
         } catch let error as HermesError where error.isMethodNotFound {
@@ -1374,10 +1372,17 @@ final class ChatController: Identifiable {
         try await sessionToolCall(.checkpoints) { try await connection.checkpointDiff(sessionID: $0, hash: hash) }
     }
 
+    /// True while a restore (its RPC and any transcript refetch) runs.
+    private(set) var restoreInFlight = false
+
     /// Whole-tree safe restore. The server may remove the newest turn; when
     /// it does, the transcript is refetched so the removed rows go away.
+    /// One at a time: each server restore rewinds a turn, so a second one
+    /// overlapping the first would drop a turn the user never chose.
     func restoreCheckpoint(_ hash: String) async throws -> CheckpointRestore {
-        guard !store.running else { throw HermesError.sessionBusy(message: nil) }
+        guard !store.running, !restoreInFlight else { throw HermesError.sessionBusy(message: nil) }
+        restoreInFlight = true
+        defer { restoreInFlight = false }
         let result = try await sessionToolCall(.checkpoints) {
             try await connection.restoreCheckpoint(sessionID: $0, hash: hash)
         }
@@ -1808,4 +1813,10 @@ enum ApprovalChoiceCopy {
         default: return choice.capitalized
         }
     }
+}
+
+/// A session tool was already hidden (the server answered -32601 before),
+/// so the call wasn't sent.
+struct SessionToolUnavailable: LocalizedError, Equatable {
+    var errorDescription: String? { "Not available on this server." }
 }
