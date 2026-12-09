@@ -115,11 +115,45 @@ final class TranscriptScrollState {
     /// held (no growth), so the bottom coming back into view means the user
     /// scrolled back down — the only way macOS 14 wheel scrolling can re-pin.
     /// Mid-drag the drag end decides instead, as on the geometry path.
-    func bottomSentinelVisibilityChanged(_ visible: Bool) {
+    ///
+    /// The one exception: the sentinel leaving right after the reader
+    /// expanded a work log at the bottom (`workLogExpanded`) is the log
+    /// pushing it off, so that does unpin.
+    func bottomSentinelVisibilityChanged(
+        _ visible: Bool, now: CFTimeInterval = CACurrentMediaTime()
+    ) {
         guard !hasGeometry else { return }
         bottomSentinelVisible = visible
         if visible, !isDragging { setPinned(true) }
+        if !visible, let expanded = workLogExpandedAt,
+            now - expanded < Self.expansionWindow
+        {
+            setPinned(false)
+        }
+        workLogExpandedAt = nil
     }
+
+    /// The reader expanded a work log: it grows below the tapped row and the
+    /// view stays put, so if that pushes the bottom away the reader is no
+    /// longer following, but growth never unpins on its own.
+    /// - With geometry: unpin now; the next reading re-pins if the content
+    ///   still ends on screen.
+    /// - Without (iOS 17 / macOS 14): re-pinning needs the sentinel to
+    ///   *re-appear*, which it never does if it stayed on screen. So while
+    ///   it is visible, stay pinned and unpin only if it leaves within
+    ///   `expansionWindow` (the log pushed it off).
+    func workLogExpanded(now: CFTimeInterval = CACurrentMediaTime()) {
+        if !hasGeometry, bottomSentinelVisible {
+            workLogExpandedAt = now
+        } else {
+            setPinned(false)
+        }
+    }
+
+    /// How long after an expansion the sentinel leaving counts as the log
+    /// pushing it off rather than streaming growth.
+    @ObservationIgnored static let expansionWindow: CFTimeInterval = 0.5
+    @ObservationIgnored private var workLogExpandedAt: CFTimeInterval?
 
     /// Geometry-less fallback (#105): macOS 14 trackpad / mouse-wheel
     /// scrolling produces no DragGesture, so without this the pin could never

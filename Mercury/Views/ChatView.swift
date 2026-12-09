@@ -497,14 +497,16 @@ private struct ChatContentView: View {
     /// the view stays put, so the reader is no longer at the bottom, but
     /// growth never unpins on its own (`TranscriptScrollState.update`) and
     /// the next append would yank them away from the log. If the content
-    /// still ends on screen, the next geometry reading re-pins.
+    /// still ends on screen, the next geometry reading re-pins; without
+    /// geometry the pin holds unless the bottom sentinel leaves
+    /// (`TranscriptScrollState.workLogExpanded`).
     private func toggleWorkLog(_ fold: WorkFold) {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             controller.workLogs.toggle(fold.id, expandAll: expandWorkLogs)
             if controller.workLogs.isExpanded(fold.id, expandAll: expandWorkLogs) {
-                scroll.setPinned(false)
+                scroll.workLogExpanded()
             }
         }
     }
@@ -786,7 +788,10 @@ private struct PromptCachePill: View {
     @State private var detailShown = false
 
     var body: some View {
-        TimelineView(.explicit(PromptCacheClock.changeDates(until: deadline, from: .now))) { context in
+        // `now` first: `.explicit` with no entry at or before the present may
+        // render its first (future) entry immediately, a minute low.
+        let now = Date.now
+        TimelineView(.explicit([now] + PromptCacheClock.changeDates(until: deadline, from: now))) { context in
             let phase = PromptCacheClock.phase(until: deadline, now: context.date) ?? .cold
             let detail = PromptCacheClock.detail(phase) {
                 $0.formatted(date: .omitted, time: .shortened)

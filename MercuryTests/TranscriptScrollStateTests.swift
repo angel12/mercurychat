@@ -88,6 +88,45 @@ struct TranscriptScrollStateTests {
         #expect(scroll.isPinnedToBottom)
     }
 
+    // Expanding a work log (no geometry): the pin holds while the bottom
+    // stays on screen, since nothing would re-pin it; it releases only if
+    // the log pushes the sentinel off.
+
+    @Test func expandingAtTheBottomWithoutGeometryStaysPinned() {
+        let scroll = TranscriptScrollState()
+        scroll.bottomSentinelVisibilityChanged(true, now: 10)
+        scroll.workLogExpanded(now: 10)
+        #expect(scroll.isPinnedToBottom)
+        // Later streaming growth pushing the sentinel off still never unpins.
+        scroll.bottomSentinelVisibilityChanged(false, now: 12)
+        #expect(scroll.isPinnedToBottom)
+    }
+
+    @Test func expandingThatPushesTheBottomOffUnpinsWithoutGeometry() {
+        let scroll = TranscriptScrollState()
+        scroll.bottomSentinelVisibilityChanged(true, now: 10)
+        scroll.workLogExpanded(now: 10)
+        scroll.bottomSentinelVisibilityChanged(false, now: 10.1)
+        #expect(!scroll.isPinnedToBottom)
+        scroll.bottomSentinelVisibilityChanged(true, now: 15)
+        #expect(scroll.isPinnedToBottom)
+    }
+
+    @Test func expandingAwayFromTheBottomUnpinsWithoutGeometry() {
+        let scroll = TranscriptScrollState()
+        scroll.workLogExpanded(now: 10)
+        #expect(!scroll.isPinnedToBottom)
+    }
+
+    @Test func expandingWithGeometryUnpinsUntilTheNextReading() {
+        let scroll = TranscriptScrollState()
+        scroll.update(bottomDistance: 4)
+        scroll.workLogExpanded(now: 10)
+        #expect(!scroll.isPinnedToBottom)
+        scroll.update(bottomDistance: 4)
+        #expect(scroll.isPinnedToBottom)
+    }
+
     @Test func wheelTowardOlderUnpinsAndCancelsAutoScroll() {
         let scroll = TranscriptScrollState()
         scroll.isAutoScrolling = true
