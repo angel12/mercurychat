@@ -272,6 +272,10 @@ private struct ChatContentView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            // Zero-height rows (collapsed work logs, waiting echoes) must
+            // really be zero: a plain List pads every row to its default
+            // minimum (~44pt), which left a blank band under each fold.
+            .environment(\.defaultMinListRowHeight, 0)
 
             Group {
                 if #available(iOS 18.0, macOS 15.0, visionOS 2.0, *) {
