@@ -216,6 +216,7 @@ public final class TranscriptStore {
         // order — the PDF fallback pass below finds a row by TEXT, prefers one
         // whose count is not 1, and checks its count-key is still unclaimed.
         var hydratedUserRows: [(text: String, key: String, count: Int)] = []
+        var hydratedUserKeyByRowID: [Int: String] = [:]
         let hydratedTexts = Set(hydrated.compactMap { item -> String? in
             switch item {
             case .user(let m):
@@ -223,6 +224,7 @@ public final class TranscriptStore {
                 let key = "u:" + m.text + "#\(m.attachments.count)"
                 hydratedUserKeys[key, default: 0] += 1
                 hydratedUserRows.append((m.text, key, m.attachments.count))
+                if let rowID = m.rowID { hydratedUserKeyByRowID[rowID] = key }
                 return nil
             case .assistant(let m): return "a:" + m.text
             default: return nil
@@ -281,12 +283,26 @@ public final class TranscriptStore {
             }
         }
         var droppedUserIndices: Set<Int> = []
+        // An echo stamped from `persisted_turn` IS its row: it claims that
+        // row's key first, one-to-one, so the key can't be spent on a
+        // different same-text echo (#89).
+        for (index, item) in liveSuffix.enumerated() {
+            guard case .user(let m) = item, let rowID = m.rowID, knownRowIDs.contains(rowID)
+            else { continue }
+            droppedUserIndices.insert(index)
+            if let key = hydratedUserKeyByRowID[rowID], let remaining = hydratedUserKeys[key],
+                remaining > 0
+            {
+                hydratedUserKeys[key] = remaining - 1
+            }
+        }
         // Within one rank, consumption stays oldest-first. `.pdf`-carrying
         // echoes sit these passes out — their count key is meaningless and
         // matching on it only ever robs a sibling (see above).
         for rank in 0...2 {
             for (index, item) in liveSuffix.enumerated() {
-                guard case .user(let m) = item, hydrationClaimRank(m.sendState) == rank,
+                guard !droppedUserIndices.contains(index),
+                    case .user(let m) = item, hydrationClaimRank(m.sendState) == rank,
                     !m.attachments.contains(where: { $0.kind == .pdf })
                 else { continue }
                 let key = "u:" + m.text + "#\(m.attachments.count)"
@@ -344,6 +360,8 @@ public final class TranscriptStore {
                 return nil
             })
         let survivors = liveSuffix.enumerated().filter { index, item in
+            // A stamped live item whose row is on this page is that row.
+            if let rowID = item.rowID, knownRowIDs.contains(rowID) { return false }
             switch item {
             case .user:
                 return !droppedUserIndices.contains(index)
@@ -1025,6 +1043,7 @@ public final class TranscriptStore {
                 // An interrupted turn its interrupter will continue: seal the
                 // bubble but leave `running` to the continuing turn.
                 sealOpenBubble()
+                stampPersistedTurn(event.persistedTurn)
             } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
             } else if let admission, outcome == "cancelled",
@@ -1033,6 +1052,7 @@ public final class TranscriptStore {
                 retireCancelledAdmission(admission)
             } else {
                 completeTurnMessage(event.payload)
+                stampPersistedTurn(event.persistedTurn)
             }
 
         case GatewayEvent.Kind.toolGenerating:
@@ -1327,6 +1347,41 @@ public final class TranscriptStore {
         openBubbleIndex = nil
 
         if let tick = UsageTick(usage: payload["usage"]) { applyUsageTick(tick) }
+    }
+
+    /// `persisted_turn` on `message.complete`: stamp the newest turn's echo
+    /// (`user_row_id`, its first user item) and final reply
+    /// (`final_assistant_row_id`, its newest assistant item with content),
+    /// so a reply that just finished can be branched from before any
+    /// re-hydrate. An item that already has a row id keeps it. Stamped ids
+    /// are NOT marked known: the hydrated row must still count as new
+    /// (#89), and the stamped echo claims it by id in `hydrate`.
+    private func stampPersistedTurn(_ turn: PersistedTurn?) {
+        guard let turn, turn.userRowID != nil || turn.finalAssistantRowID != nil,
+            let segment = WorkLog.segments(of: items, currentBoundaries()).last
+        else { return }
+        if let userRowID = turn.userRowID,
+            let index = segment.range.first(where: { index in
+                if case .user = items[index] { return true }
+                return false
+            }),
+            case .user(var echo) = items[index], echo.rowID == nil
+        {
+            echo.rowID = userRowID
+            items[index] = .user(echo)
+        }
+        if let replyRowID = turn.finalAssistantRowID,
+            let index = segment.range.last(where: { index in
+                if case .assistant(let reply) = items[index] {
+                    return !reply.text.isEmpty || !reply.reasoning.isEmpty
+                }
+                return false
+            }),
+            case .assistant(var reply) = items[index], reply.rowID == nil
+        {
+            reply.rowID = replyRowID
+            items[index] = .assistant(reply)
+        }
     }
 
     // MARK: Tool rows

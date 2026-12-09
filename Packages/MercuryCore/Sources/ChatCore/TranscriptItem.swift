@@ -192,3 +192,16 @@ public struct SystemNotice: Sendable, Equatable, Identifiable {
         self.opensTurn = opensTurn
     }
 }
+
+extension TranscriptItem {
+    /// The durable row id: hydrated rows carry it; live items get one when
+    /// `persisted_turn` stamps them. Notices have none.
+    public var rowID: Int? {
+        switch self {
+        case .user(let message): message.rowID
+        case .assistant(let message): message.rowID
+        case .tool(let tool): tool.rowID
+        case .notice: nil
+        }
+    }
+}
