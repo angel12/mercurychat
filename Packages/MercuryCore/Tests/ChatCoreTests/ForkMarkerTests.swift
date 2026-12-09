@@ -13,6 +13,12 @@ private func rows(_ ids: ClosedRange<Int>) -> [TranscriptMessage] {
     }
 }
 
+private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
+    GatewayEvent(
+        type: type, sessionID: "ab12cd34",
+        payload: try! JSONDecoder().decode(JSONValue.self, from: Data(payload.utf8)))
+}
+
 /// The "Branched from …" divider: before the first item past the fork
 /// boundary, anchored after the item before it so appends never move it.
 @MainActor
@@ -110,6 +116,30 @@ struct ForkMarkerTests {
 
         store.setRunning(false)
         #expect(store.forkMarkerPlacement == nil)
+    }
+
+    // The anchor can be a rowless item (here a queued echo). When a
+    // cancellation retires that echo, the marker re-anchors instead of
+    // naming an item that's gone.
+    @Test func retiringACancelledEchoReanchorsTheMarker() {
+        let store = store(1...2)
+        store.setForkPoint(ForkPoint(sessionID: "c", parentID: "p", parentTitle: "Parent", afterRowID: 2))
+        let echo = store.appendUserMessage("later", state: .sending)
+        store.bindEcho(echo, admissionID: "a2")
+        store.apply(event("session.info", #"{"queue_held": true, "pending": [{"admission_id": "a2", "sequence": 2, "status": "queued", "text": "later", "controls": ["steer", "replace"]}]}"#))
+        // Another device's turn runs and lands after the waiting echo.
+        store.apply(event("message.start", #"{"turn_id": "t-other"}"#))
+        store.apply(event("message.delta", #"{"text": "Elsewhere"}"#))
+        store.apply(event(
+            "message.complete",
+            #"{"text": "Elsewhere", "persisted_turn": {"row_ids": [3, 4], "complete": true, "user_row_id": 3, "final_assistant_row_id": 4}}"#))
+        store.setRunning(false)
+        #expect(store.forkMarkerPlacement == .after(echo))
+
+        store.apply(event("message.complete", #"{"admission_id": "a2", "outcome": "cancelled", "status": "complete"}"#))
+
+        #expect(!store.items.contains { $0.id == echo })
+        #expect(store.forkMarkerPlacement == .after(store.items[1].id))  // row 2
     }
 
     @Test func anIdleStoreAppliesThePlacementImmediately() {

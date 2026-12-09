@@ -882,6 +882,8 @@ public final class TranscriptStore {
         echoAdmissions[echoID] = nil
         items.removeAll { $0.id == echoID }
         recomputeWorkFolds()
+        // The marker may have been anchored after this echo.
+        recomputeForkMarker()
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other
