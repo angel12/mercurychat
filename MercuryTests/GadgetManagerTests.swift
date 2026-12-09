@@ -73,6 +73,17 @@ struct GadgetManagerTests {
         #expect(try await manager.send(try .get("volume"), to: id) == .error("device busy"))
     }
 
+    @Test func sendWithoutBusyRetrySendsOnce() async throws {
+        let id = try await pairedGadget()
+        let link = central.fakeLink(id)
+        // The firmware still runs a line it called busy, so the console must not resend it.
+        link.queue("wifi forget \"Home\"", .error("device busy"))
+        link.queue("wifi forget \"Home\"", .ok("wifi forget"))
+        let reply = try await manager.send(try .wifiForget(ssid: "Home"), to: id, retryOnBusy: false)
+        #expect(reply == .error("device busy"))
+        #expect(link.sent.filter { $0 == "wifi forget \"Home\"" }.count == 1)
+    }
+
     @Test func authenticationErrorMarksNeedsRepair() async throws {
         let id = try await pairedGadget()
         central.fakeLink(id).queue("status", error: .authenticationRequired)
@@ -110,6 +121,23 @@ struct GadgetManagerTests {
         await m.connect(known.id)
         #expect(m.entry(known.id)?.connection == .connected)
         #expect(m.entry(known.id)?.status?.name == "Shelf")
+    }
+
+    @Test func connectTimeoutFailsAsNotInRange() async throws {
+        let known = KnownGadget(peripheralID: UUID(), deviceID: "hg-9", name: "Shelf")
+        store.save([known])
+        let m = GadgetManager(central: central, store: store, sleep: { _ in })
+        central.fakeLink(known.id).connectError = .timeout
+        await m.connect(known.id)
+        #expect(m.entry(known.id)?.connection == .failed("Not in range"))
+    }
+
+    @Test func failedConnectKeepsNeedsRepair() async throws {
+        let id = try await pairedGadget()
+        central.fakeLink(id).onDisconnect?(.authenticationRequired)
+        central.fakeLink(id).connectError = .disconnected
+        await manager.connect(id)
+        #expect(manager.entry(id)?.connection == .needsRepair)
     }
 
     @Test func emptyStoreDoesNotActivateBluetooth() {

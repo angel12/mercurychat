@@ -41,7 +41,7 @@
             Task {
                 defer { sending = false }
                 do {
-                    let reply = try await gadgets.send(try ConsoleCommand(raw: text), to: id)
+                    let reply = try await gadgets.send(try ConsoleCommand(raw: text), to: id, retryOnBusy: false)
                     switch reply {
                     case .ok(let s): append("@ok " + s)
                     case .error(let s): append("@error " + s)

@@ -97,7 +97,7 @@ final class GadgetManager {
     }
 
     func connect(_ id: UUID) async {
-        guard entry(id) != nil else { return }
+        guard let before = entry(id)?.connection else { return }
         update(id) { $0.connection = .connecting }
         let link = central.link(for: id)
         do {
@@ -106,6 +106,14 @@ final class GadgetManager {
             try await refreshStatus(id)
         } catch let error as ConsoleError {
             mark(id, error)
+            update(id) {
+                // A failed attempt says nothing new about the bond: keep the repair prompt.
+                if before == .needsRepair, error != .authenticationRequired, $0.connection != .connected {
+                    $0.connection = .needsRepair
+                } else if $0.connection == .connecting {
+                    $0.connection = error == .timeout ? .failed("Not in range") : .disconnected
+                }
+            }
         } catch {
             update(id) { $0.connection = .failed(error.localizedDescription) }
         }
@@ -119,12 +127,14 @@ final class GadgetManager {
 
     // MARK: Console
 
-    /// Sends one line, retrying once when the gadget says it's busy.
-    func send(_ command: ConsoleCommand, to id: UUID) async throws -> ConsoleReply {
+    /// Sends one line, retrying once when the gadget says it's busy. The
+    /// firmware still runs a line it called busy once it frees up, so pass
+    /// `retryOnBusy: false` for lines that mustn't run twice (the console).
+    func send(_ command: ConsoleCommand, to id: UUID, retryOnBusy: Bool = true) async throws -> ConsoleReply {
         let link = central.link(for: id)
         do {
             let reply = try await link.send(command)
-            guard reply.isBusy else { return reply }
+            guard reply.isBusy, retryOnBusy else { return reply }
             return try await link.send(command)
         } catch let error as ConsoleError {
             mark(id, error)
