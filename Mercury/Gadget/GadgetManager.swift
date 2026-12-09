@@ -163,3 +163,85 @@ final class GadgetManager {
 
     private func persist() { store.save(gadgets.map(\.known)) }
 }
+
+// MARK: - Provisioning
+
+enum ProvisionOutcome: Equatable {
+    case online
+    /// Hermes saw the gadget but hasn't approved it: run
+    /// `hermes pairing approve gadget <code>` on the Hermes computer.
+    case needsHermesApproval(code: String)
+    case failed(phase: GadgetStatus.Phase, reason: String?)
+}
+
+enum GadgetInputError: Error, Equatable {
+    case invalidServer
+    case emptySSID
+    case outOfRange(String)
+}
+
+extension GadgetManager {
+    static let pollInterval: Duration = .seconds(2)
+    static let provisionTimeout: Duration = .seconds(45)
+    static let approvalTimeout: Duration = .seconds(300)
+
+    /// Inclusive integer ranges the firmware clamps to; checked here so the
+    /// user sees why instead of a silently clamped value.
+    static let ranges: [String: ClosedRange<Int>] = [
+        "volume": 0...100, "brightness": 5...100, "screen_timeout": 0...3600,
+    ]
+
+    func joinWifi(ssid: String, password: String?, on id: UUID) async throws -> ProvisionOutcome {
+        guard !ssid.trimmingCharacters(in: .whitespaces).isEmpty else { throw GadgetInputError.emptySSID }
+        try await send(.wifiAdd(ssid: ssid, password: password), to: id).requireOK()
+        try await send(.wifiJoin(ssid: ssid), to: id).requireOK()
+        return try await waitForHermes(id, timeout: Self.provisionTimeout)
+    }
+
+    func setServer(_ url: String, on id: UUID) async throws -> ProvisionOutcome {
+        try Self.validateServer(url)
+        try await send(.set("server", url), to: id).requireOK()
+        return try await waitForHermes(id, timeout: Self.provisionTimeout)
+    }
+
+    /// Polls `status` until the gadget is online and paired with Hermes, Hermes
+    /// shows an approval code, or `timeout` passes.
+    func waitForHermes(_ id: UUID, timeout: Duration) async throws -> ProvisionOutcome {
+        let polls = Int((timeout / Self.pollInterval).rounded(.up))
+        var last: GadgetStatus?
+        for poll in 0..<polls {
+            if poll > 0 { try await sleep(Self.pollInterval) }
+            let status = try await refreshStatus(id)
+            last = status
+            if status.phase == .online && status.paired { return .online }
+            if let code = status.pairingCode { return .needsHermesApproval(code: code) }
+        }
+        return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
+    }
+
+    func apply(_ key: String, _ value: String, on id: UUID) async throws {
+        if let range = Self.ranges[key] {
+            guard let n = Int(value), range.contains(n) else { throw GadgetInputError.outOfRange(key) }
+        }
+        try await send(.set(key, value), to: id).requireOK()
+    }
+
+    func setting(_ key: String, on id: UUID) async throws -> String {
+        try await send(.get(key), to: id).decode(SettingValue.self, tag: "value").value
+    }
+
+    func wifiNetworks(on id: UUID) async throws -> WifiList {
+        try await send(.wifiList, to: id).decode(WifiList.self, tag: "wifi")
+    }
+
+    func forgetWifi(_ ssid: String, on id: UUID) async throws {
+        try await send(.wifiForget(ssid: ssid), to: id).requireOK()
+    }
+
+    /// The gadget takes only `ws://` or `wss://` addresses with a host.
+    static func validateServer(_ url: String) throws {
+        guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
+              scheme == "ws" || scheme == "wss", let host = parsed.host(), !host.isEmpty
+        else { throw GadgetInputError.invalidServer }
+    }
+}

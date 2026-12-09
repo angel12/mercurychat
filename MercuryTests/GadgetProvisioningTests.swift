@@ -1,0 +1,92 @@
+import Foundation
+import GadgetCore
+import Testing
+
+@MainActor
+@Suite("gadget provisioning")
+struct GadgetProvisioningTests {
+    let central = FakeCentral()
+    let manager: GadgetManager
+    let id = UUID()
+
+    init() async throws {
+        let store = GadgetStore(defaults: try #require(UserDefaults(suiteName: "GadgetProvisioningTests-\(UUID())")))
+        manager = GadgetManager(central: central, store: store, sleep: { _ in })
+        central.fakeLink(id).queue("status", GadgetFixtures.status(phase: "no_network", paired: false))
+        _ = try await manager.pair(DiscoveredGadget(id: id, name: "Desk", rssi: -50))
+    }
+
+    var link: FakeLink { central.fakeLink(id) }
+
+    @Test func joinWifiAddsJoinsAndWaitsForOnline() async throws {
+        link.queue(#"wifi add "Home Net" "pa ss""#, .ok("wifi add"))
+        link.queue(#"wifi join "Home Net""#, .ok("wifi join"))
+        link.queue("status", GadgetFixtures.status(phase: "connecting", paired: true))
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        let outcome = try await manager.joinWifi(ssid: "Home Net", password: "pa ss", on: id)
+        #expect(outcome == .online)
+        #expect(link.sent.dropFirst().prefix(2) == [#"wifi add "Home Net" "pa ss""#, #"wifi join "Home Net""#][...])
+    }
+
+    @Test func joinWifiReportsApprovalCode() async throws {
+        link.queue(#"wifi add "Home""#, .ok("wifi add"))
+        link.queue(#"wifi join "Home""#, .ok("wifi join"))
+        link.queue("status", GadgetFixtures.status(phase: "handshake", paired: false, pairingCode: "ABCD2345"))
+        #expect(try await manager.joinWifi(ssid: "Home", password: nil, on: id) == .needsHermesApproval(code: "ABCD2345"))
+    }
+
+    @Test func joinWifiTimesOutWithLastPhase() async throws {
+        link.queue(#"wifi add "Home""#, .ok("wifi add"))
+        link.queue(#"wifi join "Home""#, .ok("wifi join"))
+        for _ in 0..<23 { link.queue("status", GadgetFixtures.status(phase: "no_network", paired: false)) }
+        let outcome = try await manager.joinWifi(ssid: "Home", password: nil, on: id)
+        #expect(outcome == .failed(phase: .noNetwork, reason: nil))
+        #expect(link.sent.filter { $0 == "status" }.count == 1 + 23)  // pair's status + 45 s / 2 s, rounded up
+    }
+
+    @Test func joinWifiSurfacesDeviceError() async {
+        link.queue(#"wifi add "Home""#, .error("5 networks saved; forget one first"))
+        await #expect(throws: ConsoleError.device("5 networks saved; forget one first")) {
+            _ = try await manager.joinWifi(ssid: "Home", password: nil, on: id)
+        }
+    }
+
+    @Test func emptySSIDIsRejectedLocally() async {
+        await #expect(throws: GadgetInputError.emptySSID) { _ = try await manager.joinWifi(ssid: "  ", password: nil, on: id) }
+        #expect(link.sent == ["status"])
+    }
+
+    @Test(arguments: ["ws://10.0.0.2:8765/gadget", "wss://host.tail1234.ts.net/gadget"])
+    func validServers(_ url: String) throws { try GadgetManager.validateServer(url) }
+
+    @Test(arguments: ["http://10.0.0.2:8765/gadget", "https://x/gadget", "ws://", "10.0.0.2:8765", "ws://a b/"])
+    func invalidServers(_ url: String) {
+        #expect(throws: GadgetInputError.invalidServer) { try GadgetManager.validateServer(url) }
+    }
+
+    @Test func setServerSetsAndWaits() async throws {
+        link.queue("set server wss://h.ts.net/gadget", .ok("server"))
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        #expect(try await manager.setServer("wss://h.ts.net/gadget", on: id) == .online)
+    }
+
+    @Test func applyChecksRangesAndSets() async throws {
+        await #expect(throws: GadgetInputError.outOfRange("volume")) { try await manager.apply("volume", "101", on: id) }
+        await #expect(throws: GadgetInputError.outOfRange("brightness")) { try await manager.apply("brightness", "4", on: id) }
+        link.queue("set volume 80", .ok("volume"))
+        try await manager.apply("volume", "80", on: id)
+        link.queue("set language xx", .error("language must be one of: en es de"))
+        await #expect(throws: ConsoleError.device("language must be one of: en es de")) {
+            try await manager.apply("language", "xx", on: id)
+        }
+    }
+
+    @Test func readsSettingAndWifi() async throws {
+        link.queue("get volume", .tagged(tag: "value", body: #"{"key":"volume","value":"60"}"#))
+        #expect(try await manager.setting("volume", on: id) == "60")
+        link.queue("wifi list", .tagged(tag: "wifi", body: #"{"networks":[{"ssid":"Home","tested":true,"open":false}],"max":5}"#))
+        #expect(try await manager.wifiNetworks(on: id).networks.map(\.ssid) == ["Home"])
+        link.queue(#"wifi forget "Home""#, .ok("wifi forget"))
+        try await manager.forgetWifi("Home", on: id)
+    }
+}
