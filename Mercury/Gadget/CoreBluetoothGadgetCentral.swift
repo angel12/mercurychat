@@ -54,6 +54,16 @@
             }
             state = mapped
             onStateChange?(mapped)
+            if mapped == .poweredOn {
+                // Links made before the radio was ready (cold launch) or holding a
+                // stale peripheral (power cycle) pick up the live CBPeripheral.
+                let ids = Array(links.keys)
+                if !ids.isEmpty {
+                    for p in manager.retrievePeripherals(withIdentifiers: ids) { links[p.identifier]?.adopt(p) }
+                }
+            } else if mapped != .unknown {
+                for link in links.values { link.didDisconnect(.disconnected) }
+            }
             if mapped == .poweredOn, wantsScan { manager.scanForPeripherals(withServices: [GadgetUUID.service]) }
         }
     }
@@ -113,14 +123,20 @@
         private var assembler = ReplyAssembler()
         private var replies: [ConsoleReply] = []
 
-        private var connectWaiter: CheckedContinuation<Void, Error>?
+        private var connectWaiters: [CheckedContinuation<Void, Error>] = []
         private var writeWaiter: CheckedContinuation<Void, Error>?
         private var replyWaiter: CheckedContinuation<ConsoleReply, Error>?
+        private var connectToken = UUID()
+        private var writeToken = UUID()
         private var replyToken = UUID()
+        /// Replies still owed by commands that timed out; dropped on arrival.
+        private var staleReplies = 0
         private var tail: Task<Void, Never>?
 
         static let replyTimeout: Duration = .seconds(5)
         static let connectTimeout: Duration = .seconds(15)
+        /// Long enough for the iOS pairing passkey sheet.
+        static let writeTimeout: Duration = .seconds(60)
 
         init(id: UUID, peripheral: CBPeripheral?, manager: CBCentralManager) {
             self.id = id
@@ -139,19 +155,29 @@
 
         func connect() async throws {
             if isConnected { return }
+            if peripheral == nil, let p = manager.retrievePeripherals(withIdentifiers: [id]).first { adopt(p) }
             guard let peripheral else { throw ConsoleError.notConnected }
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                connectWaiter = c
+                connectWaiters.append(c)
+                // A connect already in progress: join it.
+                guard connectWaiters.count == 1 else { return }
                 manager.connect(peripheral)
                 let token = UUID()
-                replyToken = token
+                connectToken = token
                 Task { [weak self] in
                     try? await Task.sleep(for: Self.connectTimeout)
-                    guard let self, self.replyToken == token, let w = self.connectWaiter else { return }
-                    self.connectWaiter = nil
+                    guard let self, self.connectToken == token, !self.connectWaiters.isEmpty else { return }
                     self.manager.cancelPeripheralConnection(peripheral)
-                    w.resume(throwing: ConsoleError.timeout)
+                    self.resumeConnect(throwing: ConsoleError.timeout)
                 }
+            }
+        }
+
+        private func resumeConnect(throwing error: ConsoleError?) {
+            let waiters = connectWaiters
+            connectWaiters = []
+            for w in waiters {
+                if let error { w.resume(throwing: error) } else { w.resume() }
             }
         }
 
@@ -171,11 +197,20 @@
         }
 
         private func perform(_ line: ConsoleCommand) async throws -> ConsoleReply {
-            guard let peripheral, let command, peripheral.state == .connected else { throw ConsoleError.notConnected }
+            guard connectWaiters.isEmpty, let peripheral, let command, peripheral.state == .connected
+            else { throw ConsoleError.notConnected }
             replies.removeAll()
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 writeWaiter = c
+                let token = UUID()
+                writeToken = token
                 peripheral.writeValue(Data(line.line.utf8), for: command, type: .withResponse)
+                Task { [weak self] in
+                    try? await Task.sleep(for: Self.writeTimeout)
+                    guard let self, self.writeToken == token, let w = self.writeWaiter else { return }
+                    self.writeWaiter = nil
+                    w.resume(throwing: ConsoleError.timeout)
+                }
             }
             if !replies.isEmpty { return replies.removeFirst() }
             return try await withCheckedThrowingContinuation { (c: CheckedContinuation<ConsoleReply, Error>) in
@@ -186,6 +221,7 @@
                     try? await Task.sleep(for: Self.replyTimeout)
                     guard let self, self.replyToken == token, let w = self.replyWaiter else { return }
                     self.replyWaiter = nil
+                    self.staleReplies += 1
                     w.resume(throwing: ConsoleError.timeout)
                 }
             }
@@ -195,26 +231,27 @@
 
         func didConnect() {
             assembler.reset()
+            staleReplies = 0
             peripheral?.discoverServices([GadgetUUID.service])
         }
 
         func didDisconnect(_ error: ConsoleError?) {
             command = nil
+            assembler.reset()
+            staleReplies = 0
             let failure = error ?? .disconnected
-            connectWaiter?.resume(throwing: failure); connectWaiter = nil
+            resumeConnect(throwing: failure)
             writeWaiter?.resume(throwing: failure); writeWaiter = nil
             replyWaiter?.resume(throwing: failure); replyWaiter = nil
             onDisconnect?(error)
         }
 
         private func ready() {
-            connectWaiter?.resume()
-            connectWaiter = nil
+            resumeConnect(throwing: nil)
         }
 
         private func fail(_ error: ConsoleError) {
-            connectWaiter?.resume(throwing: error)
-            connectWaiter = nil
+            resumeConnect(throwing: error)
             disconnect()
         }
 
@@ -285,6 +322,7 @@
             guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
             MainActor.assumeIsolated {
                 for text in assembler.feed(value) {
+                    if staleReplies > 0 { staleReplies -= 1; continue }
                     let reply = ConsoleReply(parsing: text)
                     if let w = replyWaiter {
                         replyWaiter = nil
