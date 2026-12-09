@@ -1246,6 +1246,19 @@ final class ChatController: Identifiable {
         }
     }
 
+    /// `session.worktrees` for this chat; empty when unavailable or on any
+    /// error (a secondary surface: logged, never shown). A -32601 hides it.
+    func loadWorktrees() async -> [SessionWorktree] {
+        guard let runtimeID, sessionTools.isAvailable(.worktrees) else { return [] }
+        do {
+            return try await connection.sessionWorktrees(sessionID: runtimeID)
+        } catch {
+            if (error as? HermesError)?.isMethodNotFound == true { sessionTools.noteMissing(.worktrees) }
+            Self.logger.error("session.worktrees failed: \(Self.describe(error))")
+            return []
+        }
+    }
+
     /// Switch this chat's model only; the profile default stays. The new
     /// model shows once the server's `session.info` reports it.
     func switchModel(_ model: String, provider: String, confirmed: Bool = false) async

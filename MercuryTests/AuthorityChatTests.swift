@@ -245,6 +245,27 @@ struct AuthorityChatTests {
         #expect(!chat.sessionTools.isAvailable(.accountUsage))
     }
 
+    @Test func worktreesLoadForThisChatAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("session.worktrees", .result(["worktrees": [
+            ["path": "/srv/repo-feature", "branch": "feature", "repo": "/srv/repo", "subagent_id": .null, "goal": .null],
+        ]]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let worktrees = await chat.loadWorktrees()
+        #expect(worktrees.map(\.path) == ["/srv/repo-feature"])
+        #expect(requests(server, "session.worktrees").last?.params["session_id"] == "local-abc")
+
+        script.set("session.worktrees", .error(code: -32601, message: "unknown method"))
+        #expect(await chat.loadWorktrees().isEmpty)
+        #expect(!chat.sessionTools.isAvailable(.worktrees))
+        #expect(requests(server, "session.worktrees").count == 2)
+        #expect(await chat.loadWorktrees().isEmpty)
+        #expect(requests(server, "session.worktrees").count == 2)  // hidden: not asked again
+    }
+
     /// Poll until `body` yields a value (main-actor state fed by the event pump).
     private func eventuallyValue<T>(_ body: @MainActor () -> T?) async -> T? {
         for _ in 0..<100 {

@@ -13,6 +13,7 @@ struct SessionSettingsView: View {
     @State private var error: String?
     @State private var busy = false
     @State private var accountUsageShown = false
+    @State private var worktreeRows: [WorktreeRow] = []
 
     private var store: TranscriptStore { controller.store }
 
@@ -64,6 +65,24 @@ struct SessionSettingsView: View {
                     }
                 }
 
+                if !worktreeRows.isEmpty {
+                    Section("Worktrees") {
+                        ForEach(worktreeRows) { row in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.folder)
+                                Text("\(row.branch) · \(row.lanes)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(row.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -85,6 +104,9 @@ struct SessionSettingsView: View {
             .task {
                 approvalMode = await controller.loadApprovalMode()
                     ?? store.approvalMode.flatMap(ApprovalMode.init(rawValue:))
+            }
+            .task {
+                worktreeRows = WorktreeRows.rows(await controller.loadWorktrees())
             }
         }
         #if os(macOS)
