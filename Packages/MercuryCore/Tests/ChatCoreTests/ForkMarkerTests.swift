@@ -77,6 +77,50 @@ struct ForkMarkerTests {
         #expect(ForkMarker.rowID(sessionID: "c") == "fork-c")
     }
 
+    // The transcript is a UICollectionView-backed List: no mid-list insert,
+    // move or removal while a turn streams. The placement holds until the
+    // turn ends, then applies once.
+    @Test func aRunningTurnHoldsTheFirstAppearanceUntilItEnds() {
+        let store = store(1...4)
+        store.setRunning(true)
+        store.setForkPoint(ForkPoint(sessionID: "c", parentID: "p", parentTitle: "Parent", afterRowID: 2))
+        #expect(store.forkPoint?.afterRowID == 2)
+        #expect(store.forkMarkerPlacement == nil)
+
+        _ = store.appendUserMessage("during the turn")
+        #expect(store.forkMarkerPlacement == nil)
+
+        store.setRunning(false)
+        #expect(store.forkMarkerPlacement == .after(store.items[1].id))
+    }
+
+    @Test func aRunningTurnHoldsReanchorsAndRemoval() {
+        let store = store(3...6)
+        store.setForkPoint(ForkPoint(sessionID: "c", parentID: "p", parentTitle: "Parent", afterRowID: 4))
+        let first = store.items[1].id  // row 4
+        #expect(store.forkMarkerPlacement == .after(first))
+
+        store.setRunning(true)
+        store.prependOlder(rows(1...2))
+        store.setHasOlderHistory(true)
+        store.setForkPoint(ForkPoint(sessionID: "c", parentID: "p", parentTitle: "Parent", afterRowID: 0))
+        #expect(store.forkMarkerPlacement == .after(first))  // re-anchor held
+        store.setForkPoint(nil)
+        #expect(store.forkMarkerPlacement == .after(first))  // removal held
+
+        store.setRunning(false)
+        #expect(store.forkMarkerPlacement == nil)
+    }
+
+    @Test func anIdleStoreAppliesThePlacementImmediately() {
+        let store = store(1...4)
+        store.setRunning(false)
+        store.setForkPoint(ForkPoint(sessionID: "c", parentID: "p", parentTitle: "Parent", afterRowID: 2))
+        #expect(store.forkMarkerPlacement == .after(store.items[1].id))
+        store.setForkPoint(nil)
+        #expect(store.forkMarkerPlacement == nil)
+    }
+
     @Test func forkPointComesFromTheListedRows() throws {
         func row(_ fields: [String: JSONValue]) -> SessionSummary { SessionSummary(json: .object(fields))! }
         let parent = row(["id": "p", "title": "Parent chat"])

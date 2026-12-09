@@ -94,7 +94,12 @@ public final class TranscriptStore {
         recomputeForkMarker()
     }
 
+    /// Held while a turn runs: the transcript is a UICollectionView-backed
+    /// List, and inserting, moving or removing a row mid-list while it pins
+    /// to the bottom trips its scroll-target assertion. The last applied
+    /// placement stays; `setRunning(false)` applies the current one once.
     private func recomputeForkMarker() {
+        guard !running else { return }
         let placement = forkPoint.flatMap {
             ForkMarker.placement(in: items, boundary: $0.afterRowID, hasOlderHistory: hasOlderHistory)
         }
@@ -703,6 +708,7 @@ public final class TranscriptStore {
         running = flag
         if !flag {
             finishTurn(endedLive: wasRunning)
+            recomputeForkMarker()
         } else if !wasRunning {
             recomputeWorkFolds()
         }
