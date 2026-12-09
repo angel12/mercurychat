@@ -63,14 +63,16 @@ final class FakeCentral: GadgetCentral {
 enum GadgetFixtures {
     static func status(
         deviceID: String = "hg-1", name: String = "Desk", phase: String = "online", paired: Bool = true,
-        server: String = "ws://10.0.0.2:8765/gadget", pairingCode: String? = nil, unpairedReason: String? = nil
+        server: String = "ws://10.0.0.2:8765/gadget", pairingCode: String? = nil, unpairedReason: String? = nil, network: Bool = true,
+        error: String? = nil
     ) -> ConsoleReply {
         var json = """
             {"device_id":"\(deviceID)","name":"\(name)","board":"lilygo-tdeck-plus","firmware":"0.9.1",\
-            "phase":"\(phase)","screen":"idle","paired":\(paired),"server":"\(server)","network":true
+            "phase":"\(phase)","screen":"idle","paired":\(paired),"server":"\(server)","network":\(network)
             """
         if let pairingCode { json += #","pairing_code":"\#(pairingCode)""# }
         if let unpairedReason { json += #","unpaired_reason":"\#(unpairedReason)""# }
+        if let error { json += #","error":"\#(error)""# }
         return .tagged(tag: "status", body: json + "}")
     }
 }

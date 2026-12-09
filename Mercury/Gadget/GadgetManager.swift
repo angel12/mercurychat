@@ -190,6 +190,9 @@ enum ProvisionOutcome: Equatable {
     /// Hermes saw the gadget but hasn't approved it: run
     /// `hermes pairing approve gadget <code>` on the Hermes computer.
     case needsHermesApproval(code: String)
+    /// The gadget joined Wi-Fi but isn't with Hermes yet: a fresh gadget's
+    /// default server is usually unreachable, so set the address next.
+    case networkUp
     case failed(phase: GadgetStatus.Phase, reason: String?)
 }
 
@@ -214,7 +217,7 @@ extension GadgetManager {
         guard !ssid.trimmingCharacters(in: .whitespaces).isEmpty else { throw GadgetInputError.emptySSID }
         try await send(.wifiAdd(ssid: ssid, password: password), to: id).requireOK()
         try await send(.wifiJoin(ssid: ssid), to: id).requireOK()
-        return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true)
+        return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true, untilNetwork: true)
     }
 
     func setServer(_ url: String, on id: UUID) async throws -> ProvisionOutcome {
@@ -228,7 +231,10 @@ extension GadgetManager {
     /// a missed poll, not a failure: the gadget is slow while it joins or
     /// reconnects. `settleFirst` waits one interval before the first poll so a
     /// gadget that was already online can't report its old state as the result.
-    func waitForHermes(_ id: UUID, timeout: Duration, settleFirst: Bool = false) async throws -> ProvisionOutcome {
+    /// `untilNetwork` also stops with `.networkUp` once the gadget has Wi-Fi.
+    func waitForHermes(
+        _ id: UUID, timeout: Duration, settleFirst: Bool = false, untilNetwork: Bool = false
+    ) async throws -> ProvisionOutcome {
         let polls = Int((timeout / Self.pollInterval).rounded(.up))
         var last: GadgetStatus?
         for poll in 0..<polls {
@@ -242,8 +248,9 @@ extension GadgetManager {
             last = status
             if status.phase == .online && status.paired { return .online }
             if let code = status.pairingCode { return .needsHermesApproval(code: code) }
+            if untilNetwork && status.network { return .networkUp }
         }
-        return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
+        return Self.failure(last)
     }
 
     /// Waits for Hermes approval of a gadget that shows a pairing code: polls
@@ -267,7 +274,12 @@ extension GadgetManager {
             codeGone = status.pairingCode == nil ? codeGone + 1 : 0
             if codeGone >= 2 { break }
         }
-        return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
+        return Self.failure(last)
+    }
+
+    /// Hermes's reason if it gave one, else the firmware's own error.
+    private static func failure(_ last: GadgetStatus?) -> ProvisionOutcome {
+        .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason ?? last?.error)
     }
 
     private static func isTransient(_ error: ConsoleError) -> Bool {

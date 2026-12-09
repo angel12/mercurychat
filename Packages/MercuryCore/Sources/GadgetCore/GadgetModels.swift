@@ -18,10 +18,12 @@ public struct GadgetStatus: Decodable, Equatable, Sendable {
     public var pairingCode: String?
     public var unpairedReason: String?
     public var phone: PhoneState?
+    /// The firmware's fatal error (`fatal_` in app.cpp), when it has one.
+    public var error: String?
 
     enum CodingKeys: String, CodingKey {
         case deviceID = "device_id", name, board, firmware, phase, screen, paired, server, network
-        case pairingCode = "pairing_code", unpairedReason = "unpaired_reason", phone
+        case pairingCode = "pairing_code", unpairedReason = "unpaired_reason", phone, error
     }
 }
 

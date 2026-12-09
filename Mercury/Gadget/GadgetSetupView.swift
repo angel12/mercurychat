@@ -94,8 +94,16 @@
                 .task {
                     guard let id else { return }
                     do { step = .result(try await gadgets.waitForApproval(id)) }
-                    catch { self.error = GadgetText.error(error) }
+                    catch is CancellationError {}
+                    catch {
+                        // Leave the spinner for the failure screen and its retry buttons.
+                        let phase = gadgets.entry(id)?.status?.phase ?? .handshake
+                        step = .result(.failed(phase: phase, reason: GadgetText.error(error)))
+                    }
                 }
+            case .networkUp:
+                // `finish` moves on to the server step, so this shows only briefly.
+                Section { Label("The gadget is on Wi-Fi.", systemImage: "wifi") }
             case .failed(let phase, let reason):
                 Section {
                     Label("The gadget didn't reach Hermes (\(String(describing: phase))\(reason.map { ": \($0)" } ?? "")).", systemImage: "exclamationmark.triangle")
@@ -119,7 +127,8 @@
             else { step = .wifi }
         }
 
-        /// A failed Wi-Fi join shows the result screen; success moves on to `next`.
+        /// A failed Wi-Fi join shows the result screen; success (on Wi-Fi, or
+        /// already with Hermes) moves on to `next`.
         private func finish(_ outcome: ProvisionOutcome, next: Step?) {
             if case .failed = outcome { step = .result(outcome); return }
             if outcome == .online { step = .result(.online); return }

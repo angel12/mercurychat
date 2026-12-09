@@ -21,11 +21,37 @@ struct GadgetProvisioningTests {
     @Test func joinWifiAddsJoinsAndWaitsForOnline() async throws {
         link.queue(#"wifi add "Home Net" "pa ss""#, .ok("wifi add"))
         link.queue(#"wifi join "Home Net""#, .ok("wifi join"))
-        link.queue("status", GadgetFixtures.status(phase: "connecting", paired: true))
+        link.queue("status", GadgetFixtures.status(phase: "no_network", paired: true, network: false))
         link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
         let outcome = try await manager.joinWifi(ssid: "Home Net", password: "pa ss", on: id)
         #expect(outcome == .online)
         #expect(link.sent.dropFirst().prefix(2) == [#"wifi add "Home Net" "pa ss""#, #"wifi join "Home Net""#][...])
+    }
+
+    @Test func joinWifiOnFreshGadgetReturnsNetworkUp() async throws {
+        // A fresh gadget's default server is usually unreachable: Wi-Fi is up,
+        // Hermes isn't, and the server step comes next.
+        link.queue(#"wifi add "Home""#, .ok("wifi add"))
+        link.queue(#"wifi join "Home""#, .ok("wifi join"))
+        link.queue("status", GadgetFixtures.status(phase: "connecting", paired: false, network: true))
+        #expect(try await manager.joinWifi(ssid: "Home", password: nil, on: id) == .networkUp)
+        #expect(link.sent.filter { $0 == "status" }.count == 1 + 1)  // pair's status + one poll after the settle
+    }
+
+    @Test func setServerDoesNotStopAtNetworkUp() async throws {
+        link.queue("set server wss://h.ts.net/gadget", .ok("server"))
+        link.queue("status", GadgetFixtures.status(phase: "connecting", paired: false, network: true))
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        #expect(try await manager.setServer("wss://h.ts.net/gadget", on: id) == .online)
+    }
+
+    @Test func failureCarriesFirmwareError() async throws {
+        link.queue(#"wifi add "Home""#, .ok("wifi add"))
+        link.queue(#"wifi join "Home""#, .ok("wifi join"))
+        for _ in 0..<23 {
+            link.queue("status", GadgetFixtures.status(phase: "no_network", paired: false, network: false, error: "radio fault"))
+        }
+        #expect(try await manager.joinWifi(ssid: "Home", password: nil, on: id) == .failed(phase: .noNetwork, reason: "radio fault"))
     }
 
     @Test func joinWifiReportsApprovalCode() async throws {
@@ -38,7 +64,7 @@ struct GadgetProvisioningTests {
     @Test func joinWifiTimesOutWithLastPhase() async throws {
         link.queue(#"wifi add "Home""#, .ok("wifi add"))
         link.queue(#"wifi join "Home""#, .ok("wifi join"))
-        for _ in 0..<23 { link.queue("status", GadgetFixtures.status(phase: "no_network", paired: false)) }
+        for _ in 0..<23 { link.queue("status", GadgetFixtures.status(phase: "no_network", paired: false, network: false)) }
         let outcome = try await manager.joinWifi(ssid: "Home", password: nil, on: id)
         #expect(outcome == .failed(phase: .noNetwork, reason: nil))
         #expect(link.sent.filter { $0 == "status" }.count == 1 + 23)  // pair's status + 45 s / 2 s, rounded up

@@ -46,6 +46,7 @@
                     LabeledContent("Board", value: s.board)
                     LabeledContent("Firmware", value: s.firmware)
                     LabeledContent("Hermes", value: s.server.isEmpty ? "Not set" : s.server)
+                    if let fault = s.error { LabeledContent("Error", value: fault).foregroundStyle(.red) }
                     if let code = s.pairingCode {
                         LabeledContent("Approve with", value: "hermes pairing approve gadget \(code)").textSelection(.enabled)
                     }
@@ -82,7 +83,7 @@
                 .onChange(of: settings["language"]) { old, _ in if old != nil { save("language") } }
                 TextField("Hermes address", text: binding("server"))
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    .onSubmit { provision { try await gadgets.setServer(settings["server"] ?? "", on: id) } }
+                    .onSubmit { provision { (try await gadgets.setServer(settings["server"] ?? "", on: id), nil) } }
             }
         }
 
@@ -102,11 +103,12 @@
                 TextField("Add network", text: $newSSID).textInputAutocapitalization(.never).autocorrectionDisabled()
                 SecureField("Password", text: $newPassword)
                 Button("Add and join") {
+                    let ssid = newSSID
                     provision {
-                        let outcome = try await gadgets.joinWifi(ssid: newSSID, password: newPassword, on: id)
+                        let outcome = try await gadgets.joinWifi(ssid: ssid, password: newPassword, on: id)
                         newSSID = ""
                         newPassword = ""
-                        return outcome
+                        return (outcome, ssid)
                     }
                 }
                 .disabled(newSSID.isEmpty)
@@ -126,16 +128,19 @@
         }
 
         /// Runs a Wi-Fi or server change, which can take up to 45 s, with a
-        /// progress row, and reports where the gadget ended up.
-        private func provision(_ work: @escaping @MainActor () async throws -> ProvisionOutcome) {
+        /// progress row, and reports where the gadget ended up. `ssid` names a
+        /// network just joined, for the `.networkUp` notice.
+        private func provision(_ work: @escaping @MainActor () async throws -> (ProvisionOutcome, String?)) {
             Task {
                 error = nil
                 notice = nil
                 busy = true
                 defer { busy = false }
                 do {
-                    switch try await work() {
+                    let (outcome, ssid) = try await work()
+                    switch outcome {
                     case .online: notice = "The gadget is online with Hermes."
+                    case .networkUp: notice = ssid.map { "Joined \($0)." } ?? "The gadget is on Wi-Fi."
                     case .needsHermesApproval(let code): notice = "Approve on the Hermes computer: hermes pairing approve gadget \(code)"
                     case .failed(let phase, let reason):
                         error = "The gadget didn't reach Hermes (\(String(describing: phase))\(reason.map { ": \($0)" } ?? ""))."

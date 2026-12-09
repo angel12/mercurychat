@@ -29,7 +29,16 @@ struct GadgetModelsTests {
             """
         let s = try ConsoleReply.tagged(tag: "status", body: body).decode(GadgetStatus.self, tag: "status")
         #expect(s.phase == .noNetwork)
-        #expect(s.phone == nil && s.pairingCode == nil)
+        #expect(s.phone == nil && s.pairingCode == nil && s.error == nil)
+    }
+
+    @Test func decodesFirmwareError() throws {
+        let body = """
+            {"device_id":"d","name":"","board":"b","firmware":"f","phase":"boot","screen":"error",\
+            "paired":false,"server":"","network":false,"error":"display init failed"}
+            """
+        let s = try ConsoleReply.tagged(tag: "status", body: body).decode(GadgetStatus.self, tag: "status")
+        #expect(s.error == "display init failed")
     }
 
     @Test func decodesWifiAndValue() throws {
