@@ -255,4 +255,14 @@ struct ResumeSnapshotOrderingTests {
         #expect(streamed, "bubbles: \(assistantBubbles(chat).map(\.text))")
         #expect(assistantBubbles(chat).last?.isStreaming == true)
     }
+
+    @Test func resumeSeedsTheTodoList() async throws {
+        let (chat, cleanup) = try await resume(extras: [
+            "running": false,
+            "todo_state": ["todos": [["id": "1", "content": "Read", "status": "in_progress"]], "revision": 2],
+        ]) { _ in }
+        defer { cleanup() }
+        #expect(chat.store.todos?.revision == 2)
+        #expect(chat.store.todos?.items.first?.status == .inProgress)
+    }
 }

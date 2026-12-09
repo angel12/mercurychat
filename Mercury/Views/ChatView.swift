@@ -156,11 +156,21 @@ private struct ChatContentView: View {
     @State private var attachments = ComposerAttachments()
     @State private var isDropTargeted = false
 
+    /// The queue panel or a prompt card is above the composer: the todo
+    /// panel stays on one line beside them.
+    private var sharesComposerSpace: Bool {
+        let store = controller.store
+        return store.queueHeld
+            || store.visibleQueue.contains { $0.status == .queued || $0.status == .unknown }
+            || store.pendingApproval != nil || store.pendingConnection != nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             transcript
             promptCards
             QueuePanel(controller: controller)
+            TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
             ComposerView(
                 controller: controller, text: $composerText, attachments: attachments)
         }

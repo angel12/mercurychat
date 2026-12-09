@@ -80,6 +80,11 @@ public final class TranscriptStore {
     /// each snapshot REPLACES the last — summing them double-counts.
     public private(set) var sessionUsage: TurnUsage?
 
+    /// The agent's todo list (todo tool results and `todo.updated`); only a
+    /// newer revision replaces it. Nil until one arrives. An empty list at
+    /// revision 1 or higher is a real clear: the panel hides, the state stays.
+    public private(set) var todos: TodoState?
+
     /// Latest turn error (`message.complete` with `status: "error"`).
     public private(set) var lastError: String?
 
@@ -397,6 +402,7 @@ public final class TranscriptStore {
                     rowID: message.rowID,
                     timestamp: message.timestamp))
         case "tool":
+            if TodoState.isTodoTool(message.toolName) { return nil }
             return .tool(
                 ToolActivity(
                     id: message.id,
@@ -761,6 +767,19 @@ public final class TranscriptStore {
         items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text, level: level)))
     }
 
+    /// The resume's `todo_state`: a list, or nil for `null` (no list).
+    public func seedTodos(_ state: TodoState?) {
+        guard let state else {
+            todos = nil
+            return
+        }
+        applyTodos(state)
+    }
+
+    private func applyTodos(_ state: TodoState) {
+        todos = todos.map { $0.applying(state) } ?? state
+    }
+
     /// A live plugin card, once: a card already on screen (live or hydrated)
     /// with the same plugin and card id is the same card.
     private func appendPluginCard(_ card: PluginCard) {
@@ -827,10 +846,14 @@ public final class TranscriptStore {
             }
 
         case GatewayEvent.Kind.toolGenerating:
-            generatingToolName = event.payload["name"]?.stringValue ?? "tool"
+            let name = event.payload["name"]?.stringValue
+            generatingToolName = TodoState.isTodoTool(name) ? nil : (name ?? "tool")
 
         case GatewayEvent.Kind.toolStart:
             generatingToolName = nil
+            // The todo tool draws no row (Desktop: a silent tool); its list
+            // shows above the composer, and it doesn't split the bubble.
+            guard !TodoState.isTodoTool(event.payload["name"]?.stringValue) else { break }
             // Tool rows are their own transcript items: seal any open bubble
             // so text streamed after the tool opens a NEW bubble below the
             // row — matching desktop's interleaved ordering. (Empty sealed
@@ -843,7 +866,14 @@ public final class TranscriptStore {
 
         case GatewayEvent.Kind.toolComplete:
             generatingToolName = nil
+            if TodoState.isTodoTool(event.payload["name"]?.stringValue) {
+                if let state = TodoState(json: event.payload) { applyTodos(state) }
+                break
+            }
             completeTool(event.payload)
+
+        case GatewayEvent.Kind.todoUpdated:
+            if let state = TodoState(json: event.payload) { applyTodos(state) }
 
         case GatewayEvent.Kind.sessionInfo:
             applySessionInfo(event.payload)

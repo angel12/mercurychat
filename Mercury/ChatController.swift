@@ -511,6 +511,9 @@ final class ChatController: Identifiable {
         if let queued = result["queued"]?["user"]?.stringValue {
             store.restoreQueuedPrompt(queued)
         }
+        // The todo plan as of the snapshot. `null` means none; a resume that
+        // leaves the key out says nothing.
+        if handle.reportsTodoState { store.seedTodos(handle.todoState) }
         store.setRunning(result["running"]?.truthy ?? false)
         // Blocking prompts raised while the socket was down are never
         // re-sent as request frames: `open_requests` is their only carrier
@@ -818,6 +821,7 @@ final class ChatController: Identifiable {
         GatewayEvent.Kind.requestCancel,
         GatewayEvent.Kind.connectionRequest,
         GatewayEvent.Kind.connectionUpdate,
+        GatewayEvent.Kind.todoUpdated,
     ]
 
     private func drainHeldEvents() {

@@ -170,3 +170,107 @@ private struct QueueEditSheet: View {
         #endif
     }
 }
+
+/// The agent's todo list above the composer (Desktop's status-stack todo
+/// group): one line with the current item and "done/total", tap for the
+/// whole nested list. A finished list collapses to a dismissible chip once
+/// the turn ends. Stays on one line while the queue panel or a prompt card
+/// shares the space.
+struct TodoPanel: View {
+    @Bindable var controller: ChatController
+    let forceCollapsed: Bool
+    @State private var expanded = false
+    @State private var dismissedRevision: Int?
+
+    var body: some View {
+        if let todos = controller.store.todos, !todos.items.isEmpty,
+            dismissedRevision != todos.revision
+        {
+            let summary = TodoSummary(todos)
+            Group {
+                if summary.allSettled && !controller.store.running {
+                    doneChip(summary, revision: todos.revision)
+                } else {
+                    panel(todos, summary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+        }
+    }
+
+    private func panel(_ todos: TodoState, _ summary: TodoSummary) -> some View {
+        let open = expanded && !forceCollapsed
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                    Text(summary.current?.content ?? "Todo list")
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(summary.done)/\(summary.total)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.callout)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(forceCollapsed)
+            .accessibilityLabel("Todo list, \(summary.done) of \(summary.total) done")
+            .accessibilityValue(summary.current?.content ?? "")
+            .accessibilityHint(open ? "Collapses the list" : "Shows the whole list")
+            if open {
+                ForEach(TodoOutline.rows(todos.items)) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: symbol(row.item.status))
+                            .foregroundStyle(row.item.status == .completed ? .green : .secondary)
+                        Text(row.item.content)
+                            .strikethrough(row.item.status == .cancelled)
+                            .foregroundStyle(row.item.status.isSettled ? .secondary : .primary)
+                    }
+                    .font(.callout)
+                    .padding(.leading, CGFloat(row.depth) * 16)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func doneChip(_ summary: TodoSummary, revision: Int) -> some View {
+        HStack(spacing: 8) {
+            Label("All \(summary.total) done", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Button {
+                dismissedRevision = revision
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss todo list")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.4), in: Capsule())
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func symbol(_ status: TodoStatus) -> String {
+        switch status {
+        case .pending: "circle"
+        case .inProgress: "arrow.right.circle"
+        case .completed: "checkmark.circle.fill"
+        case .cancelled: "xmark.circle"
+        case .unknown: "questionmark.circle"
+        }
+    }
+}
