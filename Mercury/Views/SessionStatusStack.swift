@@ -39,9 +39,12 @@ struct SessionStatusStack: View {
     }
 
     var body: some View {
-        // The sheets hang off a Group outside the `if`, so a list that empties
-        // while one is open doesn't dismiss it (the detail shows "Process gone").
-        Group {
+        // The sheets hang off a container that is always there, so a list
+        // that empties while one is open doesn't dismiss it (the detail shows
+        // "Process gone"). Not a `Group`: its modifiers go to its children,
+        // and with the card gone there would be none to hold the sheets.
+        VStack(spacing: 0) {
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
             if !status.groups.isEmpty || hasQueue { card }
         }
         .sheet(isPresented: $sheetShown, onDismiss: { sheetPath = [] }) {
