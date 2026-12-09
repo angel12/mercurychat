@@ -14,6 +14,7 @@ struct SessionSettingsView: View {
     @State private var busy = false
     @State private var accountUsageShown = false
     @State private var worktreeRows: [WorktreeRow] = []
+    @State private var subagentRoster: SubagentRoster?
 
     private var store: TranscriptStore { controller.store }
 
@@ -83,6 +84,16 @@ struct SessionSettingsView: View {
                     }
                 }
 
+                if controller.sessionTools.isAvailable(.subagents), let roster = subagentRoster, !roster.isEmpty {
+                    Section {
+                        NavigationLink {
+                            SubagentsView(controller: controller)
+                        } label: {
+                            LabeledContent("Subagents") { Text(SubagentRows.summary(roster)) }
+                        }
+                    }
+                }
+
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -111,6 +122,15 @@ struct SessionSettingsView: View {
                 let worktrees = await controller.loadWorktrees()
                 guard !Task.isCancelled else { return }
                 worktreeRows = WorktreeRows.rows(worktrees)
+            }
+            .task(id: "\(controller.runtimeID ?? "")|\(controller.sessionTools.isAvailable(.subagents))") {
+                guard controller.sessionTools.isAvailable(.subagents) else {
+                    subagentRoster = nil
+                    return
+                }
+                let roster = try? await controller.loadSubagents()
+                guard !Task.isCancelled else { return }
+                subagentRoster = roster
             }
         }
         #if os(macOS)
