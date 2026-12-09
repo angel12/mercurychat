@@ -514,6 +514,9 @@ final class ChatController: Identifiable {
         // The todo plan as of the snapshot. `null` means none; a resume that
         // leaves the key out says nothing.
         if handle.reportsTodoState { store.seedTodos(handle.todoState) }
+        // The snapshot's usage (`info.usage`): a reopened chat shows its
+        // cache state before anything is sent.
+        if let usage = handle.snapshotUsage { store.applyUsageTick(usage) }
         store.setRunning(result["running"]?.truthy ?? false)
         // Blocking prompts raised while the socket was down are never
         // re-sent as request frames: `open_requests` is their only carrier
@@ -579,7 +582,10 @@ final class ChatController: Identifiable {
     /// overflow, recycled runtime id): the full resume + REST re-hydrate.
     func connectionBecameReady(isReconnect: Bool) async {
         guard isReconnect, let storedID else { return }
-        if await replayAfterReconnect(storedID: storedID) { return }
+        if await replayAfterReconnect(storedID: storedID) {
+            await refreshCacheDeadline()
+            return
+        }
         // The full resume re-anchors on its own snapshot, so the pre-drop
         // watermark is void (#93). `adopt` only clears it for a NEW runtime,
         // but an evicted ring comes back under the SAME runtime id numbering
@@ -587,6 +593,19 @@ final class ChatController: Identifiable {
         lastSeenSeq = nil
         Self.logger.info("re-resuming \(storedID, privacy: .public) after reconnect")
         await begin(.resume(sessionSummaryForResume(storedID: storedID)))
+        await refreshCacheDeadline()
+    }
+
+    /// Re-read the prompt-cache deadline (`session.stats`). Keep-alive
+    /// `session.usage` frames sent while the socket was down or the app was
+    /// suspended were never seen, so the held deadline can be stale.
+    func refreshCacheDeadline() async {
+        guard let runtimeID, !isInvalidated else { return }
+        let generation = beginGeneration
+        guard let tick = try? await connection.sessionStats(sessionID: runtimeID),
+            generation == beginGeneration, runtimeID == self.runtimeID
+        else { return }
+        store.applyUsageTick(tick)
     }
 
     /// Try the replay reconnect. Returns true when the store was brought

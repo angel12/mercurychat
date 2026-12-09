@@ -186,6 +186,28 @@ struct AuthorityChatTests {
         #expect(await eventually { users(chat).isEmpty })
     }
 
+    @Test func statsRefreshTheCacheDeadline() async throws {
+        let script = Script()
+        script.set("session.stats", .result(["api_calls": 2, "prompt_cache_warm_until": 1765200421.0]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.refreshCacheDeadline()
+        #expect(chat.store.cacheWarmUntil == Date(timeIntervalSince1970: 1_765_200_421))
+        #expect(requests(server, "session.stats").last?.params == ["session_id": "local-abc"])
+    }
+
+    @Test func aReconnectRefreshesTheCacheDeadline() async throws {
+        let script = Script()
+        script.set("session.stats", .result(["api_calls": 2, "prompt_cache_warm_until": 1765200421.0]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let before = requests(server, "session.stats").count
+        server.dropSockets()
+        #expect(await eventually { requests(server, "session.stats").count > before })
+        // The request lands before its reply is applied.
+        #expect(await eventually { chat.store.cacheWarmUntil == Date(timeIntervalSince1970: 1_765_200_421) })
+    }
+
     /// Poll until `body` yields a value (main-actor state fed by the event pump).
     private func eventuallyValue<T>(_ body: @MainActor () -> T?) async -> T? {
         for _ in 0..<100 {

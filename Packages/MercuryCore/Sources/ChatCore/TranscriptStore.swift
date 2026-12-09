@@ -85,6 +85,11 @@ public final class TranscriptStore {
     /// revision 1 or higher is a real clear: the panel hides, the state stays.
     public private(set) var todos: TodoState?
 
+    /// Until when the session's prompt cache stays warm, kept apart from
+    /// `sessionUsage` because cold frames carry nothing else. The epoch
+    /// (`0.0` on the wire) means cold; nil means unknown.
+    public private(set) var cacheWarmUntil: Date?
+
     /// Latest turn error (`message.complete` with `status: "error"`).
     public private(set) var lastError: String?
 
@@ -776,6 +781,15 @@ public final class TranscriptStore {
         applyTodos(state)
     }
 
+    /// One usage frame: a nested usage view replaces `sessionUsage` (the
+    /// counters are session-cumulative); the deadline follows
+    /// `UsageTick.merged(into:)`. Also the entry point for the resume's
+    /// `info.usage` and for `session.stats`.
+    public func applyUsageTick(_ tick: UsageTick) {
+        if let usage = tick.usage { sessionUsage = usage }
+        cacheWarmUntil = tick.merged(into: cacheWarmUntil)
+    }
+
     private func applyTodos(_ state: TodoState) {
         todos = todos.map { $0.applying(state) } ?? state
     }
@@ -941,9 +955,7 @@ public final class TranscriptStore {
             }
 
         case GatewayEvent.Kind.sessionUsage:
-            if let usage = TurnUsage(json: event.payload["usage"]) {
-                sessionUsage = usage
-            }
+            if let tick = UsageTick(payload: event.payload) { applyUsageTick(tick) }
 
         case GatewayEvent.Kind.error:
             let text = event.payload["message"]?.stringValue
@@ -1138,9 +1150,7 @@ public final class TranscriptStore {
         }
         openBubbleIndex = nil
 
-        if let usage = TurnUsage(json: payload["usage"]) {
-            sessionUsage = usage
-        }
+        if let tick = UsageTick(usage: payload["usage"]) { applyUsageTick(tick) }
     }
 
     // MARK: Tool rows

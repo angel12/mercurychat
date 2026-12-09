@@ -256,13 +256,15 @@ struct ResumeSnapshotOrderingTests {
         #expect(assistantBubbles(chat).last?.isStreaming == true)
     }
 
-    @Test func resumeSeedsTheTodoList() async throws {
+    @Test func resumeSeedsTheTodoListAndCacheDeadline() async throws {
         let (chat, cleanup) = try await resume(extras: [
             "running": false,
             "todo_state": ["todos": [["id": "1", "content": "Read", "status": "in_progress"]], "revision": 2],
+            "info": ["desktop_contract": 8, "usage": ["calls": 4, "input": 10, "output": 2, "cache_warm_until": 1765200421.0]],
         ]) { _ in }
         defer { cleanup() }
         #expect(chat.store.todos?.revision == 2)
         #expect(chat.store.todos?.items.first?.status == .inProgress)
+        #expect(chat.store.cacheWarmUntil == Date(timeIntervalSince1970: 1_765_200_421))
     }
 }

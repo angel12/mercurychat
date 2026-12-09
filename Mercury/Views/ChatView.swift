@@ -665,6 +665,9 @@ private struct ChatContentView: View {
                     .foregroundStyle(.secondary)
                     .help(usageDetail(usage))
                 }
+                if let deadline = controller.store.cacheWarmUntil {
+                    PromptCachePill(deadline: deadline)
+                }
                 Menu {
                     // A canonical Bot Chat's title is its registry identity —
                     // renaming it would sever the bot's forever-chat, so the
@@ -698,6 +701,46 @@ private struct ChatContentView: View {
             parts.append("context \(used.formatted()) / \(max.formatted())")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// "🔥 4m" while the prompt cache is warm, "❄ Cold" after, beside the
+/// context chip; hidden while the window is unknown. Re-renders only at the
+/// deadline's own minute boundaries (no per-second state).
+private struct PromptCachePill: View {
+    let deadline: Date
+    @State private var detailShown = false
+
+    var body: some View {
+        TimelineView(.explicit(PromptCacheClock.changeDates(until: deadline, from: .now))) { context in
+            let phase = PromptCacheClock.phase(until: deadline, now: context.date) ?? .cold
+            let detail = PromptCacheClock.detail(phase) {
+                $0.formatted(date: .omitted, time: .shortened)
+            }
+            Button {
+                detailShown = true
+            } label: {
+                switch phase {
+                case .live(let until):
+                    Label(PromptCacheClock.timeLeft(until: until, now: context.date), systemImage: "flame")
+                        .foregroundStyle(.green)
+                case .cold:
+                    Label("Cold", systemImage: "snowflake")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .labelStyle(.titleAndIcon)
+            .help(detail)
+            .accessibilityLabel(detail)
+            .popover(isPresented: $detailShown) {
+                Text(detail)
+                    .font(.callout)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
     }
 }
 
