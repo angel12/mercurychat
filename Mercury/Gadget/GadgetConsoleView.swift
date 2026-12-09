@@ -34,6 +34,7 @@
 
         private func send() {
             let text = line
+            guard !text.isEmpty, !sending else { return }
             line = ""
             append("> " + text)
             sending = true

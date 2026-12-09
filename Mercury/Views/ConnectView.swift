@@ -15,6 +15,9 @@ struct ConnectView: View {
     @State private var password = ""
     @State private var connecting = false
     @State private var showHelp = false
+    #if os(iOS)
+        @State private var gadgetsShown = false
+    #endif
 
     var body: some View {
         ScrollView {
@@ -54,6 +57,18 @@ struct ConnectView: View {
             .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showHelp) { ConnectHelpView() }
+        #if os(iOS)
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    gadgetsShown = true
+                } label: {
+                    Label("Gadgets", systemImage: "antenna.radiowaves.left.and.right")
+                        .labelStyle(.iconOnly)
+                        .padding()
+                }
+            }
+            .sheet(isPresented: $gadgetsShown) { GadgetListView() }
+        #endif
         .onAppear { applyPrefill() }
         .onChange(of: model.connectPrefill) { _, _ in applyPrefill() }
     }

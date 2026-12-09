@@ -92,8 +92,9 @@
                     HStack { ProgressView(); Text("Waiting for approval…") }
                 }
                 .task {
-                    if let id, let next = try? await gadgets.waitForHermes(id, timeout: GadgetManager.approvalTimeout),
-                       next != outcome { step = .result(next) }
+                    guard let id else { return }
+                    do { step = .result(try await gadgets.waitForApproval(id)) }
+                    catch { self.error = GadgetText.error(error) }
                 }
             case .failed(let phase, let reason):
                 Section {
@@ -105,7 +106,11 @@
         }
 
         private func pair(_ found: DiscoveredGadget) async throws {
-            let newID = try await gadgets.pair(found)
+            let newID: UUID
+            do { newID = try await gadgets.pair(found) } catch {
+                gadgets.startScanning()
+                throw error
+            }
             id = newID
             let status = gadgets.entry(newID)?.status
             server = status?.server ?? ""

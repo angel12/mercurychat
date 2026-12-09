@@ -9,6 +9,8 @@
         @State private var settings: [String: String] = [:]
         @State private var wifi: WifiList?
         @State private var error: String?
+        @State private var notice: String?
+        @State private var busy = false
         @State private var newSSID = ""
         @State private var newPassword = ""
 
@@ -23,6 +25,8 @@
                     wifiSection
                     Section { NavigationLink("Console") { GadgetConsoleView(id: id) } }
                 }
+                if busy { Section { HStack { ProgressView(); Text("Waiting for the gadget…") } } }
+                if let notice { Section { Text(notice) } }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
                 Section {
                     Button("Forget Gadget", role: .destructive) { gadgets.forget(id); dismiss() }
@@ -74,12 +78,7 @@
                 .onChange(of: settings["language"]) { old, _ in if old != nil { save("language") } }
                 TextField("Hermes address", text: binding("server"))
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    .onSubmit {
-                        Task {
-                            do { _ = try await gadgets.setServer(settings["server"] ?? "", on: id) }
-                            catch { self.error = GadgetText.error(error) }
-                        }
-                    }
+                    .onSubmit { provision { try await gadgets.setServer(settings["server"] ?? "", on: id) } }
             }
         }
 
@@ -99,10 +98,11 @@
                 TextField("Add network", text: $newSSID).textInputAutocapitalization(.never).autocorrectionDisabled()
                 SecureField("Password", text: $newPassword)
                 Button("Add and join") {
-                    act {
-                        _ = try await gadgets.joinWifi(ssid: newSSID, password: newPassword, on: id)
+                    provision {
+                        let outcome = try await gadgets.joinWifi(ssid: newSSID, password: newPassword, on: id)
                         newSSID = ""
                         newPassword = ""
+                        return outcome
                     }
                 }
                 .disabled(newSSID.isEmpty)
@@ -119,6 +119,28 @@
 
         private func save(_ key: String) {
             act { try await gadgets.apply(key, settings[key] ?? "", on: id) }
+        }
+
+        /// Runs a Wi-Fi or server change, which can take up to 45 s, with a
+        /// progress row, and reports where the gadget ended up.
+        private func provision(_ work: @escaping @MainActor () async throws -> ProvisionOutcome) {
+            Task {
+                error = nil
+                notice = nil
+                busy = true
+                defer { busy = false }
+                do {
+                    switch try await work() {
+                    case .online: notice = "The gadget is online with Hermes."
+                    case .needsHermesApproval(let code): notice = "Approve on the Hermes computer: hermes pairing approve gadget \(code)"
+                    case .failed(let phase, let reason):
+                        error = "The gadget didn't reach Hermes (\(String(describing: phase))\(reason.map { ": \($0)" } ?? ""))."
+                    }
+                    await load()
+                } catch {
+                    self.error = GadgetText.error(error)
+                }
+            }
         }
 
         private func act(_ work: @escaping @MainActor () async throws -> Void) {

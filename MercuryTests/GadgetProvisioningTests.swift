@@ -44,6 +44,19 @@ struct GadgetProvisioningTests {
         #expect(link.sent.filter { $0 == "status" }.count == 1 + 23)  // pair's status + 45 s / 2 s, rounded up
     }
 
+    @Test func approvalWaitAdvancesToOnline() async throws {
+        for _ in 0..<3 { link.queue("status", GadgetFixtures.status(phase: "handshake", paired: false, pairingCode: "ABCD2345")) }
+        link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
+        #expect(try await manager.waitForApproval(id) == .online)
+        #expect(link.sent.filter { $0 == "status" }.count == 1 + 4)  // pair's status + 4 polls
+    }
+
+    @Test func approvalWaitTimesOut() async throws {
+        for _ in 0..<3 { link.queue("status", GadgetFixtures.status(phase: "handshake", paired: false, pairingCode: "ABCD2345")) }
+        let outcome = try await manager.waitForApproval(id, timeout: .seconds(6))
+        #expect(outcome == .failed(phase: .handshake, reason: nil))
+    }
+
     @Test func waitSurvivesTransientTimeoutAndBusy() async throws {
         link.queue("set server wss://h.ts.net/gadget", .ok("server"))
         link.queue("status", error: .timeout)

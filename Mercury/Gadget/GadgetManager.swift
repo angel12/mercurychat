@@ -229,6 +229,30 @@ extension GadgetManager {
         return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
     }
 
+    /// Waits for Hermes approval of a gadget that shows a pairing code: polls
+    /// until it is online and paired. Fails if the code disappears without
+    /// that (two polls in a row) or on `timeout`. Transient poll errors count
+    /// as missed polls, as in `waitForHermes`.
+    func waitForApproval(_ id: UUID, timeout: Duration = GadgetManager.approvalTimeout) async throws -> ProvisionOutcome {
+        let polls = Int((timeout / Self.pollInterval).rounded(.up))
+        var last: GadgetStatus?
+        var codeGone = 0
+        for _ in 0..<polls {
+            try await sleep(Self.pollInterval)
+            let status: GadgetStatus
+            do {
+                status = try await refreshStatus(id)
+            } catch let error as ConsoleError where Self.isTransient(error) {
+                continue
+            }
+            last = status
+            if status.phase == .online && status.paired { return .online }
+            codeGone = status.pairingCode == nil ? codeGone + 1 : 0
+            if codeGone >= 2 { break }
+        }
+        return .failed(phase: last?.phase ?? .boot, reason: last?.unpairedReason)
+    }
+
     private static func isTransient(_ error: ConsoleError) -> Bool {
         switch error {
         case .timeout, .unexpectedReply: true
