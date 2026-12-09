@@ -532,7 +532,10 @@ final class ChatController: Identifiable {
         guard generation == beginGeneration, history == historyGeneration else { return }
         switch page {
         case .success(let page):
-            store.hydrate(page.messages, replacingLive: replacingLive)
+            // A turn may have started during the restore RPC or this fetch
+            // (another device, a released queue row): its live rows are
+            // not in the page, so keep them and merge as usual.
+            store.hydrate(page.messages, replacingLive: replacingLive && !store.running)
             loadedOffset = page.messages.count
             olderCursor = page.nextCursor
             canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))

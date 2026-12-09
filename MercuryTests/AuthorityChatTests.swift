@@ -538,6 +538,46 @@ struct AuthorityChatTests {
         #expect(!chat.isLoading)
     }
 
+    /// A turn that starts while the restore is in flight (the shared queue
+    /// released a row, another device sent) keeps its live rows: the reload
+    /// falls back to the ordinary merge instead of replacing them.
+    @Test func aTurnStartedDuringTheRestoreKeepsItsLiveRows() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let gate = TestReplyGate()
+        script.set("rollback.restore", .held(.result(["success": true, "history_removed": 2]), gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+
+        let restore = Task { try await chat.restoreCheckpoint("h1") }
+        #expect(await gate.reached.wait())
+        server.pushEvent(
+            "message.start", sessionID: "local-abc", payload: ["execution_generation": 2, "turn_id": "t9"])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": "still streaming"])
+        #expect(await eventually { assistantTexts(chat).contains("still streaming") })
+        script.setHistory(firstTurn)
+        gate.open()
+        _ = try await restore.value
+
+        #expect(chat.store.running)
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(assistantTexts(chat) == ["first reply", "still streaming"])
+        #expect(chat.store.items.contains { item in
+            if case .assistant(let message) = item { return message.isStreaming }
+            return false
+        })
+    }
+
     @Test func restoreFailureSurfacesTheMessage() async throws {
         let script = Script()
         script.set("rollback.restore", .result(["success": false, "error": "nope"]))
