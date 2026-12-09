@@ -14,6 +14,27 @@ struct AuthorityChatTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var replies: [String: TestRPCReply] = [:]
+        private var history = #"{"messages": []}"#
+        private var historyFetches = 0
+
+        /// The REST transcript page (`/api/sessions/<id>/messages`) served from now on.
+        func setHistory(_ rows: [JSONValue]) {
+            let body: JSONValue = [
+                "messages": .array(rows),
+                "pagination": ["limit": 100, "offset": 0, "returned": .number(Double(rows.count))],
+            ]
+            let text = String(decoding: (try? JSONEncoder().encode(body)) ?? Data(), as: UTF8.self)
+            lock.withLock { history = text }
+        }
+
+        var historyFetchCount: Int { lock.withLock { historyFetches } }
+
+        func historyPage() -> String {
+            lock.withLock {
+                historyFetches += 1
+                return history
+            }
+        }
 
         func set(_ method: String, _ reply: TestRPCReply) {
             lock.withLock { replies[method] = reply }
@@ -40,7 +61,9 @@ struct AuthorityChatTests {
         ) { request in
             request.path == "/api/status"
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
-                : TestHTTPResponse(200, #"{"messages": []}"#)
+                : request.path.hasPrefix("/api/sessions/local-abc/messages")
+                    ? TestHTTPResponse(200, script.historyPage())
+                    : TestHTTPResponse(200, #"{"messages": []}"#)
         }
         server.sessionAuthority = true
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
@@ -264,6 +287,165 @@ struct AuthorityChatTests {
         #expect(requests(server, "session.worktrees").count == 2)
         #expect(await chat.loadWorktrees().isEmpty)
         #expect(requests(server, "session.worktrees").count == 2)  // hidden: not asked again
+    }
+
+    @Test func subagentsLoadAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("subagent.list", .result(["subagents": [
+            ["subagent_id": "sa1", "goal": "index the repo", "status": "running", "accepting_steer": true],
+        ], "delegations": []]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let roster = try await chat.loadSubagents()
+        #expect(roster.subagents.map(\.id) == ["sa1"])
+        #expect(roster.subagents.first?.status == .running)
+        #expect(requests(server, "subagent.list").last?.params["session_id"] == "local-abc")
+
+        script.set("subagent.list", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.loadSubagents() }
+        #expect(!chat.sessionTools.isAvailable(.subagents))
+        #expect(requests(server, "subagent.list").count == 2)
+        await #expect(throws: HermesError.self) { try await chat.loadSubagents() }
+        #expect(requests(server, "subagent.list").count == 2)  // hidden: not asked again
+    }
+
+    @Test func subagentTailSteerAndStopCarryTheIDs() async throws {
+        let script = Script()
+        script.set("subagent.tail", .result(["available": true, "text": "step 3", "truncated": false]))
+        script.set("subagent.steer", .result(["status": "queued"]))
+        script.set("subagent.interrupt", .result(["found": true]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let tail = try await chat.loadSubagentTail("sa1")
+        #expect(tail == SubagentTail(available: true, text: "step 3", truncated: false))
+        let tailParams = try #require(requests(server, "subagent.tail").last?.params)
+        #expect(tailParams["session_id"] == "local-abc")
+        #expect(tailParams["subagent_id"] == "sa1")
+
+        #expect(try await chat.steerSubagent("sa1", text: "go") == .queued)
+        let steer = try #require(requests(server, "subagent.steer").last?.params)
+        #expect(steer["session_id"] == "local-abc")
+        #expect(steer["subagent_id"] == "sa1")
+        #expect(steer["text"] == "go")
+
+        #expect(try await chat.stopSubagent("sa1"))
+        let stop = try #require(requests(server, "subagent.interrupt").last?.params)
+        #expect(stop["session_id"] == "local-abc")
+        #expect(stop["subagent_id"] == "sa1")
+
+        script.set("subagent.steer", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.steerSubagent("sa1", text: "go") }
+        #expect(!chat.sessionTools.isAvailable(.subagents))
+    }
+
+    @Test func checkpointsLoadDiffAndHideOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("rollback.list", .result(["enabled": true, "checkpoints": [
+            ["hash": "abcdef1234567890", "timestamp": "2026-12-08T10:00:00", "message": "before edit"],
+        ]]))
+        script.set("rollback.diff", .result(["stat": " a.txt | 2 +-", "diff": "-old\n+new"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        let list = try await chat.loadCheckpoints()
+        #expect(list.enabled)
+        #expect(list.checkpoints.map(\.hash) == ["abcdef1234567890"])
+        #expect(requests(server, "rollback.list").last?.params["session_id"] == "local-abc")
+
+        let diff = try await chat.loadCheckpointDiff("abcdef1234567890")
+        #expect(diff.stat == " a.txt | 2 +-")
+        #expect(diff.diff == "-old\n+new")
+        let diffParams = try #require(requests(server, "rollback.diff").last?.params)
+        #expect(diffParams["session_id"] == "local-abc")
+        #expect(diffParams["hash"] == "abcdef1234567890")
+
+        script.set("rollback.list", .error(code: -32601, message: "unknown method"))
+        await #expect(throws: HermesError.self) { try await chat.loadCheckpoints() }
+        #expect(!chat.sessionTools.isAvailable(.checkpoints))
+    }
+
+    @Test func restoreWhileRunningRefusesLocally() async throws {
+        let script = Script()
+        script.set("rollback.restore", .result(["success": true, "history_removed": 0]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        server.pushEvent(
+            "message.start", sessionID: "local-abc", payload: ["execution_generation": 2, "turn_id": "t1"])
+        #expect(await eventually { chat.store.running })
+
+        do {
+            _ = try await chat.restoreCheckpoint("h")
+            Issue.record("restore should refuse while a turn runs")
+        } catch HermesError.sessionBusy {
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        #expect(requests(server, "rollback.restore").isEmpty)
+    }
+
+    @Test func restoreThatRewindsReloadsTheTranscript() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()  // hydrate from the REST page
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        // No rows removed: the transcript is left alone.
+        script.set("rollback.restore", .result(["success": true, "history_removed": 0, "restored_files": ["a.txt"]]))
+        let fetchesBefore = script.historyFetchCount
+        let kept = try await chat.restoreCheckpoint("h0")
+        #expect(kept.historyRemoved == 0)
+        #expect(script.historyFetchCount == fetchesBefore)
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2, "restored_files": ["a.txt"]]))
+        script.setHistory(firstTurn)
+        let result = try await chat.restoreCheckpoint("h1")
+        #expect(result.historyRemoved == 2)
+        #expect(result.restoredFiles == ["a.txt"])
+        let restore = try #require(requests(server, "rollback.restore").last?.params)
+        #expect(restore["session_id"] == "local-abc")
+        #expect(restore["hash"] == "h1")
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.store.items.contains { item in
+            if case .assistant(let message) = item { return message.text == "second reply" }
+            return false
+        })
+    }
+
+    @Test func restoreFailureSurfacesTheMessage() async throws {
+        let script = Script()
+        script.set("rollback.restore", .result(["success": false, "error": "nope"]))
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+
+        do {
+            _ = try await chat.restoreCheckpoint("h")
+            Issue.record("restore should fail")
+        } catch HermesError.checkpointRestoreFailed(let message) {
+            #expect(message == "nope")
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
     }
 
     /// Poll until `body` yields a value (main-actor state fed by the event pump).

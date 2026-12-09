@@ -488,26 +488,44 @@ final class ChatController: Identifiable {
     func retryHistory() async {
         historyError = nil
         if loadedOffset == 0 {
-            guard let storedID, !isLoading else { return }
-            let generation = beginGeneration
-            isLoading = true
-            defer { if generation == beginGeneration { isLoading = false } }
-            let page = await Self.fetchPage(
-                connection, storedID: storedID, offset: 0,
-                profile: effectiveProfile ?? profile)
-            guard generation == beginGeneration else { return }
-            switch page {
-            case .success(let page):
-                store.hydrate(page.messages)
-                loadedOffset = page.messages.count
-                olderCursor = page.nextCursor
-                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
-            case .failure(let error):
-                historyError =
-                    "Couldn't load this session's history: \(Self.describe(error))"
-            }
+            await loadFirstPage()
         } else {
             await loadOlderMessages()
+        }
+    }
+
+    /// Refetch the newest page and hydrate from it, dropping older pages
+    /// already scrolled in: the server rewrote this session's history.
+    private func reloadHistory() async {
+        historyError = nil
+        await loadFirstPage()
+    }
+
+    /// Fetch the newest transcript page and hydrate the store from it.
+    /// `hydrate` replaces the whole hydrated prefix, so older pages already
+    /// prepended go too; paging restarts from this page. A failure resets
+    /// paging so a retry hydrates from the top.
+    private func loadFirstPage() async {
+        guard let storedID, !isLoading else { return }
+        let generation = beginGeneration
+        isLoading = true
+        defer { if generation == beginGeneration { isLoading = false } }
+        let page = await Self.fetchPage(
+            connection, storedID: storedID, offset: 0,
+            profile: effectiveProfile ?? profile)
+        guard generation == beginGeneration else { return }
+        switch page {
+        case .success(let page):
+            store.hydrate(page.messages)
+            loadedOffset = page.messages.count
+            olderCursor = page.nextCursor
+            canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
+        case .failure(let error):
+            loadedOffset = 0
+            olderCursor = nil
+            canLoadOlder = false
+            historyError =
+                "Couldn't load this session's history: \(Self.describe(error))"
         }
     }
 
@@ -1287,6 +1305,65 @@ final class ChatController: Identifiable {
             Self.logger.error("session.worktrees failed: \(Self.describe(error))")
             return []
         }
+    }
+
+    /// Runs a canonical session-tool call for this chat: notes -32601 as
+    /// missing (hiding the surface) and rethrows everything.
+    private func sessionToolCall<T>(
+        _ tool: SessionTool, _ body: (String) async throws -> T
+    ) async throws -> T {
+        guard let runtimeID else { throw HermesError.notConnected }
+        guard sessionTools.isAvailable(tool) else {
+            throw HermesError.rpcError(code: -32601, message: "unavailable", data: nil)
+        }
+        do {
+            return try await body(runtimeID)
+        } catch let error as HermesError where error.isMethodNotFound {
+            sessionTools.noteMissing(tool)
+            throw error
+        }
+    }
+
+    func loadSubagents() async throws -> SubagentRoster {
+        try await sessionToolCall(.subagents) { try await connection.listSubagents(sessionID: $0) }
+    }
+
+    func loadSubagentTail(_ subagentID: String) async throws -> SubagentTail {
+        try await sessionToolCall(.subagents) {
+            try await connection.subagentTail(sessionID: $0, subagentID: subagentID)
+        }
+    }
+
+    func steerSubagent(_ subagentID: String, text: String) async throws -> SteerOutcome {
+        try await sessionToolCall(.subagents) {
+            try await connection.steerSubagent(sessionID: $0, subagentID: subagentID, text: text)
+        }
+    }
+
+    /// Hard-interrupts one child. False when it had already finished.
+    func stopSubagent(_ subagentID: String) async throws -> Bool {
+        try await sessionToolCall(.subagents) {
+            try await connection.interruptSubagent(sessionID: $0, subagentID: subagentID)
+        }
+    }
+
+    func loadCheckpoints() async throws -> CheckpointList {
+        try await sessionToolCall(.checkpoints) { try await connection.listCheckpoints(sessionID: $0) }
+    }
+
+    func loadCheckpointDiff(_ hash: String) async throws -> CheckpointDiff {
+        try await sessionToolCall(.checkpoints) { try await connection.checkpointDiff(sessionID: $0, hash: hash) }
+    }
+
+    /// Whole-tree safe restore. The server may remove the newest turn; when
+    /// it does, the transcript is refetched so the removed rows go away.
+    func restoreCheckpoint(_ hash: String) async throws -> CheckpointRestore {
+        guard !store.running else { throw HermesError.sessionBusy(message: nil) }
+        let result = try await sessionToolCall(.checkpoints) {
+            try await connection.restoreCheckpoint(sessionID: $0, hash: hash)
+        }
+        if result.historyRemoved > 0 { await reloadHistory() }
+        return result
     }
 
     /// Switch this chat's model only; the profile default stays. The new
