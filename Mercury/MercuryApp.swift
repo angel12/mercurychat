@@ -1,3 +1,4 @@
+import GadgetCore
 import SwiftUI
 
 @main
@@ -9,6 +10,11 @@ struct MercuryApp: App {
     #endif
     #if os(iOS) || os(visionOS)
         @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #endif
+    #if os(iOS)
+        /// Hermes Gadgets over Bluetooth. Made at launch so Plan 3's state
+        /// restoration finds its central.
+        @State private var gadgets = GadgetManager(central: CoreBluetoothGadgetCentral(), store: GadgetStore())
     #endif
     @Environment(\.scenePhase) private var scenePhase
 
@@ -47,6 +53,9 @@ struct MercuryApp: App {
         WindowGroup(id: Self.mainWindowID) {
             RootView()
                 .environment(model)
+                #if os(iOS)
+                    .environment(gadgets)
+                #endif
                 .task {
                     #if os(iOS) || os(visionOS)
                         appDelegate.model = model
