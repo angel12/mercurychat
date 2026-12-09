@@ -27,7 +27,10 @@ final class TranscriptScrollState {
 
     private(set) var isPinnedToBottom = true
     /// True while a deferred scroll is queued so extra requests coalesce.
-    @ObservationIgnored var scrollQueued = false
+    @ObservationIgnored private(set) var scrollQueued = false
+    /// Whether the queued scroll animates: only if every request in its
+    /// frame asked for animation (see `requestScroll`).
+    @ObservationIgnored private var queuedAnimated = false
     /// True while a settle chain (post-scrollTo landing correction) runs so
     /// concurrent requests don't stack duplicate chains.
     @ObservationIgnored var settleActive = false
@@ -56,6 +59,27 @@ final class TranscriptScrollState {
     /// reports "far from bottom" mid-animation, which must not unpin —
     /// cleared by the animation's completion or by the user grabbing the view.
     @ObservationIgnored var isAutoScrolling = false
+
+    /// Ask for a scroll to the bottom. Requests within one deferral window
+    /// coalesce into one scroll; returns true for the first, whose caller
+    /// schedules it. Non-animated wins regardless of order: a non-animated
+    /// request means rows are changing height this frame (a fold settling),
+    /// and an animated scrollTo across changing row heights strands the List.
+    func requestScroll(animated: Bool) -> Bool {
+        if scrollQueued {
+            queuedAnimated = queuedAnimated && animated
+            return false
+        }
+        scrollQueued = true
+        queuedAnimated = animated
+        return true
+    }
+
+    /// Run the queued scroll: clears the queue and returns whether it animates.
+    func takeQueuedScroll() -> Bool {
+        scrollQueued = false
+        return queuedAnimated
+    }
 
     func setPinned(_ pinned: Bool) {
         guard pinned != isPinnedToBottom else { return }

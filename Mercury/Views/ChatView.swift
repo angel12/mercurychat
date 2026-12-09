@@ -488,11 +488,20 @@ private struct ChatContentView: View {
 
     /// No animation: a row-height animation inside the List strands its
     /// scroll position.
+    ///
+    /// Expanding releases the pin: the log grows below the tapped row and
+    /// the view stays put, so the reader is no longer at the bottom, but
+    /// growth never unpins on its own (`TranscriptScrollState.update`) and
+    /// the next append would yank them away from the log. If the content
+    /// still ends on screen, the next geometry reading re-pins.
     private func toggleWorkLog(_ fold: WorkFold) {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             controller.workLogs.toggle(fold.id, expandAll: expandWorkLogs)
+            if controller.workLogs.isExpanded(fold.id, expandAll: expandWorkLogs) {
+                scroll.setPinned(false)
+            }
         }
     }
 
@@ -509,8 +518,11 @@ private struct ChatContentView: View {
     /// empirically with completely empty action bodies. They are framework
     /// diagnostics inherent to streaming + scrolling, not app bugs.
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard !scroll.scrollQueued else { return }
-        scroll.scrollQueued = true
+        // Coalesce: the first request in the window schedules the scroll,
+        // later ones can only downgrade it to non-animated (a fold settling
+        // in the same frame as an append must not get an animated hop,
+        // whichever onChange fires first).
+        guard scroll.requestScroll(animated: animated) else { return }
         // Suppress geometry-driven unpinning for the whole deferral window:
         // between pinning and the deferred scrollTo, the next scroll-geometry
         // callback still reports the OLD far-from-bottom distance, and that
@@ -521,7 +533,7 @@ private struct ChatContentView: View {
         scroll.isAutoScrolling = true
         Task { @MainActor [scroll] in
             try? await Task.sleep(for: .milliseconds(16))
-            scroll.scrollQueued = false
+            let animated = scroll.takeQueuedScroll()
             guard scroll.isPinnedToBottom else {
                 scroll.isAutoScrolling = false
                 return

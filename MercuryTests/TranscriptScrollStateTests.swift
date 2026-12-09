@@ -109,4 +109,39 @@ struct TranscriptScrollStateTests {
         scroll.dragEnded()  // geometry says 300pt up: no repin
         #expect(!scroll.isPinnedToBottom)
     }
+
+    // Scroll requests within one frame coalesce into one deferred scroll.
+    // Any non-animated request makes it non-animated, whichever came first:
+    // fold heights change in that frame, and an animated scrollTo while rows
+    // change height strands the List.
+
+    @Test func firstRequestQueuesLaterOnesCoalesce() {
+        let scroll = TranscriptScrollState()
+        #expect(scroll.requestScroll(animated: true))
+        #expect(!scroll.requestScroll(animated: true))
+        #expect(scroll.takeQueuedScroll() == true)
+        #expect(!scroll.scrollQueued)
+    }
+
+    @Test func nonAnimatedRequestDowngradesAQueuedAnimatedOne() {
+        let scroll = TranscriptScrollState()
+        #expect(scroll.requestScroll(animated: true))
+        #expect(!scroll.requestScroll(animated: false))
+        #expect(scroll.takeQueuedScroll() == false)
+    }
+
+    @Test func animatedRequestNeverUpgradesAQueuedNonAnimatedOne() {
+        let scroll = TranscriptScrollState()
+        #expect(scroll.requestScroll(animated: false))
+        #expect(!scroll.requestScroll(animated: true))
+        #expect(scroll.takeQueuedScroll() == false)
+    }
+
+    @Test func takingTheScrollResetsForTheNextFrame() {
+        let scroll = TranscriptScrollState()
+        _ = scroll.requestScroll(animated: false)
+        _ = scroll.takeQueuedScroll()
+        #expect(scroll.requestScroll(animated: true))
+        #expect(scroll.takeQueuedScroll() == true)
+    }
 }
