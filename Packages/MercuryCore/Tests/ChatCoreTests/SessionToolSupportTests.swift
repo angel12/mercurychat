@@ -42,4 +42,11 @@ struct SessionToolSupportTests {
         #expect(BranchMenuState.enabled(rowID: 3).disabledReason == nil)
         #expect(BranchMenuState.disabled("Not saved yet").disabledReason == "Not saved yet")
     }
+
+    @Test func onlyAHiddenBranchItemDropsTheReplyMenu() {
+        #expect(!BranchMenuState.hidden.showsReplyMenu)
+        #expect(BranchMenuState.disabled("Stop the current turn to branch").showsReplyMenu)
+        #expect(BranchMenuState.disabled("Not saved yet").showsReplyMenu)
+        #expect(BranchMenuState.enabled(rowID: 3).showsReplyMenu)
+    }
 }

@@ -251,13 +251,15 @@ private struct AssistantBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal)
-        .contextMenu { menu }
+        .replyMenu(shown: branch.showsReplyMenu) { menu }
     }
 
     @ViewBuilder
     private var menu: some View {
         // A context menu takes the long-press from the selectable text on
-        // iOS, so it offers Copy itself.
+        // iOS (and replaces its menu on macOS), so it offers Copy itself.
+        // Attached only where Branch is offered: everywhere else the bubble
+        // keeps the text-selection behavior.
         Button {
             copyToPasteboard(message.text)
         } label: {
@@ -491,5 +493,18 @@ struct WorkLogRow: View {
         .padding(.horizontal)
         .accessibilityLabel("\(fold.title), \(expanded ? "expanded" : "collapsed")")
         .accessibilityHint(expanded ? "Hides this turn's work" : "Shows this turn's work")
+    }
+}
+
+private extension View {
+    /// The reply's context menu, only when `shown`. The gating behind it
+    /// flips rarely (per connection), so the identity change is cheap.
+    @ViewBuilder
+    func replyMenu<Menu: View>(shown: Bool, @ViewBuilder _ menu: () -> Menu) -> some View {
+        if shown {
+            contextMenu { menu() }
+        } else {
+            self
+        }
     }
 }

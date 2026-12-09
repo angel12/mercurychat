@@ -55,6 +55,12 @@ public enum BranchMenuState: Equatable, Sendable {
         }
     }
 
+    /// The reply carries a context menu at all. Hidden (legacy wire,
+    /// gated off) keeps the bubble menu-less, so long-press and right-click
+    /// still reach the selectable text's own menu. Disabled still shows it:
+    /// the menu doesn't come and go as turns start and stop.
+    public var showsReplyMenu: Bool { self != .hidden }
+
     /// Why the item is disabled, or nil when it's enabled or hidden.
     public var disabledReason: String? {
         if case .disabled(let reason) = self { return reason }
