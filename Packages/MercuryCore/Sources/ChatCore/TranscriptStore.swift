@@ -912,11 +912,16 @@ public final class TranscriptStore {
     }
 
     private func recomputeWorkFolds() {
-        let folds = WorkLog.folds(
+        let computed = WorkLog.folds(
             in: items, running: running, starts: turnStarts, ends: turnEnds,
             boundaries: currentBoundaries())
-        // One boundary per echo makes keys unique; never trap in release.
-        assert(Set(folds.map(\.id)).count == folds.count, "duplicate work-fold keys")
+        // One boundary per echo makes keys unique. Should two folds ever
+        // share a key, the later one is dropped (its work stays visible)
+        // rather than mapped onto the earlier fold's id, where it would draw
+        // at zero height and open only with the other turn's fold.
+        var seen = Set<String>()
+        let folds = computed.filter { seen.insert($0.id).inserted }
+        assert(folds.count == computed.count, "duplicate work-fold keys")
         let byID = Dictionary(folds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard byID != workFolds else { return }
         workFolds = byID
@@ -948,9 +953,25 @@ public final class TranscriptStore {
     /// stripped (Desktop `status.ts:250-288`). Not persisted, so a reopened
     /// chat drops it, as Desktop does after a reload.
     private func appendReviewSummary(_ text: String) {
-        let line = String(text.drop { !$0.isLetter }).trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = Self.strippingLeadingEmoji(text)
         guard !line.isEmpty else { return }
         items.append(.notice(SystemNotice(id: nextLiveID("review"), text: line, level: .review)))
+    }
+
+    /// `text` without its leading emoji and the whitespace around them.
+    /// Digits, `#`, `*` and quotes stay: they are emoji only as keycap
+    /// sequences (`3️⃣`), which go.
+    static func strippingLeadingEmoji(_ text: String) -> String {
+        let rest = text.drop { $0.isWhitespace || isEmoji($0) }
+        return String(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isEmoji(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        guard let first = scalars.first, first.properties.isEmoji else { return false }
+        // A bare ASCII digit, `#` or `*` is emoji-capable but is text; with a
+        // variation selector or keycap mark it is an emoji sequence.
+        return scalars.count > 1 || first.properties.isEmojiPresentation || !first.isASCII
     }
 
     // MARK: Event reduction

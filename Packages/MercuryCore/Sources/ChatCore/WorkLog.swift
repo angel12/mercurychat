@@ -81,6 +81,9 @@ public enum WorkLog {
         return last.key
     }
 
+    /// Prefix of a lead segment's key when its first item's id is taken.
+    static let leadKeyPrefix = "lead:"
+
     struct Segment: Equatable {
         var range: Range<Int>
         var key: String
@@ -90,7 +93,14 @@ public enum WorkLog {
         guard !items.isEmpty else { return [] }
         // An anchored prompt is a boundary at its anchor only.
         let anchored = Set(boundaries.anchors.values)
-        var starts: [(index: Int, key: String)] = [(0, boundaries.anchors[items[0].id] ?? items[0].id)]
+        // The first item always leads a segment. When it is an anchored echo
+        // (sent while an earlier, unloaded turn ran), its own key belongs to
+        // the anchor's segment: the lead gets a key no item id can take.
+        let first = items[0].id
+        let leadKey =
+            boundaries.anchors[first]
+            ?? (anchored.contains(first) ? leadKeyPrefix + first : first)
+        var starts: [(index: Int, key: String)] = [(0, leadKey)]
         for (index, item) in items.enumerated() where index > 0 {
             if let key = boundaries.anchors[item.id] {
                 starts.append((index, key))

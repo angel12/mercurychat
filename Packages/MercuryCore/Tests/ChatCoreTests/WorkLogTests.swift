@@ -424,6 +424,33 @@ struct WorkLogTests {
         #expect(headers.count == 1)
     }
 
+    /// The chat opened mid-turn with nothing persisted: the echo of a prompt
+    /// sent then is the first item, and the turn it ran later is anchored
+    /// to it. The unloaded turn before it gets its own key.
+    @Test func anAnchoredEchoAtIndexZeroDoesNotShareItsKey() throws {
+        let items: [TranscriptItem] = [
+            .user(UserMessage(id: "u1", text: "two")),
+            .tool(ToolActivity(id: "t1", name: "terminal")),
+            .assistant(AssistantMessage(id: "a1", text: "Answer one")),
+            .assistant(AssistantMessage(id: "b0", reasoning: "think")),
+            .tool(ToolActivity(id: "t2", name: "terminal")),
+            .assistant(AssistantMessage(id: "b1", text: "Answer two")),
+        ]
+        let boundaries = TurnBoundaries(deferred: ["u1"], anchors: ["b0": "u1"])
+        let segments = WorkLog.segments(of: items, boundaries)
+        #expect(segments.map(\.key) == ["lead:u1", "u1"])
+        #expect(segments.map(\.range) == [0..<3, 3..<6])
+
+        let folds = WorkLog.folds(in: items, running: false, boundaries: boundaries)
+        #expect(Set(folds.map(\.id)).count == folds.count)
+        let lead = try #require(folds.first { $0.id == "lead:u1" })
+        #expect(lead.itemIDs == ["t1"])
+        let second = try #require(folds.first { $0.id == "u1" })
+        #expect(second.itemIDs == ["b0", "t2"])
+        // An unanchored first item keeps its own id as its key.
+        #expect(WorkLog.segments(of: items, TurnBoundaries()).first?.key == "u1")
+    }
+
     @Test func expansionIsRememberedPerFold() {
         var expansion = WorkLogExpansion()
         #expect(!expansion.isExpanded("a", expandAll: false))

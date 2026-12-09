@@ -99,4 +99,19 @@ struct BackendNoticeTests {
         store.hydrate(rows("[\(Self.hello), {\"id\":2,\"role\":\"assistant\",\"content\":\"ok\"}]"))
         #expect(notices(store).map(\.level) == [.review])
     }
+
+    @Test func aReviewSummaryKeepsLeadingDigitsAndQuotes() {
+        let store = TranscriptStore()
+        store.apply(event("review.summary", #"{"text":"3 memories saved"}"#))
+        store.apply(event("review.summary", #"{"text":"✨ 3 memories saved"}"#))
+        store.apply(event("review.summary", ##"{"text":"#️⃣ 2 skills patched"}"##))
+        store.apply(event("review.summary", #"{"text":"💾 2"}"#))
+        #expect(notices(store).map(\.text) == ["3 memories saved", "3 memories saved", "2 skills patched", "2"])
+        #expect(TranscriptStore.strippingLeadingEmoji("✨ Memory updated") == "Memory updated")
+        #expect(TranscriptStore.strippingLeadingEmoji("3️⃣ notes") == "notes")
+        #expect(TranscriptStore.strippingLeadingEmoji("#1 skill") == "#1 skill")
+        #expect(TranscriptStore.strippingLeadingEmoji("*new* skill") == "*new* skill")
+        #expect(TranscriptStore.strippingLeadingEmoji("👍🏽 \"x\" saved") == "\"x\" saved")
+        #expect(TranscriptStore.strippingLeadingEmoji("\u{201C}x\u{201D} saved") == "\u{201C}x\u{201D} saved")
+    }
 }
