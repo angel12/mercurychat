@@ -468,6 +468,62 @@ struct AuthorityChatTests {
         })
     }
 
+    /// Another viewer restored a checkpoint (or ran /undo): the server's
+    /// `session.updated` rewind notice makes this chat refetch, so the
+    /// removed turn goes here too.
+    @Test func anotherViewersRewindReloadsTheTranscript() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+        let fetchesBefore = script.historyFetchCount
+
+        script.setHistory(firstTurn)
+        // Not a rewind: a rename leaves the transcript alone.
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "title", "title": "Renamed", "revision": 4])
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "rewind", "rewound_count": 2, "revision": 5, "execution_generation": 3])
+        #expect(await eventually { users(chat).map(\.text) == ["first ask"] })
+        #expect(assistantTexts(chat) == ["first reply"])
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+    }
+
+    /// A rewind notice for another session on the socket is not this chat's.
+    @Test func aRewindOfAnotherSessionIsIgnored() async throws {
+        let script = Script()
+        let turn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        script.setHistory(turn)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        let fetchesBefore = script.historyFetchCount
+
+        server.pushEvent(
+            "session.updated", sessionID: "other-session",
+            payload: ["operation": "rewind", "rewound_count": 2])
+        // A later event for this chat proves the first was handled.
+        server.pushEvent("session.title", sessionID: "local-abc", payload: ["title": "Marker"])
+        #expect(await eventually { chat.store.title == "Marker" })
+        #expect(script.historyFetchCount == fetchesBefore)
+        #expect(users(chat).map(\.text) == ["first ask"])
+    }
+
     /// The usual restore: the turn being rewound streamed live in this chat,
     /// so its rows were never hydrated. They go once the page is refetched.
     @Test func restoreRemovesATurnThatStreamedLive() async throws {
