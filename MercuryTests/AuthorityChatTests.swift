@@ -229,6 +229,22 @@ struct AuthorityChatTests {
         #expect(await eventually { chat.store.cacheWarmUntil == Date(timeIntervalSince1970: 1_765_200_421) })
     }
 
+    @Test func accountUsageAsksForThisChatAndHidesOnMethodNotFound() async throws {
+        let script = Script()
+        script.set("session.account_usage", .result(["lines": ["Plan: Pro", "5h: 38% left"], "nous_lines": []]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        let usage = try await chat.loadAccountUsage()
+        #expect(usage.lines == ["Plan: Pro", "5h: 38% left"])
+        #expect(requests(server, "session.account_usage").last?.params["session_id"] == "local-abc")
+
+        script.set("session.account_usage", .error(code: -32601, message: "unknown method"))
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        _ = try? await chat.loadAccountUsage()
+        #expect(!chat.sessionTools.isAvailable(.accountUsage))
+    }
+
     /// Poll until `body` yields a value (main-actor state fed by the event pump).
     private func eventuallyValue<T>(_ body: @MainActor () -> T?) async -> T? {
         for _ in 0..<100 {

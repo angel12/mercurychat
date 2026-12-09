@@ -1235,6 +1235,17 @@ final class ChatController: Identifiable {
         try await connection.loadModelOptions(sessionID: runtimeID)
     }
 
+    /// `session.account_usage` for this chat. A -32601 hides the row.
+    func loadAccountUsage() async throws -> AccountUsage {
+        guard let runtimeID else { throw HermesError.notConnected }
+        do {
+            return try await connection.accountUsage(sessionID: runtimeID)
+        } catch let error as HermesError where error.isMethodNotFound {
+            sessionTools.noteMissing(.accountUsage)
+            throw error
+        }
+    }
+
     /// Switch this chat's model only; the profile default stays. The new
     /// model shows once the server's `session.info` reports it.
     func switchModel(_ model: String, provider: String, confirmed: Bool = false) async

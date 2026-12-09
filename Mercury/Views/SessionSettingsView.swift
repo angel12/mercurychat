@@ -12,6 +12,7 @@ struct SessionSettingsView: View {
     @State private var approvalMode: ApprovalMode?
     @State private var error: String?
     @State private var busy = false
+    @State private var accountUsageShown = false
 
     private var store: TranscriptStore { controller.store }
 
@@ -57,6 +58,12 @@ struct SessionSettingsView: View {
                     )
                 }
 
+                if controller.sessionTools.isAvailable(.accountUsage) {
+                    Section {
+                        Button("Account usage") { accountUsageShown = true }
+                    }
+                }
+
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -65,6 +72,7 @@ struct SessionSettingsView: View {
             }
             .formStyle(.grouped)
             .disabled(busy)
+            .sheet(isPresented: $accountUsageShown) { AccountUsageSheet(controller: controller) }
             .navigationTitle("Session Settings")
             #if !os(macOS)
                 .navigationBarTitleDisplayMode(.inline)
@@ -174,7 +182,9 @@ private struct ModelPickerView: View {
                         ProviderHeader(
                             name: provider.name,
                             count: provider.models.count,
-                            isExpanded: expanded.contains(provider.slug)
+                            isExpanded: expanded.contains(provider.slug),
+                            caption: controller.sessionTools.isAuthority
+                                ? UsageCaption.make(usage: provider.usage, limit: provider.limit) : nil
                         ) {
                             withAnimation {
                                 if expanded.contains(provider.slug) {
@@ -206,7 +216,14 @@ private struct ModelPickerView: View {
                 options = loaded
             } catch {
                 loadError = (error as? HermesError)?.errorDescription ?? error.localizedDescription
+                return
             }
+            // The server refreshes plan usage in the background after this
+            // call; read it once more while the picker is still open. The
+            // task (and the sleep) is cancelled when the picker closes.
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let refreshed = try? await controller.loadModelOptions() else { return }
+            options = refreshed
         }
         .alert(
             "Switch to a more expensive model?",
@@ -289,26 +306,114 @@ private struct ProviderHeader: View {
     let name: String
     let count: Int
     let isExpanded: Bool
+    var caption: UsageCaption? = nil
     let toggle: () -> Void
 
     var body: some View {
         Button(action: toggle) {
-            HStack {
-                Text(name)
-                Spacer()
-                if !isExpanded {
-                    Text("\(count)")
-                        .monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(name)
+                    Spacer()
+                    if !isExpanded {
+                        Text("\(count)")
+                            .monospacedDigit()
+                    }
+                    Image(systemName: "chevron.right")
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
-                Image(systemName: "chevron.right")
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                if let caption {
+                    Text(caption.text)
+                        .font(.caption)
+                        .foregroundStyle(caption.tone == .warning ? Color.orange : Color.secondary)
+                }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .accessibilityLabel(name)
-        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed, \(count) models")
+        .accessibilityValue(
+            [isExpanded ? "Expanded" : "Collapsed, \(count) models", caption?.text].compactMap { $0 }
+                .joined(separator: ", "))
         .accessibilityHint(isExpanded ? "Hides its models" : "Shows its models")
+    }
+}
+
+/// `session.account_usage`: the provider's plan-usage report, line by line.
+private struct AccountUsageSheet: View {
+    let controller: ChatController
+    @Environment(\.dismiss) private var dismiss
+    @State private var lines: [String]?
+    @State private var loadError: String?
+    @State private var loading = false
+
+    private var hasContent: Bool {
+        lines?.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? false
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let loadError {
+                    VStack(spacing: 12) {
+                        Text(loadError)
+                            .multilineTextAlignment(.center)
+                        Button("Retry") { Task { await load() } }
+                    }
+                    .padding()
+                } else if let lines, hasContent {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .textSelection(.enabled)
+                        .padding()
+                    }
+                } else if lines != nil {
+                    Text("This provider doesn't report plan usage.")
+                        .foregroundStyle(.secondary)
+                        .padding()
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Account usage")
+            #if !os(macOS)
+                .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await load() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(loading)
+                }
+            }
+            .task { await load() }
+        }
+        #if os(macOS)
+            .frame(minWidth: 420, minHeight: 320)
+        #endif
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        do {
+            lines = try await controller.loadAccountUsage().lines
+            loadError = nil
+        } catch {
+            loadError = (error as? HermesError)?.errorDescription ?? error.localizedDescription
+        }
     }
 }
