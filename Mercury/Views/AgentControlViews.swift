@@ -202,19 +202,30 @@ struct SubagentDetailView: View {
     }
 
     private func refresh() async {
+        // Roster first: a child that is gone is finished even when the
+        // server refuses its tail (not_found).
         do {
-            let newTail = try await controller.loadSubagentTail(subagentID)
             let roster = try await controller.loadSubagents()
             guard !Task.isCancelled else { return }
-            tail = newTail
-            snapshot = roster.subagents.first { $0.id == subagentID } ?? snapshot
             let current = roster.subagents.first { $0.id == subagentID }
+            snapshot = current
             finished = current == nil || current!.status.isTerminal
             pollError = nil
         } catch is CancellationError {
+            return
         } catch {
             guard !Task.isCancelled else { return }
             pollError = error.localizedDescription
+        }
+        do {
+            let newTail = try await controller.loadSubagentTail(subagentID)
+            guard !Task.isCancelled else { return }
+            tail = newTail
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            // A finished child's tail is refused; that is not an error to show.
+            if !finished { pollError = error.localizedDescription }
         }
     }
 
