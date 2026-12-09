@@ -1028,7 +1028,11 @@ final class AppModel {
             // NAT or the server dropped it while we couldn't hear). Quiet
             // looks healthy here, so ping now rather than let the next
             // prompt hang on it.
-            if returning { await connection.verifyConnection(timeout: probeTimeout) }
+            if returning {
+                await connection.verifyConnection(timeout: probeTimeout)
+                // Keep-alive usage frames were missed while suspended.
+                for chat in self.openChats { await chat.refreshCacheDeadline() }
+            }
         }
     }
 

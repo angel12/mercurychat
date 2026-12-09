@@ -93,6 +93,8 @@ final class ChatController: Identifiable {
     /// never fork. The composer path reroutes `/new` and `/reset` to
     /// `/compact` (BotChatPolicy); regular sessions keep full `/new` freedom.
     var isCanonicalBotChat = false
+    /// Work-log folds the reader opened or closed in this chat view.
+    var workLogs = WorkLogExpansion()
     /// `/new` or `/reset` in a regular chat: the view opens a new session
     /// (the server's slash worker can't fork this socket's session).
     var onNewChatRequested: (() -> Void)?
@@ -511,7 +513,18 @@ final class ChatController: Identifiable {
         if let queued = result["queued"]?["user"]?.stringValue {
             store.restoreQueuedPrompt(queued)
         }
+        // The todo plan as of the snapshot. `null` means none; a resume that
+        // leaves the key out says nothing.
+        if handle.reportsTodoState { store.seedTodos(handle.todoState) }
+        // The snapshot's usage (`info.usage`): a reopened chat shows its
+        // cache state before anything is sent.
+        if let usage = handle.snapshotUsage { store.applyUsageTick(usage) }
         store.setRunning(result["running"]?.truthy ?? false)
+        // A mid-turn resume: the running turn's real start (sent by the
+        // tui_gateway sidecar; the canonical authority omits it).
+        if result["running"]?.truthy == true, let started = result["turn_started_at"]?.doubleValue {
+            store.seedTurnStart(Date(timeIntervalSince1970: started))
+        }
         // Blocking prompts raised while the socket was down are never
         // re-sent as request frames: `open_requests` is their only carrier
         // (contract ≥ 7; it takes priority over the old `pending_*`
@@ -576,7 +589,10 @@ final class ChatController: Identifiable {
     /// overflow, recycled runtime id): the full resume + REST re-hydrate.
     func connectionBecameReady(isReconnect: Bool) async {
         guard isReconnect, let storedID else { return }
-        if await replayAfterReconnect(storedID: storedID) { return }
+        if await replayAfterReconnect(storedID: storedID) {
+            await refreshCacheDeadline()
+            return
+        }
         // The full resume re-anchors on its own snapshot, so the pre-drop
         // watermark is void (#93). `adopt` only clears it for a NEW runtime,
         // but an evicted ring comes back under the SAME runtime id numbering
@@ -584,6 +600,24 @@ final class ChatController: Identifiable {
         lastSeenSeq = nil
         Self.logger.info("re-resuming \(storedID, privacy: .public) after reconnect")
         await begin(.resume(sessionSummaryForResume(storedID: storedID)))
+        await refreshCacheDeadline()
+    }
+
+    /// Re-read the prompt-cache deadline (`session.stats`). Keep-alive
+    /// `session.usage` frames sent while the socket was down or the app was
+    /// suspended were never seen, so the held deadline can be stale. A live
+    /// usage frame applied while the request is in flight is newer than the
+    /// reply (frames and results can arrive out of order), so the reply is
+    /// dropped then.
+    func refreshCacheDeadline() async {
+        guard let runtimeID, !isInvalidated else { return }
+        let generation = beginGeneration
+        let usageRevision = store.usageRevision
+        guard let tick = try? await connection.sessionStats(sessionID: runtimeID),
+            generation == beginGeneration, runtimeID == self.runtimeID,
+            usageRevision == store.usageRevision
+        else { return }
+        store.applyUsageTick(tick)
     }
 
     /// Try the replay reconnect. Returns true when the store was brought
@@ -818,6 +852,7 @@ final class ChatController: Identifiable {
         GatewayEvent.Kind.requestCancel,
         GatewayEvent.Kind.connectionRequest,
         GatewayEvent.Kind.connectionUpdate,
+        GatewayEvent.Kind.todoUpdated,
     ]
 
     private func drainHeldEvents() {

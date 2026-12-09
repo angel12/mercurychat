@@ -155,12 +155,24 @@ private struct ChatContentView: View {
     /// still owns every other interaction with them.
     @State private var attachments = ComposerAttachments()
     @State private var isDropTargeted = false
+    /// "Expand work logs" (Settings): folds the reader never touched start open.
+    @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
+
+    /// The queue panel or a prompt card is above the composer: the todo
+    /// panel stays on one line beside them.
+    private var sharesComposerSpace: Bool {
+        let store = controller.store
+        return store.queueHeld
+            || store.visibleQueue.contains { $0.status == .queued || $0.status == .unknown }
+            || store.pendingApproval != nil || store.pendingConnection != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             transcript
             promptCards
             QueuePanel(controller: controller)
+            TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
             ComposerView(
                 controller: controller, text: $composerText, attachments: attachments)
         }
@@ -260,6 +272,10 @@ private struct ChatContentView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            // Zero-height rows (collapsed work logs, waiting echoes) must
+            // really be zero: a plain List pads every row to its default
+            // minimum (~44pt), which left a blank band under each fold.
+            .environment(\.defaultMinListRowHeight, 0)
 
             Group {
                 if #available(iOS 18.0, macOS 15.0, visionOS 2.0, *) {
@@ -328,6 +344,18 @@ private struct ChatContentView: View {
                     guard scroll.isPinnedToBottom else { return }
                     scrollToBottom(proxy, animated: false)
                 }
+                // A turn folding shrinks the transcript: stay at the bottom,
+                // without animation (rows are changing height).
+                .onChange(of: controller.store.workFoldRevision) {
+                    guard scroll.isPinnedToBottom else { return }
+                    scrollToBottom(proxy, animated: false)
+                }
+                // So does flipping "Expand work logs" (every untouched fold
+                // changes height at once).
+                .onChange(of: expandWorkLogs) {
+                    guard scroll.isPinnedToBottom else { return }
+                    scrollToBottom(proxy, animated: false)
+                }
                 // Reading away from the bottom while a reply streams: freeze
                 // the transcript (the controller buffers events) — mutating
                 // the LazyVStack under a viewport parked over its estimated
@@ -386,12 +414,11 @@ private struct ChatContentView: View {
                         .listRowInsets(EdgeInsets())
                         .accessibilityHidden(true)
                         .id(item.id)
+                } else if let fold = workFold(for: item) {
+                    foldedRow(item, fold)
                 } else {
-                    TranscriptItemView(
-                        item: item,
-                        onRetryUser: { id in Task { await controller.retrySend(messageID: id) } }
-                    )
-                    .id(item.id)
+                    itemView(item)
+                        .id(item.id)
                 }
             }
             if let generating = controller.store.generatingToolName {
@@ -428,6 +455,62 @@ private struct ChatContentView: View {
         }
     }
 
+    private func itemView(_ item: TranscriptItem) -> some View {
+        TranscriptItemView(
+            item: item,
+            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } })
+    }
+
+    private func workFold(for item: TranscriptItem) -> WorkFold? {
+        controller.store.workFoldByItem[item.id].flatMap { controller.store.workFolds[$0] }
+    }
+
+    /// A folded item: its fold's summary row in the first item's place, the
+    /// item itself only while expanded. Collapsed items stay in the list at
+    /// zero height, like waiting echoes: removing rows mid-list while the
+    /// transcript pins trips UICollectionView's scroll-target assertion.
+    @ViewBuilder
+    private func foldedRow(_ item: TranscriptItem, _ fold: WorkFold) -> some View {
+        let expanded = controller.workLogs.isExpanded(fold.id, expandAll: expandWorkLogs)
+        if item.id == fold.firstItemID {
+            VStack(alignment: .leading, spacing: 8) {
+                WorkLogRow(fold: fold, expanded: expanded) { toggleWorkLog(fold) }
+                if expanded { itemView(item) }
+            }
+            .id(item.id)
+        } else if expanded {
+            itemView(item)
+                .id(item.id)
+        } else {
+            Color.clear
+                .frame(height: 0)
+                .listRowInsets(EdgeInsets())
+                .accessibilityHidden(true)
+                .id(item.id)
+        }
+    }
+
+    /// No animation: a row-height animation inside the List strands its
+    /// scroll position.
+    ///
+    /// Expanding releases the pin: the log grows below the tapped row and
+    /// the view stays put, so the reader is no longer at the bottom, but
+    /// growth never unpins on its own (`TranscriptScrollState.update`) and
+    /// the next append would yank them away from the log. If the content
+    /// still ends on screen, the next geometry reading re-pins; without
+    /// geometry the pin holds unless the bottom sentinel leaves
+    /// (`TranscriptScrollState.workLogExpanded`).
+    private func toggleWorkLog(_ fold: WorkFold) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            controller.workLogs.toggle(fold.id, expandAll: expandWorkLogs)
+            if controller.workLogs.isExpanded(fold.id, expandAll: expandWorkLogs) {
+                scroll.workLogExpanded()
+            }
+        }
+    }
+
     /// Defer the actual scroll by one display frame so all onChange firings
     /// within that frame collapse into a single scrollTo. Streaming lands
     /// several deltas per frame across separate runloop turns, so a plain
@@ -441,8 +524,11 @@ private struct ChatContentView: View {
     /// empirically with completely empty action bodies. They are framework
     /// diagnostics inherent to streaming + scrolling, not app bugs.
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard !scroll.scrollQueued else { return }
-        scroll.scrollQueued = true
+        // Coalesce: the first request in the window schedules the scroll,
+        // later ones can only downgrade it to non-animated (a fold settling
+        // in the same frame as an append must not get an animated hop,
+        // whichever onChange fires first).
+        guard scroll.requestScroll(animated: animated) else { return }
         // Suppress geometry-driven unpinning for the whole deferral window:
         // between pinning and the deferred scrollTo, the next scroll-geometry
         // callback still reports the OLD far-from-bottom distance, and that
@@ -453,7 +539,7 @@ private struct ChatContentView: View {
         scroll.isAutoScrolling = true
         Task { @MainActor [scroll] in
             try? await Task.sleep(for: .milliseconds(16))
-            scroll.scrollQueued = false
+            let animated = scroll.takeQueuedScroll()
             guard scroll.isPinnedToBottom else {
                 scroll.isAutoScrolling = false
                 return
@@ -655,6 +741,9 @@ private struct ChatContentView: View {
                     .foregroundStyle(.secondary)
                     .help(usageDetail(usage))
                 }
+                if let deadline = controller.store.cacheWarmUntil {
+                    PromptCachePill(deadline: deadline)
+                }
                 Menu {
                     // A canonical Bot Chat's title is its registry identity —
                     // renaming it would sever the bot's forever-chat, so the
@@ -688,6 +777,49 @@ private struct ChatContentView: View {
             parts.append("context \(used.formatted()) / \(max.formatted())")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// "🔥 4m" while the prompt cache is warm, "❄ Cold" after, beside the
+/// context chip; hidden while the window is unknown. Re-renders only at the
+/// deadline's own minute boundaries (no per-second state).
+private struct PromptCachePill: View {
+    let deadline: Date
+    @State private var detailShown = false
+
+    var body: some View {
+        // `now` first: `.explicit` with no entry at or before the present may
+        // render its first (future) entry immediately, a minute low.
+        let now = Date.now
+        TimelineView(.explicit([now] + PromptCacheClock.changeDates(until: deadline, from: now))) { context in
+            let phase = PromptCacheClock.phase(until: deadline, now: context.date) ?? .cold
+            let detail = PromptCacheClock.detail(phase) {
+                $0.formatted(date: .omitted, time: .shortened)
+            }
+            Button {
+                detailShown = true
+            } label: {
+                switch phase {
+                case .live(let until):
+                    Label(PromptCacheClock.timeLeft(until: until, now: context.date), systemImage: "flame")
+                        .foregroundStyle(.green)
+                case .cold:
+                    Label("Cold", systemImage: "snowflake")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .labelStyle(.titleAndIcon)
+            .help(detail)
+            .accessibilityLabel(detail)
+            .popover(isPresented: $detailShown) {
+                Text(detail)
+                    .font(.callout)
+                    .padding()
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
     }
 }
 
