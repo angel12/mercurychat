@@ -134,6 +134,13 @@ struct AuthorityChatTests {
         }
     }
 
+    private func notices(_ chat: ChatController) -> [String?] {
+        chat.store.items.compactMap { item in
+            if case .notice(let notice) = item { return notice.text }
+            return nil
+        }
+    }
+
     private func pushQueue(_ server: HermesTestServer, _ rows: [JSONValue]) {
         server.pushEvent(
             "session.info", sessionID: "local-abc",
@@ -499,6 +506,56 @@ struct AuthorityChatTests {
         #expect(await eventually { users(chat).map(\.text) == ["first ask"] })
         #expect(assistantTexts(chat) == ["first reply"])
         #expect(script.historyFetchCount == fetchesBefore + 1)
+    }
+
+    /// Another viewer reset the chat: the session keeps its id but continues
+    /// in a fresh conversation, so the refetched page is empty, and a notice
+    /// says why the messages went.
+    @Test func anotherViewersResetEmptiesTheTranscript() async throws {
+        let script = Script()
+        script.setHistory([
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ])
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        #expect(users(chat).map(\.text) == ["first ask"])
+
+        script.setHistory([])
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: [
+                "operation": "reset", "revision": 5, "execution_generation": 3,
+                "target_session_id": "t2", "previous_target_session_id": "local-abc",
+            ])
+        #expect(await eventually { users(chat).isEmpty && assistantTexts(chat).isEmpty })
+        #expect(await eventually { notices(chat) == [SessionHistoryChange.reset.notice] })
+    }
+
+    /// Another viewer compacted the chat: the transcript is refetched, with
+    /// no notice (the conversation itself goes on).
+    @Test func anotherViewersCompactionReloadsTheTranscript() async throws {
+        let script = Script()
+        let rows: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+            ["id": 3, "role": "user", "content": "second ask"],
+            ["id": 4, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(rows)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        let fetchesBefore = script.historyFetchCount
+
+        script.setHistory(Array(rows.suffix(2)))
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "compress", "revision": 5, "message_count": 2])
+        #expect(await eventually { users(chat).map(\.text) == ["second ask"] })
+        #expect(script.historyFetchCount == fetchesBefore + 1)
+        #expect(notices(chat).isEmpty)
     }
 
     /// A rewind notice for another session on the socket is not this chat's.

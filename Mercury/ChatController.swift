@@ -958,10 +958,14 @@ final class ChatController: Identifiable {
             flushPendingDeltas()
             store.apply(event)
         }
-        if SessionRewind.removedRows(in: event) != nil {
-            // Another viewer's checkpoint restore or /undo removed rows: a
-            // restore made here refetches too, and the newer reload wins.
-            Task { await reloadHistory() }
+        if let change = SessionHistoryChange(event: event) {
+            // Another viewer rewound (checkpoint restore, /undo), reset or
+            // compacted this chat. A restore or compaction made here
+            // refetches too; the newer reload wins.
+            Task {
+                await reloadHistory()
+                if let notice = change.notice { store.appendNotice(notice) }
+            }
         }
         // A session.title event may also rename; keep the stored id fresh
         // if the server re-anchors it.
