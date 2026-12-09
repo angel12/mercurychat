@@ -123,4 +123,54 @@ struct PersistedTurnStampTests {
         #expect(users(store).map(\.rowID) == [1, 3, nil])
         #expect(users(store).last?.id == failed)
     }
+
+    private func complete(_ store: TranscriptStore, _ text: String, user: Int, reply: Int) {
+        store.apply(event(
+            "message.complete",
+            #"{"text":"\#(text)","persisted_turn":{"row_ids":[\#(user),\#(reply)],"complete":true,"user_row_id":\#(user),"final_assistant_row_id":\#(reply)}}"#))
+    }
+
+    /// I-1: a turn a queued prompt started stamps THAT prompt's echo (it
+    /// sits in the previous segment), never a prompt still waiting in the
+    /// newest segment. Misstamping the waiting one made re-hydrate drop it
+    /// and resurrect the drained echo as a duplicate.
+    @Test func aQueueStartedTurnStampsItsOwnPromptNotAWaitingOne() {
+        let store = TranscriptStore()
+        _ = store.appendUserMessage("one")
+        store.apply(event("message.start", #"{"turn_id":"t1"}"#))
+        store.apply(event("message.delta", #"{"text":"Answer one"}"#))
+        let two = store.appendUserMessage("two", state: .queued)
+        complete(store, "Answer one", user: 1, reply: 2)
+        store.apply(event("message.start", #"{"turn_id":"t2"}"#))
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#))
+        let three = store.appendUserMessage("three", state: .queued)
+        complete(store, "Answer two", user: 3, reply: 4)
+
+        #expect(users(store).map(\.rowID) == [1, 3, nil])
+        #expect(users(store).first { $0.rowID == 3 }?.id == two)
+        #expect(replies(store).map(\.rowID) == [2, 4])
+
+        store.hydrate(rows(#"""
+            [{"id":1,"role":"user","content":"one"},{"id":2,"role":"assistant","content":"Answer one"},
+             {"id":3,"role":"user","content":"two"},{"id":4,"role":"assistant","content":"Answer two"}]
+            """#))
+
+        #expect(users(store).map(\.text) == ["one", "two", "three"])
+        #expect(users(store).map(\.rowID) == [1, 3, nil])
+        #expect(users(store).last?.id == three)
+        #expect(users(store).last?.sendState == .queued)
+    }
+
+    /// I-1: a backend-started turn has no echo of its own: a prompt queued
+    /// during it is not its echo and stays unstamped.
+    @Test func anEchoLessTurnStampsNoQueuedEcho() {
+        let store = TranscriptStore()
+        store.apply(event("message.start", #"{"turn_id":"t1"}"#))
+        store.apply(event("message.delta", #"{"text":"Job report"}"#))
+        _ = store.appendUserMessage("later", state: .queued)
+        complete(store, "Job report", user: 5, reply: 6)
+
+        #expect(users(store).map(\.rowID) == [nil])
+        #expect(replies(store).map(\.rowID) == [6])
+    }
 }

@@ -1350,21 +1350,26 @@ public final class TranscriptStore {
     }
 
     /// `persisted_turn` on `message.complete`: stamp the newest turn's echo
-    /// (`user_row_id`, its first user item) and final reply
-    /// (`final_assistant_row_id`, its newest assistant item with content),
-    /// so a reply that just finished can be branched from before any
-    /// re-hydrate. An item that already has a row id keeps it. Stamped ids
-    /// are NOT marked known: the hydrated row must still count as new
-    /// (#89), and the stamped echo claims it by id in `hydrate`.
+    /// (`user_row_id`) and final reply (`final_assistant_row_id`, its newest
+    /// assistant item with content), so a reply that just finished can be
+    /// branched from before any re-hydrate. An item that already has a row
+    /// id keeps it. Stamped ids are NOT marked known: the hydrated row must
+    /// still count as new (#89), and the stamped echo claims it by id in
+    /// `hydrate`.
+    ///
+    /// The echo is found by turn identity, not position: a turn a queued
+    /// prompt started is keyed by that prompt (whose echo sits in the
+    /// previous segment), and any other turn's echo is its segment's lead.
+    /// A prompt queued during the turn is the segment's first user item but
+    /// NOT its echo: stamping it dropped the still-waiting prompt on
+    /// re-hydrate. No qualifying echo (a backend-started turn) → no stamp.
     private func stampPersistedTurn(_ turn: PersistedTurn?) {
+        let boundaries = currentBoundaries()
         guard let turn, turn.userRowID != nil || turn.finalAssistantRowID != nil,
-            let segment = WorkLog.segments(of: items, currentBoundaries()).last
+            let segment = WorkLog.segments(of: items, boundaries).last
         else { return }
         if let userRowID = turn.userRowID,
-            let index = segment.range.first(where: { index in
-                if case .user = items[index] { return true }
-                return false
-            }),
+            let index = turnEchoIndex(segment, boundaries),
             case .user(var echo) = items[index], echo.rowID == nil
         {
             echo.rowID = userRowID
@@ -1382,6 +1387,26 @@ public final class TranscriptStore {
             reply.rowID = replyRowID
             items[index] = .assistant(reply)
         }
+    }
+
+    /// The user item that started `segment`'s turn, if it has one that can
+    /// be stamped: never a queued or failed echo, and a deferred echo only
+    /// as the queued prompt that started this very turn.
+    private func turnEchoIndex(_ segment: WorkLog.Segment, _ boundaries: TurnBoundaries) -> Int? {
+        let stampable = { (message: UserMessage) in
+            message.sendState != .queued && message.sendState != .failed
+        }
+        if Set(boundaries.anchors.values).contains(segment.key) {
+            guard let index = items.firstIndex(where: { $0.id == segment.key }),
+                case .user(let echo) = items[index], stampable(echo)
+            else { return nil }
+            return index
+        }
+        let lead = segment.range.lowerBound
+        guard case .user(let echo) = items[lead], stampable(echo),
+            !boundaries.deferred.contains(echo.id)
+        else { return nil }
+        return lead
     }
 
     // MARK: Tool rows
