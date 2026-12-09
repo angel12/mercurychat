@@ -34,3 +34,30 @@ public final class SessionToolSupport {
         missing.insert(tool)
     }
 }
+
+/// What a reply's "Branch in new chat" item shows. A plain value, so the
+/// transcript row that carries it still diffs out while a turn streams.
+public enum BranchMenuState: Equatable, Sendable {
+    /// Off the session authority, or the server lacks branching.
+    case hidden
+    case disabled(String)
+    case enabled(rowID: Int)
+
+    public init(isAvailable: Bool, running: Bool, rowID: Int?) {
+        if !isAvailable {
+            self = .hidden
+        } else if running {
+            self = .disabled("Stop the current turn to branch")
+        } else if let rowID {
+            self = .enabled(rowID: rowID)
+        } else {
+            self = .disabled("Not saved yet")
+        }
+    }
+
+    /// Why the item is disabled, or nil when it's enabled or hidden.
+    public var disabledReason: String? {
+        if case .disabled(let reason) = self { return reason }
+        return nil
+    }
+}

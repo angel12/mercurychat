@@ -31,4 +31,15 @@ struct SessionToolSupportTests {
         tools.connectionStopped()
         #expect(!tools.isAuthority && tools.missing.isEmpty)
     }
+
+    @Test func branchMenuStateIsAPlainValue() {
+        #expect(BranchMenuState(isAvailable: false, running: true, rowID: 3) == .hidden)
+        #expect(
+            BranchMenuState(isAvailable: true, running: true, rowID: 3)
+                == .disabled("Stop the current turn to branch"))
+        #expect(BranchMenuState(isAvailable: true, running: false, rowID: nil) == .disabled("Not saved yet"))
+        #expect(BranchMenuState(isAvailable: true, running: false, rowID: 3) == .enabled(rowID: 3))
+        #expect(BranchMenuState.enabled(rowID: 3).disabledReason == nil)
+        #expect(BranchMenuState.disabled("Not saved yet").disabledReason == "Not saved yet")
+    }
 }

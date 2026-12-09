@@ -7,14 +7,10 @@ struct TranscriptItemView: View {
     let item: TranscriptItem
     /// Called with the message id when the user taps retry on a failed send.
     var onRetryUser: ((String) -> Void)? = nil
-    /// "Branch in new chat" on assistant replies; nil hides it (legacy wire).
-    var branch: BranchMenu? = nil
-
-    struct BranchMenu {
-        /// Why the item is disabled for this reply, or nil when it's enabled.
-        var disabledReason: (AssistantMessage) -> String?
-        var action: (AssistantMessage) -> Void
-    }
+    /// "Branch in new chat" on assistant replies. A plain value (the tap
+    /// goes through `\.branchAction`), so unchanged bubbles still diff out
+    /// on every streamed token.
+    var branch: BranchMenuState = .hidden
 
     var body: some View {
         switch item {
@@ -34,6 +30,29 @@ struct TranscriptItemView: View {
         case .notice(let notice):
             NoticeRow(notice: notice)
         }
+    }
+}
+
+/// "Branch in new chat" from a reply, through the given persisted row id.
+/// Set once per chat by `ChatContentView`; Equatable by the chat it belongs
+/// to, so re-setting it on each body pass doesn't invalidate the bubbles.
+struct BranchAction: Equatable {
+    let chatID: UUID
+    let perform: @MainActor (Int) -> Void
+
+    @MainActor func callAsFunction(_ rowID: Int) { perform(rowID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
+}
+
+private struct BranchActionKey: EnvironmentKey {
+    static let defaultValue: BranchAction? = nil
+}
+
+extension EnvironmentValues {
+    var branchAction: BranchAction? {
+        get { self[BranchActionKey.self] }
+        set { self[BranchActionKey.self] = newValue }
     }
 }
 
@@ -137,7 +156,8 @@ private struct UserBubble: View {
 
 private struct AssistantBubble: View {
     let message: AssistantMessage
-    var branch: TranscriptItemView.BranchMenu? = nil
+    var branch: BranchMenuState = .hidden
+    @Environment(\.branchAction) private var branchAction
     @State private var showThinking = false
 
     var body: some View {
@@ -178,15 +198,14 @@ private struct AssistantBubble: View {
             Label("Copy", systemImage: "doc.on.doc")
         }
         .disabled(message.text.isEmpty)
-        if let branch {
-            let reason = branch.disabledReason(message)
+        if branch != .hidden, let branchAction {
             Button {
-                branch.action(message)
+                if case .enabled(let rowID) = branch { branchAction(rowID) }
             } label: {
                 Label("Branch in new chat", systemImage: "arrow.triangle.branch")
             }
-            .disabled(reason != nil)
-            if let reason {
+            .disabled(branch.disabledReason != nil)
+            if let reason = branch.disabledReason {
                 Text(reason)
             }
         }

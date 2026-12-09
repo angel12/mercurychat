@@ -171,6 +171,7 @@ private struct ChatContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             transcript
+                .environment(\.branchAction, branchAction)
             promptCards
             QueuePanel(controller: controller)
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
@@ -470,26 +471,28 @@ private struct ChatContentView: View {
         TranscriptItemView(
             item: item,
             onRetryUser: { id in Task { await controller.retrySend(messageID: id) } },
-            branch: branchMenu)
+            branch: branchState(for: item))
     }
 
-    /// Hidden off the session authority or once the server lacks branching.
-    private var branchMenu: TranscriptItemView.BranchMenu? {
-        guard controller.sessionTools.isAvailable(.branch) else { return nil }
-        let store = controller.store
-        return TranscriptItemView.BranchMenu(
-            disabledReason: { message in
-                if store.running { return "Stop the current turn to branch" }
-                if message.rowID == nil { return "Not saved yet" }
-                return nil
-            },
-            action: { message in
-                guard let sessionID = controller.branchSessionID, let rowID = message.rowID else { return }
-                startBranch(
-                    BranchRequest(
-                        sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
-                        replacesOpenChat: true))
-            })
+    /// The reply's branch item as a plain value. `running` and the gating
+    /// are read here, at the list level, not inside each bubble.
+    private func branchState(for item: TranscriptItem) -> BranchMenuState {
+        guard case .assistant(let message) = item else { return .hidden }
+        return BranchMenuState(
+            isAvailable: controller.sessionTools.isAvailable(.branch),
+            running: controller.store.running, rowID: message.rowID)
+    }
+
+    /// The tap behind every reply's "Branch in new chat"; equal across body
+    /// passes for the same chat, so setting it doesn't redraw the bubbles.
+    private var branchAction: BranchAction {
+        BranchAction(chatID: controller.id) { [controller] rowID in
+            guard let sessionID = controller.branchSessionID else { return }
+            startBranch(
+                BranchRequest(
+                    sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
+                    replacesOpenChat: true))
+        }
     }
 
     private func startBranch(_ request: BranchRequest) {
