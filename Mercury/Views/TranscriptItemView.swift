@@ -74,10 +74,19 @@ private struct UserBubble: View {
                 if !message.text.isEmpty {
                     Text(message.text)
                         .textSelection(.enabled)
+                        .foregroundStyle(message.refusalNotice == nil ? .primary : .secondary)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .background(.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 16))
+                        .background(
+                            message.refusalNotice == nil
+                                ? AnyShapeStyle(.tint.opacity(0.15)) : AnyShapeStyle(.quaternary),
+                            in: RoundedRectangle(cornerRadius: 16))
                         .opacity(message.sendState == .sending ? 0.55 : 1)
+                }
+                if let refusal = message.refusalNotice {
+                    Label(refusal, systemImage: "nosign")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 switch message.sendState {
                 case .queued:
@@ -313,12 +322,19 @@ private struct NoticeRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
         } else {
-            Label(notice.text, systemImage: notice.level == .error
-                ? "exclamationmark.triangle" : "info.circle")
+            Label(notice.text, systemImage: symbol)
                 .font(.callout)
                 .foregroundStyle(notice.level == .error ? .red : .secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal)
+        }
+    }
+
+    private var symbol: String {
+        switch notice.level {
+        case .error: "exclamationmark.triangle"
+        case .review: "sparkles"
+        case .info, .output: "info.circle"
         }
     }
 }

@@ -47,11 +47,14 @@ public struct UserMessage: Sendable, Equatable, Identifiable {
     /// Durable backend `messages.id` once persisted (hydration dedupe key).
     public var rowID: Int?
     public var timestamp: Date?
+    /// A safety-refused turn the backend kept for display (`content_refused`):
+    /// the message is shown greyed with this notice under it.
+    public var refusalNotice: String?
 
     public init(
         id: String, text: String, attachments: [MessageAttachment] = [],
         sendState: SendState = .sent,
-        rowID: Int? = nil, timestamp: Date? = nil
+        rowID: Int? = nil, timestamp: Date? = nil, refusalNotice: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -59,6 +62,7 @@ public struct UserMessage: Sendable, Equatable, Identifiable {
         self.sendState = sendState
         self.rowID = rowID
         self.timestamp = timestamp
+        self.refusalNotice = refusalNotice
     }
 }
 
@@ -163,15 +167,21 @@ public struct SystemNotice: Sendable, Equatable, Identifiable {
         case error
         /// A slash command's output: terminal-formatted, shown monospaced.
         case output
+        /// A self-improvement review summary (`review.summary`).
+        case review
     }
 
     public var id: String
     public var text: String
     public var level: Level
+    /// `PluginCard.key` for a plugin card, so the live notice and its
+    /// persisted row are one card.
+    public var pluginCardKey: String?
 
-    public init(id: String, text: String, level: Level = .info) {
+    public init(id: String, text: String, level: Level = .info, pluginCardKey: String? = nil) {
         self.id = id
         self.text = text
         self.level = level
+        self.pluginCardKey = pluginCardKey
     }
 }

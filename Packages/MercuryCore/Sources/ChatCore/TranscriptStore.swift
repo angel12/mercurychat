@@ -215,6 +215,12 @@ public final class TranscriptStore {
                 if case .tool(let t) = item { return t.toolID }
                 return nil
             })
+        // A plugin card that arrived live gives way to its persisted row.
+        let hydratedCardKeys = Set(
+            hydrated.compactMap { item -> String? in
+                if case .notice(let notice) = item { return notice.pluginCardKey }
+                return nil
+            })
         // Which echo a persisted row consumes is decided by SEND STATE, not
         // arrival order. Consuming oldest-first killed the retry control of a
         // FAILED send whenever an identical resend succeeded: the single
@@ -321,8 +327,10 @@ public final class TranscriptStore {
                     return false  // Persisted (completed) row wins.
                 }
                 return t.isRunning
-            case .notice:
-                return true
+            case .notice(let notice):
+                // Live-only notices (review summaries, /btw answers, errors)
+                // are never persisted: they must outlive every re-hydrate.
+                return notice.pluginCardKey.map { !hydratedCardKeys.contains($0) } ?? true
             }
         }.map(\.element)
 
@@ -346,17 +354,37 @@ public final class TranscriptStore {
         reindexAfterMutation()
     }
 
+    /// Backend-authored notices (Desktop `hydration.ts` NOTICE_DISPLAY_KINDS):
+    /// the gateway wrote these rows and nobody typed them, so they render as
+    /// notices, never as bubbles. `content_refused` is handled with the user
+    /// rows: it is the user's own message, greyed.
+    static let noticeDisplayKinds: Set<String> = [
+        "model_switch", "async_delegation_complete", "process_complete", "auto_continue",
+        "personality_switch", "failed_turn", "plugin_card",
+    ]
+
+    /// Desktop's copy for a refused turn whose row carries no notice.
+    static let contentRefusedFallback =
+        "This message was refused by the model's safety filter. Try a different query."
+
     private static func item(from message: TranscriptMessage) -> TranscriptItem? {
         if message.displayKind == "hidden" { return nil }
+        if let kind = message.displayKind, noticeDisplayKinds.contains(kind) {
+            return noticeItem(from: message, kind: kind)
+        }
         switch message.role {
         case "user":
             let parsed = AttachmentMarkers.parse(
                 text: message.text, rawContent: message.raw["content"])
-            guard !parsed.text.isEmpty || !parsed.attachments.isEmpty else { return nil }
+            let refusal = message.displayKind == "content_refused" ? refusalNotice(of: message) : nil
+            guard !parsed.text.isEmpty || !parsed.attachments.isEmpty else {
+                // A refused turn with nothing left to grey: the notice alone.
+                return refusal.map { .notice(SystemNotice(id: message.id, text: $0)) }
+            }
             return .user(
                 UserMessage(
                     id: message.id, text: parsed.text, attachments: parsed.attachments,
-                    rowID: message.rowID, timestamp: message.timestamp))
+                    rowID: message.rowID, timestamp: message.timestamp, refusalNotice: refusal))
         case "assistant":
             guard !message.text.isEmpty || !(message.reasoning ?? "").isEmpty else {
                 return nil
@@ -381,6 +409,25 @@ public final class TranscriptStore {
         default:
             return nil  // system rows aren't rendered
         }
+    }
+
+    /// A notice row: a plugin card reads "<plugin>: <text>" (the same line its
+    /// live event shows); other kinds show `display_text`, else the row text.
+    private static func noticeItem(from message: TranscriptMessage, kind: String) -> TranscriptItem? {
+        if kind == "plugin_card", let card = PluginCard(message: message) {
+            return .notice(SystemNotice(id: message.id, text: card.noticeLine, pluginCardKey: card.key))
+        }
+        let text = (message.noticeText ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return .notice(
+            SystemNotice(id: message.id, text: text, level: kind == "failed_turn" ? .error : .info))
+    }
+
+    /// `display_metadata.content_refused.notice`, else Desktop's fallback copy.
+    private static func refusalNotice(of message: TranscriptMessage) -> String {
+        let notice = message.displayMetadata?["content_refused"]?["notice"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return notice.flatMap { $0.isEmpty ? nil : $0 } ?? contentRefusedFallback
     }
 
     /// Rebuild open-bubble / tool-row indices after items were reordered.
@@ -714,6 +761,27 @@ public final class TranscriptStore {
         items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text, level: level)))
     }
 
+    /// A live plugin card, once: a card already on screen (live or hydrated)
+    /// with the same plugin and card id is the same card.
+    private func appendPluginCard(_ card: PluginCard) {
+        let shown = items.contains { item in
+            if case .notice(let notice) = item { return notice.pluginCardKey == card.key }
+            return false
+        }
+        guard !shown else { return }
+        items.append(
+            .notice(SystemNotice(id: nextLiveID("card"), text: card.noticeLine, pluginCardKey: card.key)))
+    }
+
+    /// `review.summary`: the server's localized line with its leading emoji
+    /// stripped (Desktop `status.ts:250-288`). Not persisted, so a reopened
+    /// chat drops it, as Desktop does after a reload.
+    private func appendReviewSummary(_ text: String) {
+        let line = String(text.drop { !$0.isLetter }).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+        items.append(.notice(SystemNotice(id: nextLiveID("review"), text: line, level: .review)))
+    }
+
     // MARK: Event reduction
 
     public func apply(_ event: GatewayEvent) {
@@ -859,6 +927,12 @@ public final class TranscriptStore {
             {
                 items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text)))
             }
+
+        case GatewayEvent.Kind.pluginCard:
+            if let card = PluginCard(payload: event.payload) { appendPluginCard(card) }
+
+        case GatewayEvent.Kind.reviewSummary:
+            if let text = event.payload["text"]?.stringValue { appendReviewSummary(text) }
 
         default:
             if event.type.hasPrefix(GatewayEvent.Kind.subagentPrefix) {
@@ -1206,4 +1280,11 @@ public final class TranscriptStore {
         // True end-of-turn: seal any open bubble, clear transient state.
         setRunning(runningFlag.truthy)
     }
+}
+
+extension PluginCard {
+    /// How a card reads in the transcript. Mercury can't run the desktop
+    /// plugin that draws its body, so it shows the text fallback, named by
+    /// its plugin.
+    var noticeLine: String { "\(pluginID): \(text)" }
 }
