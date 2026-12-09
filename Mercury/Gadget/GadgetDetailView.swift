@@ -56,7 +56,11 @@
 
         private var settingsSection: some View {
             Section("Settings") {
-                TextField("Name", text: binding("name")).onSubmit { save("name") }
+                TextField("Name", text: binding("name")).onSubmit {
+                    // An empty name would erase the key and reset it to the default.
+                    guard !(settings["name"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    save("name")
+                }
                 LabeledContent("Volume") {
                     Slider(value: number("volume"), in: 0...100, step: 5, onEditingChanged: { if !$0 { save("volume") } })
                 }
