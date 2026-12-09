@@ -443,22 +443,12 @@ struct ApprovalSheet: View {
     let controller: ConversationController
 
     private func choiceLabel(_ choice: String) -> String {
-        switch choice {
-        case "once": return "Allow once"
-        case "session": return "Allow this session"
-        case "always": return "Always allow"
-        case "deny": return "Deny"
-        default: return choice
-        }
+        ApprovalChoiceCopy.label(for: choice, kind: request.kind)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("Approval needed", systemImage: "exclamationmark.shield")
-                .font(.title2.bold())
-            if let description = request.description {
-                Text(description).foregroundStyle(.secondary)
-            }
+            ApprovalKindDetails(request: request, headlineFont: .title2.bold())
             if let command = request.command {
                 ScrollView(.horizontal) {
                     Text(command)

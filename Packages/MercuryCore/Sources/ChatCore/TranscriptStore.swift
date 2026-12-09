@@ -59,6 +59,12 @@ public final class TranscriptStore {
     /// this device's: prompts other apps queued are listed too. Always empty
     /// on the legacy wire, which has no visible queue.
     public private(set) var queue: [QueuedPrompt] = []
+    /// The queue's rows without the hidden ones (background work the chat
+    /// doesn't show as the user's prompts).
+    public var visibleQueue: [QueuedPrompt] { queue.filter { !$0.isHidden } }
+    /// The owner is holding the queue (`queue_held`): rows wait until it is
+    /// released. Unchanged by a payload without the key.
+    public private(set) var queueHeld = false
     /// This device's echoes and the admission each became (authority only).
     private var echoAdmissions: [String: String] = [:]
     /// Admissions seen waiting (`queued`) and not yet seen starting. A
@@ -73,6 +79,40 @@ public final class TranscriptStore {
     /// AND the mid-turn `session.usage` ticks) are session-cumulative, so
     /// each snapshot REPLACES the last — summing them double-counts.
     public private(set) var sessionUsage: TurnUsage?
+
+    /// The agent's todo list (todo tool results and `todo.updated`); only a
+    /// newer revision replaces it. Nil until one arrives. An empty list at
+    /// revision 1 or higher is a real clear: the panel hides, the state stays.
+    public private(set) var todos: TodoState?
+
+    /// Until when the session's prompt cache stays warm, kept apart from
+    /// `sessionUsage` because cold frames carry nothing else. The epoch
+    /// (`0.0` on the wire) means cold; nil means unknown.
+    public private(set) var cacheWarmUntil: Date?
+
+    /// Settled turns' folded work, by fold id, and the fold each folded item
+    /// belongs to. Recomputed when a turn starts or settles and after a
+    /// hydrate or prepend, never per delta.
+    public private(set) var workFolds: [String: WorkFold] = [:]
+    public private(set) var workFoldByItem: [String: String] = [:]
+    /// Bumped whenever the folds change; the view re-pins its scroll on it.
+    public private(set) var workFoldRevision = 0
+    /// Measured turn starts (`turn_started_at`) and live ends, by turn key.
+    private var turnStarts: [String: Date] = [:]
+    private var turnEnds: [String: Date] = [:]
+    /// Prompts sent mid-turn and where their turns really began.
+    private var turnBoundaries = TurnBoundaries()
+    /// The last applied `message.start`'s `turn_id`: a replayed start (same
+    /// turn, re-stamped seq) adds no second header and no second anchor.
+    private var lastStartTurnID: String?
+    /// The clock live turn ends are read from. Tests pin it.
+    @ObservationIgnored var clock: () -> Date = { Date() }
+
+    /// Bumped on every usage write (`applyUsageTick`). A caller that asks
+    /// for usage out of band (`session.stats`) captures it before the
+    /// request and drops the reply if a live frame landed meanwhile: frames
+    /// and replies can arrive out of order, and the frame is newer.
+    public private(set) var usageRevision = 0
 
     /// Latest turn error (`message.complete` with `status: "error"`).
     public private(set) var lastError: String?
@@ -209,6 +249,12 @@ public final class TranscriptStore {
                 if case .tool(let t) = item { return t.toolID }
                 return nil
             })
+        // A plugin card that arrived live gives way to its persisted row.
+        let hydratedCardKeys = Set(
+            hydrated.compactMap { item -> String? in
+                if case .notice(let notice) = item { return notice.pluginCardKey }
+                return nil
+            })
         // Which echo a persisted row consumes is decided by SEND STATE, not
         // arrival order. Consuming oldest-first killed the retry control of a
         // FAILED send whenever an identical resend succeeded: the single
@@ -292,6 +338,11 @@ public final class TranscriptStore {
             }
         }
 
+        let hydratedTurnHeaders = Set(
+            hydrated.compactMap { item -> String? in
+                if case .notice(let notice) = item, notice.opensTurn { return notice.text }
+                return nil
+            })
         let survivors = liveSuffix.enumerated().filter { index, item in
             switch item {
             case .user:
@@ -315,14 +366,19 @@ public final class TranscriptStore {
                     return false  // Persisted (completed) row wins.
                 }
                 return t.isRunning
-            case .notice:
-                return true
+            case .notice(let notice):
+                // A backend turn's live header is persisted as its own row.
+                if notice.opensTurn { return !hydratedTurnHeaders.contains(notice.text) }
+                // Live-only notices (review summaries, /btw answers, errors)
+                // are never persisted: they must outlive every re-hydrate.
+                return notice.pluginCardKey.map { !hydratedCardKeys.contains($0) } ?? true
             }
         }.map(\.element)
 
         items = hydrated + survivors
         hydratedCount = hydrated.count
         reindexAfterMutation()
+        recomputeWorkFolds()
     }
 
     /// Prepend an older transcript page (scrollback paging).
@@ -338,19 +394,48 @@ public final class TranscriptStore {
         items.insert(contentsOf: older, at: 0)
         hydratedCount += older.count
         reindexAfterMutation()
+        recomputeWorkFolds()
     }
+
+    /// Backend-authored notices (Desktop `hydration.ts` NOTICE_DISPLAY_KINDS):
+    /// the gateway wrote these rows and nobody typed them, so they render as
+    /// notices, never as bubbles. `content_refused` is handled with the user
+    /// rows: it is the user's own message, greyed.
+    static let noticeDisplayKinds: Set<String> = [
+        "model_switch", "async_delegation_complete", "process_complete", "auto_continue",
+        "personality_switch", "failed_turn", "plugin_card",
+    ]
+
+    /// The notices that head a turn the backend ran on its own: each is the
+    /// persisted input of that turn (a role-user row), so it is a turn
+    /// boundary. A model or personality switch, a failed turn and a plugin
+    /// card are notes inside or between turns.
+    static let turnOpeningDisplayKinds: Set<String> = [
+        "process_complete", "async_delegation_complete", "auto_continue",
+    ]
+
+    /// Desktop's copy for a refused turn whose row carries no notice.
+    static let contentRefusedFallback =
+        "This message was refused by the model's safety filter. Try a different query."
 
     private static func item(from message: TranscriptMessage) -> TranscriptItem? {
         if message.displayKind == "hidden" { return nil }
+        if let kind = message.displayKind, noticeDisplayKinds.contains(kind) {
+            return noticeItem(from: message, kind: kind)
+        }
         switch message.role {
         case "user":
             let parsed = AttachmentMarkers.parse(
                 text: message.text, rawContent: message.raw["content"])
-            guard !parsed.text.isEmpty || !parsed.attachments.isEmpty else { return nil }
+            let refusal = message.displayKind == "content_refused" ? refusalNotice(of: message) : nil
+            guard !parsed.text.isEmpty || !parsed.attachments.isEmpty else {
+                // A refused turn with nothing left to grey: the notice alone.
+                return refusal.map { .notice(SystemNotice(id: message.id, text: $0)) }
+            }
             return .user(
                 UserMessage(
                     id: message.id, text: parsed.text, attachments: parsed.attachments,
-                    rowID: message.rowID, timestamp: message.timestamp))
+                    rowID: message.rowID, timestamp: message.timestamp, refusalNotice: refusal))
         case "assistant":
             guard !message.text.isEmpty || !(message.reasoning ?? "").isEmpty else {
                 return nil
@@ -363,6 +448,7 @@ public final class TranscriptStore {
                     rowID: message.rowID,
                     timestamp: message.timestamp))
         case "tool":
+            if TodoState.isTodoTool(message.toolName) { return nil }
             return .tool(
                 ToolActivity(
                     id: message.id,
@@ -375,6 +461,27 @@ public final class TranscriptStore {
         default:
             return nil  // system rows aren't rendered
         }
+    }
+
+    /// A notice row: a plugin card reads "<plugin>: <text>" (the same line its
+    /// live event shows); other kinds show `display_text`, else the row text.
+    private static func noticeItem(from message: TranscriptMessage, kind: String) -> TranscriptItem? {
+        if kind == "plugin_card", let card = PluginCard(message: message) {
+            return .notice(SystemNotice(id: message.id, text: card.noticeLine, pluginCardKey: card.key))
+        }
+        let text = (message.noticeText ?? message.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return .notice(
+            SystemNotice(
+                id: message.id, text: text, level: kind == "failed_turn" ? .error : .info,
+                opensTurn: turnOpeningDisplayKinds.contains(kind)))
+    }
+
+    /// `display_metadata.content_refused.notice`, else Desktop's fallback copy.
+    private static func refusalNotice(of message: TranscriptMessage) -> String {
+        let notice = message.displayMetadata?["content_refused"]?["notice"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return notice.flatMap { $0.isEmpty ? nil : $0 } ?? contentRefusedFallback
     }
 
     /// Rebuild open-bubble / tool-row indices after items were reordered.
@@ -546,13 +653,20 @@ public final class TranscriptStore {
     /// arrives with no inflight payload, and any surviving live bubble would
     /// otherwise stay marked as streaming forever.
     public func setRunning(_ flag: Bool) {
+        let wasRunning = running
         running = flag
-        if !flag { finishTurn() }
+        if !flag {
+            finishTurn(endedLive: wasRunning)
+        } else if !wasRunning {
+            recomputeWorkFolds()
+        }
     }
 
     /// End-of-turn cleanup shared by `session.info {running: false}` and a
-    /// resume result reporting the session idle.
-    private func finishTurn() {
+    /// resume result reporting the session idle. `endedLive`: a turn was
+    /// running here and just settled; an idle resume ends nothing, so it
+    /// measures nothing.
+    private func finishTurn(endedLive: Bool) {
         // The next turn's text hasn't rendered yet — covers a next turn
         // whose `message.start` is lost along with its deltas (#110).
         turnTextRendered = false
@@ -579,6 +693,16 @@ public final class TranscriptStore {
         pendingSudo = nil
         pendingSecret = nil
         pendingConnection = nil
+        // Only the turn that just ran, and only once: a settle with no new
+        // boundary (a hidden backend turn, a run that produced nothing) must
+        // not stretch an earlier turn's measured end over the idle gap.
+        if endedLive,
+            let key = WorkLog.turnKey(in: items, boundaries: currentBoundaries(), withActivity: true),
+            turnEnds[key] == nil
+        {
+            turnEnds[key] = clock()
+        }
+        recomputeWorkFolds()
     }
 
     // MARK: Local echo
@@ -605,6 +729,8 @@ public final class TranscriptStore {
                 UserMessage(
                     id: id, text: text, attachments: attachments, sendState: state,
                     timestamp: Date())))
+        // Sent while a turn runs: drawn here, but its own turn starts later.
+        if running || state == .queued { turnBoundaries.deferred.insert(id) }
         lastError = nil
         userEchoCounter += 1
         return id
@@ -618,6 +744,9 @@ public final class TranscriptStore {
         else { return }
         message.sendState = state
         items[index] = .user(message)
+        // Queued at any point: its turn starts later, wherever it runs. Kept
+        // for good, so it never becomes a boundary at its send position.
+        if state == .queued { turnBoundaries.deferred.insert(id) }
     }
 
     /// Surface the accepted next-turn prompt from a resume payload
@@ -700,6 +829,7 @@ public final class TranscriptStore {
         guard let echoID = echoID(forAdmission: admission) else { return }
         echoAdmissions[echoID] = nil
         items.removeAll { $0.id == echoID }
+        recomputeWorkFolds()
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other
@@ -708,15 +838,168 @@ public final class TranscriptStore {
         items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text, level: level)))
     }
 
+    /// The resume's `todo_state`: a list, or nil for `null` (no list).
+    public func seedTodos(_ state: TodoState?) {
+        guard let state else {
+            todos = nil
+            return
+        }
+        applyTodos(state)
+    }
+
+    /// One usage frame: a nested usage view replaces `sessionUsage` (the
+    /// counters are session-cumulative); the deadline follows
+    /// `UsageTick.merged(into:)`. Also the entry point for the resume's
+    /// `info.usage` and for `session.stats`.
+    public func applyUsageTick(_ tick: UsageTick) {
+        if let usage = tick.usage { sessionUsage = usage }
+        cacheWarmUntil = tick.merged(into: cacheWarmUntil)
+        usageRevision += 1
+    }
+
+    /// `turn_started_at` from a mid-turn resume: the running turn started
+    /// then, not at its first row on screen.
+    public func seedTurnStart(_ date: Date) {
+        guard let key = WorkLog.turnKey(in: items, boundaries: currentBoundaries()) else { return }
+        turnStarts[key] = date
+    }
+
+    /// The store's boundaries plus every echo still waiting in the shared
+    /// queue (the view draws those at zero height: `waitingRow(forEcho:)`).
+    private func currentBoundaries() -> TurnBoundaries {
+        var boundaries = turnBoundaries
+        for echoID in echoAdmissions.keys where waitingRow(forEcho: echoID) != nil {
+            boundaries.deferred.insert(echoID)
+        }
+        return boundaries
+    }
+
+    /// `message.start`: the deferred prompt this turn runs, if any. Exact on
+    /// the session authority (the frame's admission); on the legacy wire the
+    /// oldest prompt still marked queued (they drain in order).
+    private func deferredEcho(startedBy event: GatewayEvent) -> String? {
+        let boundaries = currentBoundaries()
+        let anchored = Set(boundaries.anchors.values)
+        if let admission = event.admissionID {
+            guard let echoID = echoID(forAdmission: admission),
+                boundaries.deferred.contains(echoID), !anchored.contains(echoID)
+            else { return nil }
+            return echoID
+        }
+        let tracked = Set(echoAdmissions.keys)
+        for item in items {
+            if case .user(let message) = item, message.sendState == .queued,
+                !tracked.contains(message.id), boundaries.deferred.contains(message.id),
+                !anchored.contains(message.id)
+            {
+                return message.id
+            }
+        }
+        return nil
+    }
+
+    /// A backend-started turn's header (`message.start` with a turn-opening
+    /// `display_kind`), drawn as its persisted row will be.
+    private func appendTurnHeader(_ payload: JSONValue) {
+        guard let kind = payload["display_kind"]?.stringValue,
+            Self.turnOpeningDisplayKinds.contains(kind),
+            let text = payload["display_text"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            !text.isEmpty
+        else { return }
+        sealOpenBubble()
+        items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text, opensTurn: true)))
+    }
+
+    private func recomputeWorkFolds() {
+        let computed = WorkLog.folds(
+            in: items, running: running, starts: turnStarts, ends: turnEnds,
+            boundaries: currentBoundaries())
+        // One boundary per echo makes keys unique. Should two folds ever
+        // share a key, the later one is dropped (its work stays visible)
+        // rather than mapped onto the earlier fold's id, where it would draw
+        // at zero height and open only with the other turn's fold.
+        var seen = Set<String>()
+        let folds = computed.filter { seen.insert($0.id).inserted }
+        assert(folds.count == computed.count, "duplicate work-fold keys")
+        let byID = Dictionary(folds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard byID != workFolds else { return }
+        workFolds = byID
+        var byItem: [String: String] = [:]
+        for fold in folds {
+            for itemID in fold.itemIDs { byItem[itemID] = fold.id }
+        }
+        workFoldByItem = byItem
+        workFoldRevision += 1
+    }
+
+    private func applyTodos(_ state: TodoState) {
+        todos = todos.map { $0.applying(state) } ?? state
+    }
+
+    /// A live plugin card, once: a card already on screen (live or hydrated)
+    /// with the same plugin and card id is the same card.
+    private func appendPluginCard(_ card: PluginCard) {
+        let shown = items.contains { item in
+            if case .notice(let notice) = item { return notice.pluginCardKey == card.key }
+            return false
+        }
+        guard !shown else { return }
+        items.append(
+            .notice(SystemNotice(id: nextLiveID("card"), text: card.noticeLine, pluginCardKey: card.key)))
+    }
+
+    /// `review.summary`: the server's localized line with its leading emoji
+    /// stripped (Desktop `status.ts:250-288`). Not persisted, so a reopened
+    /// chat drops it, as Desktop does after a reload.
+    private func appendReviewSummary(_ text: String) {
+        let line = Self.strippingLeadingEmoji(text)
+        guard !line.isEmpty else { return }
+        items.append(.notice(SystemNotice(id: nextLiveID("review"), text: line, level: .review)))
+    }
+
+    /// `text` without its leading emoji and the whitespace around them.
+    /// Digits, `#`, `*` and quotes stay: they are emoji only as keycap
+    /// sequences (`3️⃣`), which go.
+    static func strippingLeadingEmoji(_ text: String) -> String {
+        let rest = text.drop { $0.isWhitespace || isEmoji($0) }
+        return String(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isEmoji(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        guard let first = scalars.first, first.properties.isEmoji else { return false }
+        // A bare ASCII digit, `#` or `*` is emoji-capable but is text; with a
+        // variation selector or keycap mark it is an emoji sequence.
+        return scalars.count > 1 || first.properties.isEmojiPresentation || !first.isASCII
+    }
+
     // MARK: Event reduction
 
     public func apply(_ event: GatewayEvent) {
         switch event.type {
         case GatewayEvent.Kind.messageStart:
+            let starting = !running
+            let turnID = event.payload["turn_id"]?.stringValue
+            let replayed = turnID != nil && turnID == lastStartTurnID
+            if let turnID { lastStartTurnID = turnID }
+            let deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
             running = true
             turnTextRendered = false
             markQueuedPromptsStarted()
-            openBubble()
+            if !replayed { appendTurnHeader(event.payload) }
+            let hadOpenBubble = openBubbleIndex != nil
+            let bubbleIndex = openBubble()
+            // A prompt sent mid-turn runs now: its turn begins here, not
+            // where its echo was drawn.
+            if let deferredEcho, !hadOpenBubble {
+                turnBoundaries.anchors[items[bubbleIndex].id] = deferredEcho
+                turnBoundaries.deferred.insert(deferredEcho)
+                turnStarts[deferredEcho] = clock()
+            }
+            // A turn is live again: whatever it continues unfolds while it
+            // runs. A new boundary closes the turn before it.
+            if starting || deferredEcho != nil { recomputeWorkFolds() }
 
         case GatewayEvent.Kind.messageDelta:
             appendToBubble(text: event.payload["text"]?.stringValue ?? "")
@@ -738,7 +1021,11 @@ public final class TranscriptStore {
             // nothing only when its row was still waiting.
             let admission = event.payload["admission_id"]?.stringValue
             let outcome = event.payload["outcome"]?.stringValue
-            if let admission, outcome == "steered" {
+            if event.isPausedCompletion {
+                // An interrupted turn its interrupter will continue: seal the
+                // bubble but leave `running` to the continuing turn.
+                sealOpenBubble()
+            } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
             } else if let admission, outcome == "cancelled",
                 waitingAdmissions.contains(admission)
@@ -749,10 +1036,14 @@ public final class TranscriptStore {
             }
 
         case GatewayEvent.Kind.toolGenerating:
-            generatingToolName = event.payload["name"]?.stringValue ?? "tool"
+            let name = event.payload["name"]?.stringValue
+            generatingToolName = TodoState.isTodoTool(name) ? nil : (name ?? "tool")
 
         case GatewayEvent.Kind.toolStart:
             generatingToolName = nil
+            // The todo tool draws no row (Desktop: a silent tool); its list
+            // shows above the composer, and it doesn't split the bubble.
+            guard !TodoState.isTodoTool(event.payload["name"]?.stringValue) else { break }
             // Tool rows are their own transcript items: seal any open bubble
             // so text streamed after the tool opens a NEW bubble below the
             // row — matching desktop's interleaved ordering. (Empty sealed
@@ -765,7 +1056,14 @@ public final class TranscriptStore {
 
         case GatewayEvent.Kind.toolComplete:
             generatingToolName = nil
+            if TodoState.isTodoTool(event.payload["name"]?.stringValue) {
+                if let state = TodoState(json: event.payload) { applyTodos(state) }
+                break
+            }
             completeTool(event.payload)
+
+        case GatewayEvent.Kind.todoUpdated:
+            if let state = TodoState(json: event.payload) { applyTodos(state) }
 
         case GatewayEvent.Kind.sessionInfo:
             applySessionInfo(event.payload)
@@ -833,9 +1131,7 @@ public final class TranscriptStore {
             }
 
         case GatewayEvent.Kind.sessionUsage:
-            if let usage = TurnUsage(json: event.payload["usage"]) {
-                sessionUsage = usage
-            }
+            if let tick = UsageTick(payload: event.payload) { applyUsageTick(tick) }
 
         case GatewayEvent.Kind.error:
             let text = event.payload["message"]?.stringValue
@@ -849,6 +1145,12 @@ public final class TranscriptStore {
             {
                 items.append(.notice(SystemNotice(id: nextLiveID("notice"), text: text)))
             }
+
+        case GatewayEvent.Kind.pluginCard:
+            if let card = PluginCard(payload: event.payload) { appendPluginCard(card) }
+
+        case GatewayEvent.Kind.reviewSummary:
+            if let text = event.payload["text"]?.stringValue { appendReviewSummary(text) }
 
         default:
             if event.type.hasPrefix(GatewayEvent.Kind.subagentPrefix) {
@@ -1024,9 +1326,7 @@ public final class TranscriptStore {
         }
         openBubbleIndex = nil
 
-        if let usage = TurnUsage(json: payload["usage"]) {
-            sessionUsage = usage
-        }
+        if let tick = UsageTick(usage: payload["usage"]) { applyUsageTick(tick) }
     }
 
     // MARK: Tool rows
@@ -1173,6 +1473,7 @@ public final class TranscriptStore {
         }
         if let value = payload["yolo"]?.boolValue { yolo = value }
         if let value = payload["approval_mode"]?.stringValue, !value.isEmpty { approvalMode = value }
+        if let held = QueuedPrompt.queueHeld(from: payload) { queueHeld = held }
         if let rows = QueuedPrompt.list(from: payload) {
             queue = rows
             for row in rows {
@@ -1195,4 +1496,11 @@ public final class TranscriptStore {
         // True end-of-turn: seal any open bubble, clear transient state.
         setRunning(runningFlag.truthy)
     }
+}
+
+extension PluginCard {
+    /// How a card reads in the transcript. Mercury can't run the desktop
+    /// plugin that draws its body, so it shows the text fallback, named by
+    /// its plugin.
+    var noticeLine: String { "\(pluginID): \(text)" }
 }

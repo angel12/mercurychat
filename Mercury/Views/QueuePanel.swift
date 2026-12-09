@@ -16,14 +16,34 @@ struct QueuePanel: View {
         queue.filter { $0.status == .queued || $0.status == .unknown }
     }
 
-    private var rows: [QueuedPrompt] { Self.visibleRows(controller.store.queue) }
+    private var rows: [QueuedPrompt] { Self.visibleRows(controller.store.visibleQueue) }
+
+    /// The panel has something to show: rows waiting, or a held queue.
+    static func isShown(_ store: TranscriptStore) -> Bool {
+        store.queueHeld || !visibleRows(store.visibleQueue).isEmpty
+    }
 
     var body: some View {
-        if !rows.isEmpty {
+        if Self.isShown(controller.store) {
             VStack(alignment: .leading, spacing: 6) {
-                Label(rows.count == 1 ? "1 queued" : "\(rows.count) queued", systemImage: "tray.full")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    if controller.store.queueHeld {
+                        Label("Paused · \(rows.count) queued", systemImage: "pause.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Resume") { Task { await controller.resumeQueue() } }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    } else {
+                        Label(
+                            rows.count == 1 ? "1 queued" : "\(rows.count) queued",
+                            systemImage: "tray.full"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(rows) { row in
                     QueueRow(
                         row: row,
@@ -151,5 +171,132 @@ private struct QueueEditSheet: View {
         #if os(macOS)
             .frame(minWidth: 420, minHeight: 260)
         #endif
+    }
+}
+
+/// The agent's todo list above the composer (Desktop's status-stack todo
+/// group): one line with the current item and "done/total", tap for the
+/// whole nested list. A finished list collapses to a dismissible chip once
+/// the turn ends. Stays on one line while the queue panel or a prompt card
+/// shares the space.
+struct TodoPanel: View {
+    @Bindable var controller: ChatController
+    let forceCollapsed: Bool
+    @State private var expanded = false
+    @State private var dismissedRevision: Int?
+
+    var body: some View {
+        if let todos = controller.store.todos, !todos.items.isEmpty,
+            dismissedRevision != todos.revision
+        {
+            let summary = TodoSummary(todos)
+            Group {
+                if summary.allSettled && !controller.store.running {
+                    doneChip(summary, revision: todos.revision)
+                } else {
+                    panel(todos, summary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+        }
+    }
+
+    private func panel(_ todos: TodoState, _ summary: TodoSummary) -> some View {
+        let open = expanded && !forceCollapsed
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist")
+                    Text(summary.current?.content ?? "Todo list")
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(summary.done)/\(summary.total)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.callout)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(forceCollapsed)
+            .accessibilityLabel("Todo list, \(summary.done) of \(summary.total) done")
+            .accessibilityValue(summary.current?.content ?? "")
+            .accessibilityHint(open ? "Collapses the list" : "Shows the whole list")
+            if open {
+                // Hermes allows 256 items of up to 4000 characters: cap the
+                // list so it can't squeeze the transcript or push the
+                // composer off screen. A short list keeps its natural height;
+                // one taller than the cap scrolls (ViewThatFits, so no
+                // measured @State).
+                ViewThatFits(in: .vertical) {
+                    outline(todos)
+                    ScrollView { outline(todos) }
+                }
+                .frame(maxHeight: Self.maxListHeight)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// The expanded list's height cap before it scrolls.
+    static let maxListHeight: CGFloat = 220
+    /// Lines per item before its text truncates.
+    static let rowLineLimit = 2
+
+    private func outline(_ todos: TodoState) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(TodoOutline.rows(todos.items)) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: symbol(row.item.status))
+                        .foregroundStyle(row.item.status == .completed ? .green : .secondary)
+                    Text(row.item.content)
+                        .lineLimit(Self.rowLineLimit)
+                        .truncationMode(.tail)
+                        .strikethrough(row.item.status == .cancelled)
+                        .foregroundStyle(row.item.status.isSettled ? .secondary : .primary)
+                }
+                .font(.callout)
+                .padding(.leading, CGFloat(row.depth) * 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func doneChip(_ summary: TodoSummary, revision: Int) -> some View {
+        HStack(spacing: 8) {
+            Label("All \(summary.total) done", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Button {
+                dismissedRevision = revision
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss todo list")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.4), in: Capsule())
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func symbol(_ status: TodoStatus) -> String {
+        switch status {
+        case .pending: "circle"
+        case .inProgress: "arrow.right.circle"
+        case .completed: "checkmark.circle.fill"
+        case .cancelled: "xmark.circle"
+        case .unknown: "questionmark.circle"
+        }
     }
 }

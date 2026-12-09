@@ -24,7 +24,7 @@ struct SessionStatusStack: View {
     @State private var sheetPath: [String] = []
 
     private var status: SessionStatusStore { controller.status }
-    private var hasQueue: Bool { !QueuePanel.visibleRows(controller.store.queue).isEmpty }
+    private var hasQueue: Bool { QueuePanel.isShown(controller.store) }
     private var isCompact: Bool {
         #if os(macOS)
             false

@@ -89,6 +89,7 @@ struct ConnectionBannerView: View {
         var devices = AudioDeviceCatalog.shared
         @AppStorage(CuePreference.key) private var cuesEnabled = true
         @AppStorage(ScheduledSessionFilter.preferenceKey) private var hideScheduled = false
+        @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
         var body: some View {
             TabView {
@@ -146,6 +147,12 @@ struct ConnectionBannerView: View {
                 Section("Sessions") {
                     Toggle("Hide scheduled sessions", isOn: $hideScheduled)
                     Text("Keeps sessions started by cron jobs out of the sidebar's session lists.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("Transcript") {
+                    Toggle("Expand work logs", isOn: $expandWorkLogs)
+                    Text("Shows each finished turn's thinking and tool calls instead of a single \"Worked for\" line.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

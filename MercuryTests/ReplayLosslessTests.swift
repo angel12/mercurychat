@@ -15,7 +15,15 @@ import Testing
 struct ReplayLosslessTests {
     final class Script: @unchecked Sendable {
         let replay: JSONValue
-        init(replay: JSONValue) { self.replay = replay }
+        /// `replay_epoch` of each `session.resume` answer in turn (the last
+        /// repeats); empty = a legacy resume without one.
+        let resumeEpochs: [String]
+        private let lock = NSLock()
+        private var resumes = 0
+        init(replay: JSONValue, resumeEpochs: [String] = []) {
+            self.replay = replay
+            self.resumeEpochs = resumeEpochs
+        }
 
         func respond(method: String) -> JSONValue? {
             let info: JSONValue = ["desktop_contract": 8]
@@ -23,7 +31,18 @@ struct ReplayLosslessTests {
             case "session.create":
                 return ["session_id": "rt-probe", "info": info]
             case "session.resume":
-                return ["session_id": "rt-1", "stored_session_id": "stored-1", "info": info]
+                let nth = lock.withLock {
+                    resumes += 1
+                    return resumes
+                }
+                var result: [String: JSONValue] = [
+                    "session_id": "rt-1", "stored_session_id": "stored-1", "info": info]
+                if let epoch = resumeEpochs.isEmpty
+                    ? nil : resumeEpochs[min(nth, resumeEpochs.count) - 1]
+                {
+                    result["replay_epoch"] = .string(epoch)
+                }
+                return .object(result)
             case "session.events.since":
                 return replay
             default:
@@ -42,20 +61,32 @@ struct ReplayLosslessTests {
     /// One replayed frame as the gateway sends it inside `events`.
     nonisolated private static func frame(
         _ seq: Int, _ type: String = GatewayEvent.Kind.sessionInfo,
-        _ payload: JSONValue = ["running": false], session: String = "rt-1"
+        _ payload: JSONValue = ["running": false], session: String = "rt-1",
+        sessionEpoch: String? = nil
     ) -> JSONValue {
-        ["type": .string(type), "session_id": .string(session), "seq": .number(Double(seq)),
-         "payload": payload]
+        var frame: [String: JSONValue] = [
+            "type": .string(type), "session_id": .string(session), "seq": .number(Double(seq)),
+            "payload": payload]
+        if let sessionEpoch { frame["replay_epoch"] = .string(sessionEpoch) }
+        return .object(frame)
     }
 
+    /// `sessionEpoch` makes it a canonical authority's window: its
+    /// `replay_epoch` (and `epoch`) is the session's own numbering.
     nonisolated private static func batch(
-        _ events: [JSONValue], latest: Int, epoch: String? = "e1", count: Int? = nil
+        _ events: [JSONValue], latest: Int, epoch: String? = "e1", count: Int? = nil,
+        sessionEpoch: String? = nil, snapshotRequired: Bool? = nil
     ) -> JSONValue {
         var result: [String: JSONValue] = [
             "events": .array(events), "latest_seq": .number(Double(latest)),
             "truncated": false, "count": .number(Double(count ?? events.count)),
         ]
         if let epoch { result["epoch"] = .string(epoch) }
+        if let sessionEpoch {
+            result["replay_epoch"] = .string(sessionEpoch)
+            result["last_sequence"] = .number(Double(latest))
+        }
+        if let snapshotRequired { result["snapshot_required"] = .bool(snapshotRequired) }
         return .object(result)
     }
 
@@ -93,6 +124,8 @@ struct ReplayLosslessTests {
         var historyFetches: Counter
         /// History-handler hits from the initial resume (exactly one).
         var fetchesBeforeDrop = 0
+        /// Stamped as `replay_epoch` on delivered frames (canonical server).
+        var sessionEpoch: String? = nil
         var cleanup: () -> Void
 
         var refetchedHistory: Bool { historyFetches.count > fetchesBeforeDrop }
@@ -108,7 +141,9 @@ struct ReplayLosslessTests {
 
         func deliverTurn(_ text: String, from seq: Int) {
             func event(_ type: String, _ payload: JSONValue, _ seq: Int) -> GatewayEvent {
-                GatewayEvent(type: type, sessionID: "rt-1", payload: payload, seq: seq)
+                GatewayEvent(
+                    type: type, sessionID: "rt-1", payload: payload, seq: seq,
+                    replayEpoch: sessionEpoch)
             }
             chat.handle(event: event(GatewayEvent.Kind.messageStart, [:], seq))
             chat.handle(event: event(GatewayEvent.Kind.messageDelta, ["text": .string(text)], seq + 1))
@@ -119,8 +154,13 @@ struct ReplayLosslessTests {
     }
 
     /// Resume "stored-1", reach watermark 10, then reconnect against `replay`.
-    private func reconnect(replay: JSONValue, knownEpoch: String?) async throws -> Harness {
-        let harness = try await prepare(replay: replay, knownEpoch: knownEpoch)
+    private func reconnect(
+        replay: JSONValue, knownEpoch: String?, sessionEpoch: String? = nil,
+        resumeEpochs: [String] = []
+    ) async throws -> Harness {
+        let harness = try await prepare(
+            replay: replay, knownEpoch: knownEpoch, sessionEpoch: sessionEpoch,
+            resumeEpochs: resumeEpochs)
         await harness.chat.connectionBecameReady(isReconnect: true)
         return harness
     }
@@ -130,9 +170,10 @@ struct ReplayLosslessTests {
     /// is what the server's own `gateway.ready` carries on each socket —
     /// which, as in the app, lands before any chat exists.
     private func prepare(
-        replay: JSONValue, knownEpoch: String?, serverEpoch: String? = nil
+        replay: JSONValue, knownEpoch: String?, serverEpoch: String? = nil,
+        sessionEpoch: String? = nil, resumeEpochs: [String] = []
     ) async throws -> Harness {
-        let script = Script(replay: replay)
+        let script = Script(replay: replay, resumeEpochs: resumeEpochs)
         let historyFetches = Counter()
         let server = try await HermesTestServer.start(
             rpc: { method, _ in script.respond(method: method) },
@@ -174,7 +215,8 @@ struct ReplayLosslessTests {
         let summary = try #require(SessionSummary(json: ["id": "stored-1"]))
         await chat.begin(.resume(summary))
         var harness = Harness(
-            chat: chat, server: server, historyFetches: historyFetches, cleanup: cleanup)
+            chat: chat, server: server, historyFetches: historyFetches,
+            sessionEpoch: sessionEpoch, cleanup: cleanup)
         try #require(chat.runtimeID == "rt-1")
         try #require(harness.resumes == 1)
         harness.fetchesBeforeDrop = historyFetches.count
@@ -293,5 +335,99 @@ struct ReplayLosslessTests {
             harness.replies().contains("after the restart")
         }
         #expect(landed, "a low-seq event after the restart was dropped: \(harness.replies())")
+    }
+
+    /// A canonical session authority's turn 11…14, numbered in the session's
+    /// own epoch `S1`; `snapshotRequired` is its "cannot replay" answer.
+    nonisolated private static func canonicalAwayTurn(snapshotRequired: Bool = false) -> JSONValue {
+        let text: JSONValue = ["text": "while away"]
+        return batch(
+            snapshotRequired
+                ? []
+                : [
+                    frame(11, GatewayEvent.Kind.messageStart, [:], sessionEpoch: "S1"),
+                    frame(12, GatewayEvent.Kind.messageDelta, text, sessionEpoch: "S1"),
+                    frame(13, GatewayEvent.Kind.messageComplete, text, sessionEpoch: "S1"),
+                    frame(14, sessionEpoch: "S1"),
+                ],
+            latest: 14, epoch: "S1", sessionEpoch: "S1", snapshotRequired: snapshotRequired)
+    }
+
+    /// Hermes v1.0 relaying to the gateway's canonical authority: frames
+    /// carry the session's own `replay_epoch`, and restarting `hermes serve`
+    /// changes the process epoch (`gateway.ready`) while the session's
+    /// numbering lives on. The replay is asked and validated under the
+    /// session epoch, so no full resume or re-hydrate is needed.
+    @Test func aCanonicalSessionReplaysUnderItsOwnEpoch() async throws {
+        let harness = try await prepare(
+            replay: Self.canonicalAwayTurn(), knownEpoch: nil, serverEpoch: "P1",
+            sessionEpoch: "S1", resumeEpochs: ["S1"])
+        defer { harness.cleanup() }
+
+        harness.server.replayEpoch = "P2"
+        harness.server.dropSockets()
+        let landed = await eventually {
+            harness.replies() == ["before the drop", "while away"]
+        }
+        #expect(landed, "the canonical replay was not used: \(harness.replies())")
+        try? await Task.sleep(for: .milliseconds(300))
+        let asked = harness.server.rpcRequests.filter { $0.method == "session.events.since" }
+        #expect(asked.first?.params["replay_epoch"] == "S1")
+        #expect(asked.first?.params["last_seen"] == 10)
+        #expect(harness.resumes == 2, "expected only the replay's rebind")
+        #expect(!harness.refetchedHistory, "a canonical replay re-hydrated")
+    }
+
+    /// `snapshot_required`: the authority cannot replay the cursor, so the
+    /// chat takes the full resume.
+    @Test func aCanonicalSnapshotRequiredFallsBack() async throws {
+        let harness = try await reconnect(
+            replay: Self.canonicalAwayTurn(snapshotRequired: true), knownEpoch: "P1",
+            sessionEpoch: "S1", resumeEpochs: ["S1"])
+        defer { harness.cleanup() }
+
+        #expect(harness.resumes == 3, "replay was accepted instead of falling back")
+        #expect(harness.refetchedHistory, "no authoritative re-hydrate")
+        let asked = harness.server.rpcRequests.filter { $0.method == "session.events.since" }
+        #expect(asked.first?.params["replay_epoch"] == "S1")
+    }
+
+    /// Rule 6: once the chat has seen a serve restart's new process epoch in
+    /// `gateway.ready`, a session numbered by its own epoch keeps its
+    /// watermark — the next reconnect still replays under that epoch.
+    @Test func aNewProcessEpochKeepsACanonicalWatermark() async throws {
+        let harness = try await prepare(
+            replay: Self.canonicalAwayTurn(), knownEpoch: "P1", sessionEpoch: "S1",
+            resumeEpochs: ["S1"])
+        defer { harness.cleanup() }
+
+        harness.chat.handle(
+            event: GatewayEvent(
+                type: GatewayEvent.Kind.gatewayReady, sessionID: nil,
+                payload: ["replay_epoch": "P2"]))
+        await harness.chat.connectionBecameReady(isReconnect: true)
+
+        let asked = harness.server.rpcRequests.filter { $0.method == "session.events.since" }
+        #expect(asked.first?.params["last_seen"] == 10)
+        #expect(asked.first?.params["replay_epoch"] == "S1")
+        #expect(harness.resumes == 2, "expected only the replay's rebind")
+        #expect(!harness.refetchedHistory, "a new process epoch voided the canonical watermark")
+        let landed = await eventually(within: 2) {
+            harness.replies() == ["before the drop", "while away"]
+        }
+        #expect(landed, "the canonical replay was not used: \(harness.replies())")
+    }
+
+    /// The rebinding resume reports a new session epoch: the session's
+    /// numbering restarted, so the old cursor cannot be replayed.
+    @Test func aRebindUnderANewSessionEpochFallsBack() async throws {
+        let harness = try await reconnect(
+            replay: Self.canonicalAwayTurn(), knownEpoch: "P1", sessionEpoch: "S1",
+            resumeEpochs: ["S1", "S2"])
+        defer { harness.cleanup() }
+
+        #expect(harness.resumes == 3, "replay was accepted across a session epoch change")
+        #expect(harness.refetchedHistory, "no authoritative re-hydrate")
+        #expect(!harness.replies().contains("while away"))
     }
 }

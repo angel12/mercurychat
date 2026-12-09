@@ -128,6 +128,15 @@ final class AppModel {
     /// it and refetch (the event carries no payload).
     private(set) var cronEpoch = 0
 
+    /// The active profile's Inbox of scheduled-job results. nil = unavailable
+    /// (legacy socket / not loaded yet), which hides the sidebar row.
+    private(set) var inbox: InboxPage?
+    var inboxAvailable: Bool { inbox != nil }
+    /// Optimistic read flips awaiting the server, id -> the `unread` we showed.
+    private var inboxPendingUnread: [String: Bool] = [:]
+    private var inboxTrailingRefresh: Task<Void, Never>?
+    private var inboxPollTask: Task<Void, Never>?
+
     /// Set by the first `autoConnectOnLaunch`.
     private var didAutoConnect = false
 
@@ -746,7 +755,11 @@ final class AppModel {
         // when `gateway.ready` says `session_authority: true`.
         let connection = HermesConnection(
             endpoint: endpoint, authenticator: authenticator, serverRequestPolicy: .chat,
-            adoptsSessionAuthority: true)
+            adoptsSessionAuthority: true,
+            clientIdentity: ClientIdentity(
+                name: "mercury-chat",
+                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+                    as? String))
         self.connection = connection
         startUpdatePump(connection, credentialsToSave: credentials)
         startPathMonitor()
@@ -948,6 +961,9 @@ final class AppModel {
         browseRequest += 1  // orphan any in-flight refresh (#95)
         browseLoading = false
         selectedProfile = nil
+        stopInboxPolling()
+        inbox = nil
+        inboxPendingUnread = [:]
         push.resetConnection()
         contractNotice = nil
         contractChecked = false
@@ -1012,7 +1028,11 @@ final class AppModel {
             // NAT or the server dropped it while we couldn't hear). Quiet
             // looks healthy here, so ping now rather than let the next
             // prompt hang on it.
-            if returning { await connection.verifyConnection(timeout: probeTimeout) }
+            if returning {
+                await connection.verifyConnection(timeout: probeTimeout)
+                // Keep-alive usage frames were missed while suspended.
+                for chat in self.openChats { await chat.refreshCacheDeadline() }
+            }
         }
     }
 
@@ -1248,6 +1268,7 @@ final class AppModel {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
                 }
+                self.startInboxPolling(isReconnect: isReconnect)
                 // Every open chat re-binds (#112) — concurrently, so
                 // one window's resume + replay doesn't queue the
                 // rest behind it — and so does the voice conversation.
@@ -1329,6 +1350,7 @@ final class AppModel {
         switch event.type {
         case GatewayEvent.Kind.sessionsChanged:
             Task { await refreshProjects() }
+            scheduleInboxRefresh()
             // Keep the visible roster's previews/ordering fresh; loadBots'
             // throttle absorbs the per-turn burst of these events.
             if sidebarTab == .bots {
@@ -1336,6 +1358,7 @@ final class AppModel {
             }
         case GatewayEvent.Kind.cronChanged:
             cronEpoch += 1
+            scheduleInboxRefresh()
         default:
             break
         }
@@ -1473,7 +1496,108 @@ final class AppModel {
         // the sessions page shows its loading state, then refresh everything.
         recentSessions = []
         projectTree = nil
+        inboxPendingUnread = [:]
+        // Keep the old page until the new profile's list answers (a nil
+        // answer clears it); refreshInbox drops reads for a stale profile.
+        Task { await refreshInbox() }
         await refreshProjects()
+    }
+
+    // MARK: Inbox
+
+    /// Reload the active profile's inbox. A failure keeps the old value; a
+    /// nil page (server without the method) hides the Inbox.
+    func refreshInbox() async {
+        guard let connection else { return }
+        let generation = connectGeneration
+        let profile = selectedProfile
+        let page: InboxPage?
+        do {
+            page = try await connection.inboxList(profile: profile)
+        } catch {
+            return  // transient failure: keep what we have
+        }
+        // Dropped if the server or profile changed while the read was out.
+        guard generation == connectGeneration, profile == selectedProfile else { return }
+        inbox = page.map(applyingPendingInbox)
+    }
+
+    /// A refresh that lands mid-write must not undo the optimistic flip.
+    private func applyingPendingInbox(_ page: InboxPage) -> InboxPage {
+        guard !inboxPendingUnread.isEmpty else { return page }
+        var page = page
+        for i in page.items.indices {
+            if let unread = inboxPendingUnread[page.items[i].id] { page.items[i].unread = unread }
+        }
+        page.unreadCount = page.items.filter(\.unread).count
+        return page
+    }
+
+    /// Coalesce bursts of `sessions.changed` / `cron.changed` into one read.
+    func scheduleInboxRefresh() {
+        guard inboxTrailingRefresh == nil, connection != nil else { return }
+        let generation = connectGeneration
+        inboxTrailingRefresh = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled, generation == connectGeneration else { return }
+            inboxTrailingRefresh = nil
+            await refreshInbox()
+        }
+    }
+
+    /// Refresh now, then every 60s as a backstop while connected.
+    /// On a reconnect the loop already exists, so read now: a `cron.changed`
+    /// or `sessions.changed` fired during the outage was lost.
+    private func startInboxPolling(isReconnect: Bool) {
+        guard inboxPollTask == nil else {
+            if isReconnect { Task { await refreshInbox() } }
+            return
+        }
+        let generation = connectGeneration
+        inboxPollTask = Task {
+            while !Task.isCancelled, generation == connectGeneration {
+                await refreshInbox()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    private func stopInboxPolling() {
+        inboxPollTask?.cancel()
+        inboxPollTask = nil
+        inboxTrailingRefresh?.cancel()
+        inboxTrailingRefresh = nil
+    }
+
+    /// Optimistically flip an item's read state, then tell the server; roll
+    /// back if the call fails (including a server without `inbox.mark_read`).
+    func setInboxRead(_ item: InboxItem, read: Bool) async {
+        guard let connection, var page = inbox,
+            let index = page.items.firstIndex(where: { $0.id == item.id }),
+            page.items[index].unread == read
+        else { return }
+        let id = item.id
+        let before = page.items[index].unread
+        page.items[index].unread = !read
+        page.unreadCount = page.items.filter(\.unread).count
+        inbox = page
+        inboxPendingUnread[id] = !read
+        let generation = connectGeneration
+        let profile = selectedProfile
+        let settled: Bool
+        do {
+            settled = try await connection.markInboxRead(
+                sessionID: item.sessionID, read: read, profile: profile)
+        } catch {
+            settled = before  // roll back this item only
+        }
+        guard generation == connectGeneration, profile == selectedProfile else { return }
+        inboxPendingUnread[id] = nil
+        guard var current = inbox, let i = current.items.firstIndex(where: { $0.id == id })
+        else { return }
+        current.items[i].unread = settled
+        current.unreadCount = current.items.filter(\.unread).count
+        inbox = current
     }
 
     // MARK: Bot Mode roster
