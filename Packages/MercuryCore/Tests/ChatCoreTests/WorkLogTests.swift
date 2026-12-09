@@ -350,4 +350,77 @@ struct WorkLogTests {
         store.apply(event("session.info", #"{"running": false}"#))
         #expect(store.workFolds[first]?.duration == 30)
     }
+
+    // MARK: Fix round 2: an echo queued after it was sent
+
+    @Test func anEchoQueuedAfterItsSendStillStartsItsTurnWhereItRuns() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("one")
+        // Sent before the first turn's start arrives; the authority queues it.
+        let second = store.appendUserMessage("two", state: .sending)
+        store.bindEcho(second, admissionID: "a2")
+        store.apply(
+            event(
+                "session.info",
+                #"{"pending":[{"admission_id":"a2","status":"queued","input_id":"x","text":"two"}]}"#))
+        store.apply(event("message.start", #"{"turn_id":"t-1"}"#, admission: "a1"))
+        store.runTool("t1", admission: "a1")
+        store.apply(event("message.delta", #"{"text":"Answer one"}"#, admission: "a1"))
+        store.apply(event("message.complete", #"{"text":"Answer one","status":"complete"}"#, admission: "a1"))
+        store.apply(event("session.info", #"{"running": false}"#))
+        #expect(store.workFolds.keys.sorted() == [first])
+
+        // Its start is published before the queue update that says it runs.
+        store.apply(event("message.start", #"{"turn_id":"t-2"}"#, admission: "a2"))
+        store.apply(
+            event(
+                "session.info",
+                #"{"running": true, "pending":[{"admission_id":"a2","status":"running","input_id":"x","text":"two"}]}"#,
+                admission: "a2"))
+        store.runTool("t3", admission: "a2")
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#, admission: "a2"))
+        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#, admission: "a2"))
+        store.apply(event("session.info", #"{"running": false, "pending":[]}"#))
+
+        #expect(Set(store.workFolds.keys) == [first, second])
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t1"))] == first)
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t3"))] == second)
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer one"))] == nil)
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer two"))] == nil)
+    }
+
+    @Test func aLegacyEchoQueuedAfterTheTurnStartedDoesNotSplitIt() throws {
+        let store = TranscriptStore()
+        let first = store.appendUserMessage("one")
+        let second = store.appendUserMessage("two", state: .sending)
+        store.apply(event("message.start"))
+        // The legacy submit reply lands after the first turn started.
+        store.setUserMessageState(id: second, .queued)
+        store.runTool("t1")
+        store.apply(event("message.delta", #"{"text":"Answer one"}"#))
+        store.apply(event("message.complete", #"{"text":"Answer one","status":"complete"}"#))
+        store.apply(event("message.start"))
+        store.runTool("t3")
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#))
+        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#))
+        store.apply(event("session.info", #"{"running": false}"#))
+
+        #expect(Set(store.workFolds.keys) == [first, second])
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t1"))] == first)
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t3"))] == second)
+        #expect(store.workFoldByItem[try #require(store.bubbleID("Answer one"))] == nil)
+    }
+
+    @Test func aReplayedBackendStartAddsNoSecondHeader() {
+        let store = TranscriptStore()
+        let start = #"{"turn_id":"t-9","display_kind":"process_complete","display_text":"Background Process Finished: sleep 6"}"#
+        store.apply(event("message.start", start, admission: "a9"))
+        store.runTool("t1", admission: "a9")
+        store.apply(event("message.start", start, admission: "a9"))
+        let headers = store.items.filter {
+            if case .notice(let n) = $0 { return n.opensTurn }
+            return false
+        }
+        #expect(headers.count == 1)
+    }
 }

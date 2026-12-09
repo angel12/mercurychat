@@ -102,6 +102,9 @@ public final class TranscriptStore {
     private var turnEnds: [String: Date] = [:]
     /// Prompts sent mid-turn and where their turns really began.
     private var turnBoundaries = TurnBoundaries()
+    /// The last applied `message.start`'s `turn_id`: a replayed start (same
+    /// turn, re-stamped seq) adds no second header and no second anchor.
+    private var lastStartTurnID: String?
     /// The clock live turn ends are read from. Tests pin it.
     @ObservationIgnored var clock: () -> Date = { Date() }
 
@@ -741,6 +744,9 @@ public final class TranscriptStore {
         else { return }
         message.sendState = state
         items[index] = .user(message)
+        // Queued at any point: its turn starts later, wherever it runs. Kept
+        // for good, so it never becomes a boundary at its send position.
+        if state == .queued { turnBoundaries.deferred.insert(id) }
     }
 
     /// Surface the accepted next-turn prompt from a resume payload
@@ -873,16 +879,18 @@ public final class TranscriptStore {
     /// oldest prompt still marked queued (they drain in order).
     private func deferredEcho(startedBy event: GatewayEvent) -> String? {
         let boundaries = currentBoundaries()
+        let anchored = Set(boundaries.anchors.values)
         if let admission = event.admissionID {
             guard let echoID = echoID(forAdmission: admission),
-                boundaries.deferred.contains(echoID)
+                boundaries.deferred.contains(echoID), !anchored.contains(echoID)
             else { return nil }
             return echoID
         }
         let tracked = Set(echoAdmissions.keys)
         for item in items {
             if case .user(let message) = item, message.sendState == .queued,
-                !tracked.contains(message.id), boundaries.deferred.contains(message.id)
+                !tracked.contains(message.id), boundaries.deferred.contains(message.id),
+                !anchored.contains(message.id)
             {
                 return message.id
             }
@@ -907,7 +915,8 @@ public final class TranscriptStore {
         let folds = WorkLog.folds(
             in: items, running: running, starts: turnStarts, ends: turnEnds,
             boundaries: currentBoundaries())
-        // Keys are item ids, unique in practice; never trap on a duplicate.
+        // One boundary per echo makes keys unique; never trap in release.
+        assert(Set(folds.map(\.id)).count == folds.count, "duplicate work-fold keys")
         let byID = Dictionary(folds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard byID != workFolds else { return }
         workFolds = byID
@@ -950,17 +959,21 @@ public final class TranscriptStore {
         switch event.type {
         case GatewayEvent.Kind.messageStart:
             let starting = !running
-            let deferredEcho = deferredEcho(startedBy: event)
+            let turnID = event.payload["turn_id"]?.stringValue
+            let replayed = turnID != nil && turnID == lastStartTurnID
+            if let turnID { lastStartTurnID = turnID }
+            let deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
             running = true
             turnTextRendered = false
             markQueuedPromptsStarted()
-            appendTurnHeader(event.payload)
+            if !replayed { appendTurnHeader(event.payload) }
             let hadOpenBubble = openBubbleIndex != nil
             let bubbleIndex = openBubble()
             // A prompt sent mid-turn runs now: its turn begins here, not
             // where its echo was drawn.
             if let deferredEcho, !hadOpenBubble {
                 turnBoundaries.anchors[items[bubbleIndex].id] = deferredEcho
+                turnBoundaries.deferred.insert(deferredEcho)
                 turnStarts[deferredEcho] = clock()
             }
             // A turn is live again: whatever it continues unfolds while it

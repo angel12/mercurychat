@@ -88,11 +88,13 @@ public enum WorkLog {
 
     static func segments(of items: [TranscriptItem], _ boundaries: TurnBoundaries) -> [Segment] {
         guard !items.isEmpty else { return [] }
+        // An anchored prompt is a boundary at its anchor only.
+        let anchored = Set(boundaries.anchors.values)
         var starts: [(index: Int, key: String)] = [(0, boundaries.anchors[items[0].id] ?? items[0].id)]
         for (index, item) in items.enumerated() where index > 0 {
             if let key = boundaries.anchors[item.id] {
                 starts.append((index, key))
-            } else if opensTurn(item, boundaries) {
+            } else if !anchored.contains(item.id), opensTurn(item, boundaries) {
                 starts.append((index, item.id))
             }
         }
