@@ -79,7 +79,9 @@ final class ChatController: Identifiable {
         return runtimeID == nil ? "Opening session…" : "Loading history…"
     }
     private var openingGeneration: Int?
-    private(set) var canLoadOlder = false
+    private(set) var canLoadOlder = false {
+        didSet { store.setHasOlderHistory(canLoadOlder) }
+    }
     var errorMessage: String?
     /// Transcript history couldn't be fetched (initial hydration or an
     /// older page). Tracked separately from `errorMessage` so the retry
@@ -105,6 +107,15 @@ final class ChatController: Identifiable {
     /// stored id.
     var branchSessionID: String? { runtimeID ?? storedID }
     var branchProfile: String? { effectiveProfile ?? profile }
+    /// This chat's fork point from the session lists (AppModel).
+    @ObservationIgnored var forkPointLookup: ((String) -> ForkPoint?)?
+
+    /// Look the fork point up again. A session's fork point never changes,
+    /// so a list that no longer holds the row leaves the marker alone.
+    func refreshForkPoint() {
+        guard let storedID, let point = forkPointLookup?(storedID) else { return }
+        store.setForkPoint(point)
+    }
     /// Bare `/model` or `/reasoning`: the view presents the session settings.
     var settingsRequested = false
     /// A slash command asked to put text in the composer (`/undo`). The view
@@ -392,6 +403,7 @@ final class ChatController: Identifiable {
                         "Couldn't load this session's history: \(Self.describe(error))"
                 }
                 applyResumeExtras(handle)
+                refreshForkPoint()
                 releaseResumeBarrier()
     }
 

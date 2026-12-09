@@ -108,4 +108,21 @@ public enum SessionBranchTree {
         else { return false }
         return title[..<suffix.lowerBound] == parent
     }
+
+    /// The fork point of `storedID`'s row: its `fork_after_row_id` and fork
+    /// parent, titled from the parent's listed row or "parent chat". Nil for
+    /// a row that isn't a branch or isn't listed.
+    public static func forkPoint(for storedID: String, in rows: [SessionSummary]) -> ForkPoint? {
+        guard let row = rows.first(where: { $0.storedID == storedID }),
+            let after = row.forkAfterRowID, after >= 0,
+            let candidate = forkParentCandidate(row)
+        else { return nil }
+        let parent =
+            rows.first { $0.storedID == candidate }
+            ?? rows.first { $0.lineageRootID == candidate && $0.storedID != storedID }
+        let title = parent?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ForkPoint(
+            sessionID: storedID, parentID: parent?.storedID ?? candidate,
+            parentTitle: title.isEmpty ? "parent chat" : title, afterRowID: after)
+    }
 }

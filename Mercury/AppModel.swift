@@ -282,6 +282,7 @@ final class AppModel {
             self?.claimPushSession(storedID: storedID, profile: profile)
         }
         controller.sessionTools = sessionTools
+        controller.forkPointLookup = { [weak self] storedID in self?.forkPoint(for: storedID) }
         openChats.append(controller)
         return controller
     }
@@ -1227,6 +1228,11 @@ final class AppModel {
         return SessionSummary(json: .object(fields))
     }
 
+    /// The fork point of a listed branch (the transcript's fork marker).
+    func forkPoint(for storedID: String) -> ForkPoint? {
+        SessionBranchTree.forkPoint(for: storedID, in: knownSessionRows)
+    }
+
     /// Branch a chat: the canonical branch, then a list refresh so the
     /// branch shows nested under its parent. A branch of the window's open
     /// chat replaces it (the route changes; RootView keys the chat view by
@@ -1495,6 +1501,7 @@ final class AppModel {
             projectTree = tree
             recentSessions = recents
             browseError = nil
+            for chat in openChats { chat.refreshForkPoint() }
         } catch let error as HermesError {
             if case .rpcError(HermesError.RPCCode.methodNotFound, _, _) = error {
                 // Older backend without projects.* — degrade to grouping the

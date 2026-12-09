@@ -246,4 +246,16 @@ struct SessionBranchActionTests {
         let unknown = model.sessionSummary(for: "stored-z", profile: "work")
         #expect(unknown?.storedID == "stored-z" && unknown?.profile == "work")
     }
+
+    @Test func aListedBranchHasItsForkPoint() async throws {
+        let (model, _, cleanup) = try await connectedModel(Calls())
+        defer { cleanup() }
+        try #require(await eventually { model.forkPoint(for: "stored-c") != nil })
+
+        let point = try #require(model.forkPoint(for: "stored-c"))
+        #expect(point.parentID == "stored-p")
+        #expect(point.parentTitle == "Parent chat")
+        #expect(point.afterRowID == 12)
+        #expect(model.forkPoint(for: "stored-p") == nil)
+    }
 }

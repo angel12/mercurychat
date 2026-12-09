@@ -75,6 +75,32 @@ public final class TranscriptStore {
     /// Durable id observed in `session.info.stored_session_id` (re-anchor).
     public private(set) var storedSessionID: String?
 
+    /// This branch's fork point and where its divider draws (ForkMarker).
+    /// Derived, not an item: it never joins the work log or `items`.
+    public private(set) var forkPoint: ForkPoint?
+    public private(set) var forkMarkerPlacement: ForkMarkerPlacement?
+    private var hasOlderHistory = false
+
+    public func setForkPoint(_ point: ForkPoint?) {
+        guard point != forkPoint else { return }
+        forkPoint = point
+        recomputeForkMarker()
+    }
+
+    /// Older transcript pages remain (`ChatController.canLoadOlder`).
+    public func setHasOlderHistory(_ value: Bool) {
+        guard value != hasOlderHistory else { return }
+        hasOlderHistory = value
+        recomputeForkMarker()
+    }
+
+    private func recomputeForkMarker() {
+        let placement = forkPoint.flatMap {
+            ForkMarker.placement(in: items, boundary: $0.afterRowID, hasOlderHistory: hasOlderHistory)
+        }
+        if placement != forkMarkerPlacement { forkMarkerPlacement = placement }
+    }
+
     /// Latest usage snapshot. The server's counters (on `message.complete`
     /// AND the mid-turn `session.usage` ticks) are session-cumulative, so
     /// each snapshot REPLACES the last — summing them double-counts.
@@ -397,6 +423,7 @@ public final class TranscriptStore {
         hydratedCount = hydrated.count
         reindexAfterMutation()
         recomputeWorkFolds()
+        recomputeForkMarker()
     }
 
     /// Prepend an older transcript page (scrollback paging).
@@ -413,6 +440,7 @@ public final class TranscriptStore {
         hydratedCount += older.count
         reindexAfterMutation()
         recomputeWorkFolds()
+        recomputeForkMarker()
     }
 
     /// Backend-authored notices (Desktop `hydration.ts` NOTICE_DISPLAY_KINDS):
@@ -1387,6 +1415,7 @@ public final class TranscriptStore {
             reply.rowID = replyRowID
             items[index] = .assistant(reply)
         }
+        recomputeForkMarker()
     }
 
     /// The user item that started `segment`'s turn, if it has one that can

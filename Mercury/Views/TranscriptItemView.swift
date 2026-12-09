@@ -33,6 +33,72 @@ struct TranscriptItemView: View {
     }
 }
 
+/// "Branched from Parent title": the divider where a branch's copied
+/// history ends. The parent title opens the parent chat through
+/// `\.openForkParent`, so the row holds only values and diffs out while a
+/// reply streams.
+struct ForkMarkerRow: View {
+    let parentTitle: String
+    let parentID: String
+    @Environment(\.openForkParent) private var openForkParent
+
+    var body: some View {
+        HStack(spacing: 8) {
+            rule
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                    .accessibilityHidden(true)
+                Text("Branched from")
+                Button {
+                    openForkParent?(parentID)
+                } label: {
+                    Text(parentTitle).italic().lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .disabled(openForkParent == nil)
+                .accessibilityHint("Opens the parent chat")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .layoutPriority(1)
+            rule
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var rule: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.3))
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Opens a branch's parent chat from the fork marker, by the parent's
+/// stored id. Set once per chat by `ChatContentView`; Equatable by the chat
+/// it belongs to, like `BranchAction`.
+struct OpenForkParentAction: Equatable {
+    let chatID: UUID
+    let perform: @MainActor (String) -> Void
+
+    @MainActor func callAsFunction(_ parentID: String) { perform(parentID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
+}
+
+private struct OpenForkParentKey: EnvironmentKey {
+    static let defaultValue: OpenForkParentAction? = nil
+}
+
+extension EnvironmentValues {
+    var openForkParent: OpenForkParentAction? {
+        get { self[OpenForkParentKey.self] }
+        set { self[OpenForkParentKey.self] = newValue }
+    }
+}
+
 /// "Branch in new chat" from a reply, through the given persisted row id.
 /// Set once per chat by `ChatContentView`; Equatable by the chat it belongs
 /// to, so re-setting it on each body pass doesn't invalidate the bubbles.

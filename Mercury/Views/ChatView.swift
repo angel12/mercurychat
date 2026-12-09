@@ -172,6 +172,7 @@ private struct ChatContentView: View {
         VStack(spacing: 0) {
             transcript
                 .environment(\.branchAction, branchAction)
+                .environment(\.openForkParent, openForkParent)
             promptCards
             QueuePanel(controller: controller)
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
@@ -414,6 +415,9 @@ private struct ChatContentView: View {
                 .buttonStyle(.borderless)
                 .frame(maxWidth: .infinity)
             }
+            if controller.store.forkMarkerPlacement == .top, let fork = controller.store.forkPoint {
+                forkMarker(fork)
+            }
             ForEach(controller.store.items) { item in
                 if isWaitingInQueue(item) {
                     // Shown in the queue panel until its turn starts. The row
@@ -431,6 +435,11 @@ private struct ChatContentView: View {
                 } else {
                     itemView(item)
                         .id(item.id)
+                }
+                if case .after(let anchor)? = controller.store.forkMarkerPlacement, anchor == item.id,
+                    let fork = controller.store.forkPoint
+                {
+                    forkMarker(fork)
                 }
             }
             if let generating = controller.store.generatingToolName {
@@ -492,6 +501,22 @@ private struct ChatContentView: View {
                 BranchRequest(
                     sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
                     replacesOpenChat: true))
+        }
+    }
+
+    /// The "Branched from …" divider: an ordinary row, keyed by the branch.
+    private func forkMarker(_ fork: ForkPoint) -> some View {
+        ForkMarkerRow(parentTitle: fork.parentTitle, parentID: fork.parentID)
+            .id(ForkMarker.rowID(sessionID: fork.sessionID))
+    }
+
+    /// The fork marker's parent-title tap; equal across body passes for the
+    /// same chat, like `branchAction`.
+    private var openForkParent: OpenForkParentAction {
+        OpenForkParentAction(chatID: controller.id) { [model, navigation, controller] parentID in
+            if let parent = model.sessionSummary(for: parentID, profile: controller.branchProfile) {
+                navigation.route = .session(parent)
+            }
         }
     }
 
