@@ -432,7 +432,7 @@ struct CheckpointDiffView: View {
             Button("Restore", role: .destructive) { performRestore() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Changes Hermes made after it are undone, and this chat's latest turn may be removed. Files you edited yourself are kept.")
+            Text("Changes Hermes made after it are undone, and this chat's latest turn may be removed. Files you edited yourself are usually kept.")
         }
         .task { await loadDiff() }
     }
