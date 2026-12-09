@@ -1,0 +1,299 @@
+#if os(iOS)
+    import CoreBluetooth
+    import Foundation
+    import GadgetCore
+
+    /// CBUUID is immutable but not Sendable; nonisolated(unsafe) is safe here.
+    enum GadgetUUID {
+        nonisolated(unsafe) static let service = CBUUID(string: "dc530001-7a2a-400f-b8f6-e87185576192")
+        nonisolated(unsafe) static let command = CBUUID(string: "dc530002-7a2a-400f-b8f6-e87185576192")
+        nonisolated(unsafe) static let reply = CBUUID(string: "dc530003-7a2a-400f-b8f6-e87185576192")
+    }
+
+    /// The gadget console over CoreBluetooth. Every delegate callback arrives on
+    /// the main queue, so the nonisolated delegate methods hop with assumeIsolated.
+    @MainActor
+    final class CoreBluetoothGadgetCentral: NSObject, GadgetCentral {
+        private(set) var state: CentralState = .unknown
+        var onStateChange: ((CentralState) -> Void)?
+        var onDiscover: ((DiscoveredGadget) -> Void)?
+        private var manager: CBCentralManager!
+        private var links: [UUID: CoreBluetoothGadgetLink] = [:]
+        private var wantsScan = false
+
+        override init() {
+            super.init()
+            manager = CBCentralManager(delegate: self, queue: .main)
+        }
+
+        func startScan() {
+            wantsScan = true
+            if manager.state == .poweredOn { manager.scanForPeripherals(withServices: [GadgetUUID.service]) }
+        }
+
+        func stopScan() {
+            wantsScan = false
+            if manager.isScanning { manager.stopScan() }
+        }
+
+        func link(for id: UUID) -> any GadgetLinking {
+            if let link = links[id] { return link }
+            let peripheral = manager.retrievePeripherals(withIdentifiers: [id]).first
+            let link = CoreBluetoothGadgetLink(id: id, peripheral: peripheral, manager: manager)
+            links[id] = link
+            return link
+        }
+
+        fileprivate func update(_ cb: CBManagerState) {
+            let mapped: CentralState = switch cb {
+            case .poweredOn: .poweredOn
+            case .poweredOff, .resetting: .poweredOff
+            case .unauthorized: .unauthorized
+            case .unsupported: .unsupported
+            default: .unknown
+            }
+            state = mapped
+            onStateChange?(mapped)
+            if mapped == .poweredOn, wantsScan { manager.scanForPeripherals(withServices: [GadgetUUID.service]) }
+        }
+    }
+
+    extension CoreBluetoothGadgetCentral: CBCentralManagerDelegate {
+        nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+            let s = central.state
+            MainActor.assumeIsolated { update(s) }
+        }
+
+        nonisolated func centralManager(
+            _ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+            advertisementData: [String: Any], rssi RSSI: NSNumber
+        ) {
+            let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "Gadget"
+            let found = DiscoveredGadget(id: peripheral.identifier, name: name, rssi: RSSI.intValue)
+            // Main-queue central: CB objects never actually cross isolation domains.
+            nonisolated(unsafe) let peripheral = peripheral
+            MainActor.assumeIsolated {
+                if let link = links[found.id] { link.adopt(peripheral) }
+                else { links[found.id] = CoreBluetoothGadgetLink(id: found.id, peripheral: peripheral, manager: manager) }
+                onDiscover?(found)
+            }
+        }
+
+        nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+            let id = peripheral.identifier
+            MainActor.assumeIsolated { links[id]?.didConnect() }
+        }
+
+        nonisolated func centralManager(
+            _ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?
+        ) {
+            let id = peripheral.identifier
+            let mapped = CoreBluetoothGadgetLink.map(error)
+            MainActor.assumeIsolated { links[id]?.didDisconnect(mapped) }
+        }
+
+        nonisolated func centralManager(
+            _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?
+        ) {
+            let id = peripheral.identifier
+            let mapped = CoreBluetoothGadgetLink.map(error)
+            MainActor.assumeIsolated { links[id]?.didDisconnect(mapped) }
+        }
+    }
+
+    @MainActor
+    final class CoreBluetoothGadgetLink: NSObject, GadgetLinking {
+        let id: UUID
+        var onDisconnect: ((ConsoleError?) -> Void)?
+        var isConnected: Bool { peripheral?.state == .connected && command != nil }
+
+        private var peripheral: CBPeripheral?
+        private unowned let manager: CBCentralManager
+        private var command: CBCharacteristic?
+        private var assembler = ReplyAssembler()
+        private var replies: [ConsoleReply] = []
+
+        private var connectWaiter: CheckedContinuation<Void, Error>?
+        private var writeWaiter: CheckedContinuation<Void, Error>?
+        private var replyWaiter: CheckedContinuation<ConsoleReply, Error>?
+        private var replyToken = UUID()
+        private var tail: Task<Void, Never>?
+
+        static let replyTimeout: Duration = .seconds(5)
+        static let connectTimeout: Duration = .seconds(15)
+
+        init(id: UUID, peripheral: CBPeripheral?, manager: CBCentralManager) {
+            self.id = id
+            self.peripheral = peripheral
+            self.manager = manager
+            super.init()
+            peripheral?.delegate = self
+        }
+
+        func adopt(_ p: CBPeripheral) {
+            peripheral = p
+            p.delegate = self
+        }
+
+        // MARK: GadgetLinking
+
+        func connect() async throws {
+            if isConnected { return }
+            guard let peripheral else { throw ConsoleError.notConnected }
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                connectWaiter = c
+                manager.connect(peripheral)
+                let token = UUID()
+                replyToken = token
+                Task { [weak self] in
+                    try? await Task.sleep(for: Self.connectTimeout)
+                    guard let self, self.replyToken == token, let w = self.connectWaiter else { return }
+                    self.connectWaiter = nil
+                    self.manager.cancelPeripheralConnection(peripheral)
+                    w.resume(throwing: ConsoleError.timeout)
+                }
+            }
+        }
+
+        func disconnect() {
+            if let peripheral { manager.cancelPeripheralConnection(peripheral) }
+        }
+
+        func send(_ command: ConsoleCommand) async throws -> ConsoleReply {
+            let previous = tail
+            let work = Task { @MainActor [weak self] () throws -> ConsoleReply in
+                await previous?.value
+                guard let self else { throw ConsoleError.disconnected }
+                return try await self.perform(command)
+            }
+            tail = Task { _ = try? await work.value }
+            return try await work.value
+        }
+
+        private func perform(_ line: ConsoleCommand) async throws -> ConsoleReply {
+            guard let peripheral, let command, peripheral.state == .connected else { throw ConsoleError.notConnected }
+            replies.removeAll()
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                writeWaiter = c
+                peripheral.writeValue(Data(line.line.utf8), for: command, type: .withResponse)
+            }
+            if !replies.isEmpty { return replies.removeFirst() }
+            return try await withCheckedThrowingContinuation { (c: CheckedContinuation<ConsoleReply, Error>) in
+                replyWaiter = c
+                let token = UUID()
+                replyToken = token
+                Task { [weak self] in
+                    try? await Task.sleep(for: Self.replyTimeout)
+                    guard let self, self.replyToken == token, let w = self.replyWaiter else { return }
+                    self.replyWaiter = nil
+                    w.resume(throwing: ConsoleError.timeout)
+                }
+            }
+        }
+
+        // MARK: Events from the central
+
+        func didConnect() {
+            assembler.reset()
+            peripheral?.discoverServices([GadgetUUID.service])
+        }
+
+        func didDisconnect(_ error: ConsoleError?) {
+            command = nil
+            let failure = error ?? .disconnected
+            connectWaiter?.resume(throwing: failure); connectWaiter = nil
+            writeWaiter?.resume(throwing: failure); writeWaiter = nil
+            replyWaiter?.resume(throwing: failure); replyWaiter = nil
+            onDisconnect?(error)
+        }
+
+        private func ready() {
+            connectWaiter?.resume()
+            connectWaiter = nil
+        }
+
+        private func fail(_ error: ConsoleError) {
+            connectWaiter?.resume(throwing: error)
+            connectWaiter = nil
+            disconnect()
+        }
+
+        /// Pairing problems surface as ATT authentication/encryption errors, or
+        /// as CBError.peerRemovedPairingInformation when the gadget forgot us.
+        nonisolated static func map(_ error: Error?) -> ConsoleError? {
+            guard let error else { return nil }
+            if let att = error as? CBATTError,
+               att.code == .insufficientAuthentication || att.code == .insufficientEncryption {
+                return .authenticationRequired
+            }
+            if let cb = error as? CBError, cb.code == .peerRemovedPairingInformation || cb.code == .encryptionTimedOut {
+                return .authenticationRequired
+            }
+            return .disconnected
+        }
+    }
+
+    extension CoreBluetoothGadgetLink: CBPeripheralDelegate {
+        nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+            // Main-queue central: CB objects never actually cross isolation domains.
+            nonisolated(unsafe) let peripheral = peripheral
+            nonisolated(unsafe) let service = peripheral.services?.first { $0.uuid == GadgetUUID.service }
+            MainActor.assumeIsolated {
+                guard let service else { return fail(.disconnected) }
+                peripheral.discoverCharacteristics([GadgetUUID.command, GadgetUUID.reply], for: service)
+            }
+        }
+
+        nonisolated func peripheral(
+            _ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?
+        ) {
+            // Main-queue central: CB objects never actually cross isolation domains.
+            nonisolated(unsafe) let peripheral = peripheral
+            nonisolated(unsafe) let chars = service.characteristics ?? []
+            MainActor.assumeIsolated {
+                guard let cmd = chars.first(where: { $0.uuid == GadgetUUID.command }),
+                      let reply = chars.first(where: { $0.uuid == GadgetUUID.reply })
+                else { return fail(.disconnected) }
+                command = cmd
+                peripheral.setNotifyValue(true, for: reply)
+            }
+        }
+
+        nonisolated func peripheral(
+            _ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?
+        ) {
+            let mapped = Self.map(error)
+            MainActor.assumeIsolated {
+                if let mapped { fail(mapped) } else { ready() }
+            }
+        }
+
+        nonisolated func peripheral(
+            _ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?
+        ) {
+            let mapped = Self.map(error)
+            MainActor.assumeIsolated {
+                guard let w = writeWaiter else { return }
+                writeWaiter = nil
+                if let mapped { w.resume(throwing: mapped) } else { w.resume() }
+            }
+        }
+
+        nonisolated func peripheral(
+            _ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?
+        ) {
+            guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
+            MainActor.assumeIsolated {
+                for text in assembler.feed(value) {
+                    let reply = ConsoleReply(parsing: text)
+                    if let w = replyWaiter {
+                        replyWaiter = nil
+                        w.resume(returning: reply)
+                    } else {
+                        replies.append(reply)
+                    }
+                }
+            }
+        }
+    }
+#endif

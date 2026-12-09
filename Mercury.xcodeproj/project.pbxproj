@@ -173,6 +173,7 @@
 		D06883DE81E238AEAC4D4E47 /* ClarifyBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5D7F9B4D3C0612A0B005EC3 /* ClarifyBatch.swift */; };
 		D087CB0EA68B38EAEC9D91BE /* GadgetProvisioningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C7A0A4D8ED431BF1EDAD7E7 /* GadgetProvisioningTests.swift */; };
 		D08BCC3376C9ED381B67E483 /* SessionServicing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FBF32440915ABF1F7AD0243 /* SessionServicing.swift */; };
+		D23109CD0DADE7A4780DDB6D /* CoreBluetoothGadgetCentral.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28B76AF27C9D2F4FF8DA2881 /* CoreBluetoothGadgetCentral.swift */; };
 		D24C1F30D409AC4C729BE7A8 /* GadgetManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEAC6E19432754F1906595AD /* GadgetManager.swift */; };
 		D5152E08917774917EF2DDCE /* QueuePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 295AE0DDB21A194494D08AD6 /* QueuePanel.swift */; };
 		D5245B27591F8A6DDB021053 /* FileAttachmentWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C7D11718D49275BD388B653 /* FileAttachmentWire.swift */; };
@@ -267,6 +268,7 @@
 		262A42933A02C6863409DC0B /* VoiceActivityContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceActivityContent.swift; sourceTree = "<group>"; };
 		26E38B4DB1B688BED024CB77 /* ReplayLosslessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplayLosslessTests.swift; sourceTree = "<group>"; };
 		26F0A1567A15C6816DB59D53 /* PushCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushCoordinator.swift; sourceTree = "<group>"; };
+		28B76AF27C9D2F4FF8DA2881 /* CoreBluetoothGadgetCentral.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreBluetoothGadgetCentral.swift; sourceTree = "<group>"; };
 		28CB5F356A3BCE1573E06271 /* VoiceIntents+LiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "VoiceIntents+LiveActivity.swift"; sourceTree = "<group>"; };
 		295AE0DDB21A194494D08AD6 /* QueuePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuePanel.swift; sourceTree = "<group>"; };
 		2D01072AAEDA445A543D4065 /* TranscriptScrollStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptScrollStateTests.swift; sourceTree = "<group>"; };
@@ -603,6 +605,7 @@
 		59A42E90C34F9E1A86B473E9 /* Gadget */ = {
 			isa = PBXGroup;
 			children = (
+				28B76AF27C9D2F4FF8DA2881 /* CoreBluetoothGadgetCentral.swift */,
 				CEAC6E19432754F1906595AD /* GadgetManager.swift */,
 			);
 			path = Gadget;
@@ -866,6 +869,7 @@
 				16C6B3EB63A57219CDBA6293 /* ConnectView.swift in Sources */,
 				6E107C8BB39BC226AE4D7D14 /* ConversationController.swift in Sources */,
 				FDF0525D65A25C78E8739ECD /* ConversationView.swift in Sources */,
+				D23109CD0DADE7A4780DDB6D /* CoreBluetoothGadgetCentral.swift in Sources */,
 				BBAEA0FE4419A907C6B67BFA /* CredentialPrompt.swift in Sources */,
 				E97AF405AEEECBA9B97D1F2C /* CredentialSheets.swift in Sources */,
 				509BF2898A40A1AF9BED6090 /* DevChatView.swift in Sources */,

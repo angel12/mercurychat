@@ -25,6 +25,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Mercury Chat uses Bluetooth to set up and manage your Hermes Gadget.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Mercury Chat connects to Hermes Agent servers running on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
