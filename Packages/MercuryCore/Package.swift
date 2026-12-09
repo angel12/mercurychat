@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v14), .visionOS(.v2)],
     products: [
         .library(name: "ChatCore", targets: ["ChatCore"]),
+        .library(name: "GadgetCore", targets: ["GadgetCore"]),
     ],
     dependencies: [
         // The shared Chat/Voice protocol kit. Pinned exactly: bump it
@@ -20,5 +21,9 @@ let package = Package(
         .testTarget(
             name: "ChatCoreTests",
             dependencies: ["ChatCore", .product(name: "MercuryKit", package: "mercurykit")]),
+        // Hermes Gadget over Bluetooth: console wire format, status models and
+        // the central/link protocols. Foundation only, so it tests on any host.
+        .target(name: "GadgetCore"),
+        .testTarget(name: "GadgetCoreTests", dependencies: ["GadgetCore"]),
     ]
 )
