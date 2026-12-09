@@ -182,7 +182,15 @@ public final class TranscriptStore {
     /// Replace the hydrated prefix with `messages` (oldest-first), keeping
     /// any live items that streamed in after the last hydration. Call with
     /// the REST transcript page(s) for this session's **stored** id.
-    public func hydrate(_ messages: [TranscriptMessage]) {
+    ///
+    /// `replacingLive` is for a page fetched after the server rewrote the
+    /// history (a checkpoint restore that removed turns): live rows go too,
+    /// since the page is the whole truth and a live row of a removed turn
+    /// would otherwise survive. Only prompts not yet accepted (sending,
+    /// queued, failed, unconfirmed echoes) stay: they aren't history yet,
+    /// so no rewind removed them, and dropping one would lose its text or
+    /// its retry control. Call it with no turn running.
+    public func hydrate(_ messages: [TranscriptMessage], replacingLive: Bool = false) {
         let liveSuffix = Array(items.dropFirst(hydratedCount))
         var hydrated: [TranscriptItem] = []
         // Rows already on screen before this page (#89): a live echo was
@@ -423,6 +431,11 @@ public final class TranscriptStore {
                 return notice.pluginCardKey.map { !hydratedCardKeys.contains($0) } ?? true
             }
         }.map(\.element)
+        .filter { item in
+            guard replacingLive else { return true }
+            if case .user(let m) = item { return m.sendState != .sent }
+            return false
+        }
 
         items = hydrated + survivors
         hydratedCount = hydrated.count

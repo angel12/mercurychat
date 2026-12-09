@@ -172,6 +172,7 @@
 		D5FA6F1B0C1D4191E64DFC6F /* VoiceIntentBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB3B665181F0A2084BF6128 /* VoiceIntentBridge.swift */; };
 		D611D0B2AAF99AA7B9B072C7 /* R32ControllerStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD286BA88A4BC197A257489D /* R32ControllerStateTests.swift */; };
 		D62CF3EADF22F1EDE606A509 /* BackgroundTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEA2B3FBACEA80AD1CE72320 /* BackgroundTasks.swift */; };
+		D662BE215686C66B6D51CC74 /* AgentControlViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99A39FF26664E5129C4EE112 /* AgentControlViews.swift */; };
 		D68B62C11909F5365A5D313F /* VoiceLiveActivityCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7169E7D295623399ADFABDD1 /* VoiceLiveActivityCoordinator.swift */; };
 		D7EE370834F4DF70AFAFACBE /* AuthorityChatTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08D5F1FEED83F4550E69A141 /* AuthorityChatTests.swift */; };
 		D86E59AA62A689A4F8074046 /* AppModelBrowseScopingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8398CDBDA28D2F1ACE4FE082 /* AppModelBrowseScopingTests.swift */; };
@@ -325,6 +326,7 @@
 		9610A249DD4D6F21F1B7B584 /* KeepScreenAwake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepScreenAwake.swift; sourceTree = "<group>"; };
 		98AF4A66F4D858DC50F05CEA /* SessionEditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionEditTests.swift; sourceTree = "<group>"; };
 		98F4B6F79206A2CFDD1D05E3 /* VoicePromptIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoicePromptIdentityTests.swift; sourceTree = "<group>"; };
+		99A39FF26664E5129C4EE112 /* AgentControlViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentControlViews.swift; sourceTree = "<group>"; };
 		99A42C0186F9E006EAEBBA3D /* CredentialPromptTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialPromptTests.swift; sourceTree = "<group>"; };
 		9A1C5BE77A81AB99F57C9CE6 /* PushRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushRoutingTests.swift; sourceTree = "<group>"; };
 		9B194A81AC2450A2C12D7C7B /* ResumeSnapshotOrderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResumeSnapshotOrderingTests.swift; sourceTree = "<group>"; };
@@ -551,6 +553,7 @@
 		34EF0B497D35DDAC5A3A45EA /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				99A39FF26664E5129C4EE112 /* AgentControlViews.swift */,
 				63BEC3749530E29DB9F96DE8 /* BotAdvancedView.swift */,
 				B4F2EB9420A2A5C328AB1CC0 /* BotEditViews.swift */,
 				FDB791832F7A5EDCF9BCA81C /* BotViews.swift */,
@@ -817,6 +820,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				87C8F5D429D2882975754665 /* ActivityKitVoiceLiveActivitySystem.swift in Sources */,
+				D662BE215686C66B6D51CC74 /* AgentControlViews.swift in Sources */,
 				729EF1B7FB1DB2BBCD9F8838 /* AppDelegate.swift in Sources */,
 				36DC2635EF44D4D914BB790F /* AppModel+VoiceIntents.swift in Sources */,
 				8B349087493237E06C15B9FD /* AppModel.swift in Sources */,
@@ -1354,7 +1358,7 @@
 			repositoryURL = "https://github.com/angel12/mercurykit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.13.0;
+				version = 0.14.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
