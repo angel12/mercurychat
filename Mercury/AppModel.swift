@@ -1241,6 +1241,7 @@ final class AppModel {
         guard let connection else {
             return .failed(HermesError.notConnected.errorDescription ?? "Not connected.")
         }
+        let startRoute = navigation.route
         let result: BranchResult
         do {
             result = try await connection.branchSession(
@@ -1253,10 +1254,22 @@ final class AppModel {
         }
         await refreshProjects()
         guard request.replacesOpenChat else { return .listed(result.branchedSessionID) }
+        // A slow branch must not yank the window to the new chat after the
+        // user has moved on: navigate only from the chat it started from.
+        guard Self.sameDestination(navigation.route, startRoute) else {
+            return .listed(result.branchedSessionID)
+        }
         if let child = sessionSummary(for: result.branchedSessionID, profile: request.profile) {
             navigation.route = .session(child)
         }
         return .opened(result.branchedSessionID)
+    }
+
+    /// The same destination: one stored session (its summary may have been
+    /// refreshed meanwhile), else an equal route.
+    private static func sameDestination(_ a: Route?, _ b: Route?) -> Bool {
+        if case .session(let x)? = a, case .session(let y)? = b { return x.storedID == y.storedID }
+        return a == b
     }
 
     private func startUpdatePump(

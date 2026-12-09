@@ -212,6 +212,32 @@ struct SessionBranchActionTests {
         #expect(mutations(server).last?["payload"] == ["through_message_id": 12])
     }
 
+    @Test func aSlowBranchDoesNotNavigateAfterTheUserMovedOn() async throws {
+        let calls = Calls()
+        let gate = TestReplyGate()
+        calls.setMutateReply(
+            .held(
+                .result([
+                    "session_id": "stored-p", "operation": "branch", "revision": 8,
+                    "branched_session_id": "stored-c", "copied_messages": 4,
+                ]), gate))
+        let (model, _, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+        let window = WindowNavigation()
+        let parent = try #require(SessionSummary(json: ["session_id": "stored-p", "profile": "work"]))
+        let other = try #require(SessionSummary(json: ["session_id": "stored-o", "profile": "work"]))
+        window.route = .session(parent)
+
+        let branching = Task { await model.branch(request(replacing: true, row: 12), in: window) }
+        #expect(await gate.reached.wait())
+        window.route = .session(other)  // the user opened another chat meanwhile
+        gate.open()
+        let outcome = await branching.value
+
+        #expect(outcome == .listed("stored-c"))
+        #expect(window.route == .session(other))
+    }
+
     @Test func aBusyParentFailsWithTheBusyCopy() async throws {
         let calls = Calls()
         calls.setMutateReply(.error(code: 4001, message: "session_busy", data: ["reason": "session_busy"]))
