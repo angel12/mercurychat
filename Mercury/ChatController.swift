@@ -1256,6 +1256,8 @@ final class ChatController: Identifiable {
         guard let runtimeID, sessionTools.isAvailable(.worktrees) else { return [] }
         do {
             return try await connection.sessionWorktrees(sessionID: runtimeID)
+        } catch is CancellationError {
+            return []  // the sheet's task was cancelled (push/pop); not a failure
         } catch {
             if (error as? HermesError)?.isMethodNotFound == true { sessionTools.noteMissing(.worktrees) }
             Self.logger.error("session.worktrees failed: \(Self.describe(error))")

@@ -105,8 +105,12 @@ struct SessionSettingsView: View {
                 approvalMode = await controller.loadApprovalMode()
                     ?? store.approvalMode.flatMap(ApprovalMode.init(rawValue:))
             }
-            .task {
-                worktreeRows = WorktreeRows.rows(await controller.loadWorktrees())
+            // Keyed by the runtime and the gating: a sheet opened before
+            // the resume finished loads once the session is open.
+            .task(id: "\(controller.runtimeID ?? "")|\(controller.sessionTools.isAvailable(.worktrees))") {
+                let worktrees = await controller.loadWorktrees()
+                guard !Task.isCancelled else { return }
+                worktreeRows = WorktreeRows.rows(worktrees)
             }
         }
         #if os(macOS)
