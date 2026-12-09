@@ -578,6 +578,7 @@ struct SidebarView: View {
                 } label: {
                     Label("Branch", systemImage: "arrow.triangle.branch")
                 }
+                .disabled(model.branchesInFlight.contains(session.storedID))
             }
             if !canonical {
                 Button {

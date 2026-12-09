@@ -238,6 +238,37 @@ struct SessionBranchActionTests {
         #expect(window.route == .session(other))
     }
 
+    @Test func aSecondBranchOfTheSameChatWhileOneRunsIsIgnored() async throws {
+        let calls = Calls()
+        let gate = TestReplyGate()
+        calls.setMutateReply(
+            .held(
+                .result([
+                    "session_id": "stored-p", "operation": "branch", "revision": 8,
+                    "branched_session_id": "stored-c", "copied_messages": 4,
+                ]), gate))
+        let (model, server, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+        let window = WindowNavigation()
+
+        let first = Task { await model.branch(request(replacing: false), in: window) }
+        #expect(await gate.reached.wait())
+        let second = await model.branch(request(replacing: false), in: window)
+        gate.open()
+        let firstOutcome = await first.value
+
+        #expect(second == .ignored)
+        #expect(firstOutcome == .listed("stored-c"))
+        #expect(mutations(server).count == 1)
+        // Once it settles, the chat can be branched again.
+        calls.setMutateReply(
+            .result([
+                "session_id": "stored-p", "operation": "branch", "revision": 9,
+                "branched_session_id": "stored-d", "copied_messages": 4,
+            ]))
+        #expect(await model.branch(request(replacing: false), in: window) == .listed("stored-d"))
+    }
+
     @Test func aBusyParentFailsWithTheBusyCopy() async throws {
         let calls = Calls()
         calls.setMutateReply(.error(code: 4001, message: "session_busy", data: ["reason": "session_busy"]))

@@ -1233,6 +1233,11 @@ final class AppModel {
         SessionBranchTree.forkPoint(for: storedID, in: knownSessionRows)
     }
 
+    /// The chats with a branch in flight (branch plus list refresh). A
+    /// second Branch or Retry for one of them is ignored, so a double tap
+    /// doesn't make two server branches (the kit coalesces too).
+    private(set) var branchesInFlight: Set<String> = []
+
     /// Branch a chat: the canonical branch, then a list refresh so the
     /// branch shows nested under its parent. A branch of the window's open
     /// chat replaces it (the route changes; RootView keys the chat view by
@@ -1241,6 +1246,8 @@ final class AppModel {
         guard let connection else {
             return .failed(HermesError.notConnected.errorDescription ?? "Not connected.")
         }
+        guard branchesInFlight.insert(request.sessionID).inserted else { return .ignored }
+        defer { branchesInFlight.remove(request.sessionID) }
         let startRoute = navigation.route
         let result: BranchResult
         do {
@@ -2109,6 +2116,8 @@ enum BranchOutcome: Equatable {
     case opened(String)
     case listed(String)
     case failed(String)
+    /// A branch of the same chat was already running; nothing was sent.
+    case ignored
 }
 
 /// A failed branch, for the Retry / Cancel alert.
