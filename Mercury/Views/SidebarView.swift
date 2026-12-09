@@ -355,8 +355,8 @@ struct SidebarView: View {
                     Text("Only scheduled sessions so far.")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(visibleRecents) { session in
-                    sessionRow(session)
+                ForEach(SessionBranchTree.nestedRows(visibleRecents)) { row in
+                    sessionRow(row)
                 }
             }
         }
@@ -420,9 +420,10 @@ struct SidebarView: View {
                 }
             }
             ForEach(
-                ScheduledSessionFilter.visible(project.previewSessions, hidingScheduled: hideScheduled)
-            ) { session in
-                sessionRow(session)
+                SessionBranchTree.nestedRows(
+                    ScheduledSessionFilter.visible(project.previewSessions, hidingScheduled: hideScheduled))
+            ) { row in
+                sessionRow(row)
             }
             if project.previewSessions.isEmpty, let count = project.sessionCount, count > 0 {
                 Text("\(count) sessions")
@@ -492,7 +493,8 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func sessionRow(_ session: SessionSummary) -> some View {
+    private func sessionRow(_ row: SessionListRow) -> some View {
+        let session = row.summary
         if model.resolvedSidebarTab == .voice {
             Button {
                 model.openVoice(
@@ -501,36 +503,46 @@ struct SidebarView: View {
                         profile: session.profile ?? model.selectedProfile),
                     in: navigation)
             } label: {
-                sessionRowLabel(session, glyph: "mic")
+                sessionRowLabel(row, glyph: "mic")
+                    .padding(.leading, row.isNested ? 16 : 0)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .contextMenu { sessionContextMenu(session) }
         } else {
             NavigationLink(value: AppModel.Route.session(session)) {
-                sessionRowLabel(session, glyph: nil)
+                sessionRowLabel(row, glyph: nil)
+                    .padding(.leading, row.isNested ? 16 : 0)
             }
             .contextMenu { sessionContextMenu(session) }
         }
     }
 
-    private func sessionRowLabel(_ session: SessionSummary, glyph: String?) -> some View {
+    private func sessionRowLabel(_ row: SessionListRow, glyph: String?) -> some View {
         HStack(spacing: 8) {
             if let glyph {
                 Image(systemName: glyph).foregroundStyle(.tint)
             }
-            sessionRowText(session)
+            if row.isNested {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Branch")
+            }
+            sessionRowText(row)
             if glyph != nil { Spacer(minLength: 0) }
         }
     }
 
-    private func sessionRowText(_ session: SessionSummary) -> some View {
+    private func sessionRowText(_ row: SessionListRow) -> some View {
+        let session = row.summary
+        return
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     if session.pinned {
                         Image(systemName: "pin.fill").font(.caption2)
                     }
-                    Text(session.title?.isEmpty == false ? session.title! : "Untitled session")
+                    Text(row.displayTitle)
                         .lineLimit(1)
                 }
                 HStack(spacing: 6) {
