@@ -221,7 +221,7 @@ struct SessionBranchActionTests {
 
         let outcome = await model.branch(request(replacing: true, row: 12), in: window)
 
-        #expect(outcome == .failed(HermesError.sessionBusy.errorDescription!))
+        #expect(outcome == .failed(HermesError.sessionBusy(message: "session_busy").errorDescription!))
         #expect(window.route == nil)
         #expect(model.sessionTools.isAvailable(.branch))
     }
