@@ -90,6 +90,19 @@ public final class TranscriptStore {
     /// (`0.0` on the wire) means cold; nil means unknown.
     public private(set) var cacheWarmUntil: Date?
 
+    /// Settled turns' folded work, by fold id, and the fold each folded item
+    /// belongs to. Recomputed when a turn starts or settles and after a
+    /// hydrate or prepend, never per delta.
+    public private(set) var workFolds: [String: WorkFold] = [:]
+    public private(set) var workFoldByItem: [String: String] = [:]
+    /// Bumped whenever the folds change; the view re-pins its scroll on it.
+    public private(set) var workFoldRevision = 0
+    /// Measured turn starts (`turn_started_at`) and live ends, by turn key.
+    private var turnStarts: [String: Date] = [:]
+    private var turnEnds: [String: Date] = [:]
+    /// The clock live turn ends are read from. Tests pin it.
+    @ObservationIgnored var clock: () -> Date = { Date() }
+
     /// Bumped on every usage write (`applyUsageTick`). A caller that asks
     /// for usage out of band (`session.stats`) captures it before the
     /// request and drops the reply if a live frame landed meanwhile: frames
@@ -353,6 +366,7 @@ public final class TranscriptStore {
         items = hydrated + survivors
         hydratedCount = hydrated.count
         reindexAfterMutation()
+        recomputeWorkFolds()
     }
 
     /// Prepend an older transcript page (scrollback paging).
@@ -368,6 +382,7 @@ public final class TranscriptStore {
         items.insert(contentsOf: older, at: 0)
         hydratedCount += older.count
         reindexAfterMutation()
+        recomputeWorkFolds()
     }
 
     /// Backend-authored notices (Desktop `hydration.ts` NOTICE_DISPLAY_KINDS):
@@ -616,13 +631,20 @@ public final class TranscriptStore {
     /// arrives with no inflight payload, and any surviving live bubble would
     /// otherwise stay marked as streaming forever.
     public func setRunning(_ flag: Bool) {
+        let wasRunning = running
         running = flag
-        if !flag { finishTurn() }
+        if !flag {
+            finishTurn(endedLive: wasRunning)
+        } else if !wasRunning {
+            recomputeWorkFolds()
+        }
     }
 
     /// End-of-turn cleanup shared by `session.info {running: false}` and a
-    /// resume result reporting the session idle.
-    private func finishTurn() {
+    /// resume result reporting the session idle. `endedLive`: a turn was
+    /// running here and just settled; an idle resume ends nothing, so it
+    /// measures nothing.
+    private func finishTurn(endedLive: Bool) {
         // The next turn's text hasn't rendered yet — covers a next turn
         // whose `message.start` is lost along with its deltas (#110).
         turnTextRendered = false
@@ -649,6 +671,8 @@ public final class TranscriptStore {
         pendingSudo = nil
         pendingSecret = nil
         pendingConnection = nil
+        if endedLive, let key = WorkLog.turnKey(in: items) { turnEnds[key] = clock() }
+        recomputeWorkFolds()
     }
 
     // MARK: Local echo
@@ -770,6 +794,7 @@ public final class TranscriptStore {
         guard let echoID = echoID(forAdmission: admission) else { return }
         echoAdmissions[echoID] = nil
         items.removeAll { $0.id == echoID }
+        recomputeWorkFolds()
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other
@@ -795,6 +820,27 @@ public final class TranscriptStore {
         if let usage = tick.usage { sessionUsage = usage }
         cacheWarmUntil = tick.merged(into: cacheWarmUntil)
         usageRevision += 1
+    }
+
+    /// `turn_started_at` from a mid-turn resume: the running turn started
+    /// then, not at its first row on screen.
+    public func seedTurnStart(_ date: Date) {
+        guard let key = WorkLog.turnKey(in: items) else { return }
+        turnStarts[key] = date
+    }
+
+    private func recomputeWorkFolds() {
+        let folds = WorkLog.folds(in: items, running: running, starts: turnStarts, ends: turnEnds)
+        // Keys are item ids, unique in practice; never trap on a duplicate.
+        let byID = Dictionary(folds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard byID != workFolds else { return }
+        workFolds = byID
+        var byItem: [String: String] = [:]
+        for fold in folds {
+            for itemID in fold.itemIDs { byItem[itemID] = fold.id }
+        }
+        workFoldByItem = byItem
+        workFoldRevision += 1
     }
 
     private func applyTodos(_ state: TodoState) {
@@ -827,10 +873,13 @@ public final class TranscriptStore {
     public func apply(_ event: GatewayEvent) {
         switch event.type {
         case GatewayEvent.Kind.messageStart:
+            let starting = !running
             running = true
             turnTextRendered = false
             markQueuedPromptsStarted()
             openBubble()
+            // A turn is live again: whatever it continues unfolds while it runs.
+            if starting { recomputeWorkFolds() }
 
         case GatewayEvent.Kind.messageDelta:
             appendToBubble(text: event.payload["text"]?.stringValue ?? "")

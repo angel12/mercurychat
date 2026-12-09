@@ -518,6 +518,11 @@ final class ChatController: Identifiable {
         // cache state before anything is sent.
         if let usage = handle.snapshotUsage { store.applyUsageTick(usage) }
         store.setRunning(result["running"]?.truthy ?? false)
+        // A mid-turn resume: the running turn's real start (sent by the
+        // tui_gateway sidecar; the canonical authority omits it).
+        if result["running"]?.truthy == true, let started = result["turn_started_at"]?.doubleValue {
+            store.seedTurnStart(Date(timeIntervalSince1970: started))
+        }
         // Blocking prompts raised while the socket was down are never
         // re-sent as request frames: `open_requests` is their only carrier
         // (contract ≥ 7; it takes priority over the old `pending_*`
