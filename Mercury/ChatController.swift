@@ -98,6 +98,13 @@ final class ChatController: Identifiable {
     /// `/new` or `/reset` in a regular chat: the view opens a new session
     /// (the server's slash worker can't fork this socket's session).
     var onNewChatRequested: (() -> Void)?
+    /// The connection's session-tool gating (AppModel hands every chat the
+    /// same instance; a chat made elsewhere keeps its own, never available).
+    @ObservationIgnored var sessionTools = SessionToolSupport()
+    /// The id a branch of this chat names: the canonical runtime id is the
+    /// stored id.
+    var branchSessionID: String? { runtimeID ?? storedID }
+    var branchProfile: String? { effectiveProfile ?? profile }
     /// Bare `/model` or `/reasoning`: the view presents the session settings.
     var settingsRequested = false
     /// A slash command asked to put text in the composer (`/undo`). The view

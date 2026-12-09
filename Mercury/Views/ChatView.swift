@@ -138,6 +138,7 @@ private struct ChatContentView: View {
     /// (desktop parity) and offers the Routines sheet from the toolbar.
     var botContext: ChatView.BotChatContext?
     @State private var routinesShown = false
+    @State private var branchFailure: BranchFailure?
     @State private var settingsShown = false
 
     private var titleOverride: String? { botContext?.displayTitle }
@@ -238,6 +239,16 @@ private struct ChatContentView: View {
         }
         .onChange(of: controller.store.pendingSecret) { _, request in
             if let request { activeSheet = .secret(request) } else if isSecret { activeSheet = nil }
+        }
+        .alert(
+            "Couldn't branch this chat",
+            isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
+            presenting: branchFailure
+        ) { failure in
+            Button("Retry") { startBranch(failure.request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(failure.message)
         }
     }
 
@@ -458,7 +469,35 @@ private struct ChatContentView: View {
     private func itemView(_ item: TranscriptItem) -> some View {
         TranscriptItemView(
             item: item,
-            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } })
+            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } },
+            branch: branchMenu)
+    }
+
+    /// Hidden off the session authority or once the server lacks branching.
+    private var branchMenu: TranscriptItemView.BranchMenu? {
+        guard controller.sessionTools.isAvailable(.branch) else { return nil }
+        let store = controller.store
+        return TranscriptItemView.BranchMenu(
+            disabledReason: { message in
+                if store.running { return "Stop the current turn to branch" }
+                if message.rowID == nil { return "Not saved yet" }
+                return nil
+            },
+            action: { message in
+                guard let sessionID = controller.branchSessionID, let rowID = message.rowID else { return }
+                startBranch(
+                    BranchRequest(
+                        sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
+                        replacesOpenChat: true))
+            })
+    }
+
+    private func startBranch(_ request: BranchRequest) {
+        Task {
+            if case .failed(let message) = await model.branch(request, in: navigation) {
+                branchFailure = BranchFailure(request: request, message: message)
+            }
+        }
     }
 
     private func workFold(for item: TranscriptItem) -> WorkFold? {

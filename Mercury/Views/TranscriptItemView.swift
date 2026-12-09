@@ -7,6 +7,14 @@ struct TranscriptItemView: View {
     let item: TranscriptItem
     /// Called with the message id when the user taps retry on a failed send.
     var onRetryUser: ((String) -> Void)? = nil
+    /// "Branch in new chat" on assistant replies; nil hides it (legacy wire).
+    var branch: BranchMenu? = nil
+
+    struct BranchMenu {
+        /// Why the item is disabled for this reply, or nil when it's enabled.
+        var disabledReason: (AssistantMessage) -> String?
+        var action: (AssistantMessage) -> Void
+    }
 
     var body: some View {
         switch item {
@@ -19,7 +27,7 @@ struct TranscriptItemView: View {
             {
                 EmptyView()
             } else {
-                AssistantBubble(message: message)
+                AssistantBubble(message: message, branch: branch)
             }
         case .tool(let tool):
             ToolRow(tool: tool)
@@ -129,6 +137,7 @@ private struct UserBubble: View {
 
 private struct AssistantBubble: View {
     let message: AssistantMessage
+    var branch: TranscriptItemView.BranchMenu? = nil
     @State private var showThinking = false
 
     var body: some View {
@@ -156,6 +165,40 @@ private struct AssistantBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal)
+        .contextMenu { menu }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        // A context menu takes the long-press from the selectable text on
+        // iOS, so it offers Copy itself.
+        Button {
+            copyToPasteboard(message.text)
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+        }
+        .disabled(message.text.isEmpty)
+        if let branch {
+            let reason = branch.disabledReason(message)
+            Button {
+                branch.action(message)
+            } label: {
+                Label("Branch in new chat", systemImage: "arrow.triangle.branch")
+            }
+            .disabled(reason != nil)
+            if let reason {
+                Text(reason)
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(string, forType: .string)
+        #else
+            UIPasteboard.general.string = string
+        #endif
     }
 
     private var thinkingSection: some View {

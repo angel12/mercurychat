@@ -17,6 +17,7 @@ struct SidebarView: View {
     @State private var renameTarget: SessionSummary?
     @State private var renameText = ""
     @State private var deleteTarget: SessionSummary?
+    @State private var branchFailure: BranchFailure?
     @State private var botSearch = ""
     @State private var showHiddenBots = false
     @State private var newBotShown = false
@@ -82,6 +83,16 @@ struct SidebarView: View {
                 deleteTarget = nil
             }
             Button("Cancel", role: .cancel) { deleteTarget = nil }
+        }
+        .alert(
+            "Couldn't branch this chat",
+            isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
+            presenting: branchFailure
+        ) { failure in
+            Button("Retry") { startBranch(failure.request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(failure.message)
         }
         #if os(iOS)
             .sheet(isPresented: $notificationsShown) { NotificationSettingsView() }
@@ -586,6 +597,17 @@ struct SidebarView: View {
                     session.pinned ? "Unpin" : "Pin",
                     systemImage: session.pinned ? "pin.slash" : "pin")
             }
+            if model.sessionTools.isAvailable(.branch) {
+                Button {
+                    startBranch(
+                        BranchRequest(
+                            sessionID: session.storedID, throughRowID: nil,
+                            profile: session.profile ?? model.selectedProfile,
+                            replacesOpenChat: isOpenHere(session)))
+                } label: {
+                    Label("Branch", systemImage: "arrow.triangle.branch")
+                }
+            }
             if !canonical {
                 Button {
                     Task { await model.archiveSession(session) }
@@ -598,6 +620,20 @@ struct SidebarView: View {
                 deleteTarget = session
             } label: {
                 Label("Delete…", systemImage: "trash")
+            }
+        }
+    }
+
+    /// The row is this window's open chat: its branch opens in its place.
+    private func isOpenHere(_ session: SessionSummary) -> Bool {
+        if case .session(let open)? = navigation.route { return open.storedID == session.storedID }
+        return false
+    }
+
+    private func startBranch(_ request: BranchRequest) {
+        Task {
+            if case .failed(let message) = await model.branch(request, in: navigation) {
+                branchFailure = BranchFailure(request: request, message: message)
             }
         }
     }

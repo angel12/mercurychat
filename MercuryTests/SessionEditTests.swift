@@ -1,3 +1,4 @@
+import ChatCore
 import Foundation
 import MercuryKit
 import Testing
@@ -102,5 +103,147 @@ struct SessionEditTests {
 
         #expect(patches.all.first?["pinned"]?.boolValue == true)
         #expect(model.browseError != nil)
+    }
+}
+
+/// "Branch" on a session row and "Branch in new chat" on a reply: the
+/// canonical branch, the list refresh that nests the new branch, and the
+/// route change only when the open chat was branched.
+@Suite("Branching from the session list", .timeLimit(.minutes(1)))
+@MainActor
+struct SessionBranchActionTests {
+    final class Calls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var mutateReply: TestRPCReply = .result([
+            "session_id": "stored-p", "operation": "branch", "revision": 8,
+            "branched_session_id": "stored-c", "copied_messages": 4,
+        ])
+        func setMutateReply(_ reply: TestRPCReply) { lock.withLock { mutateReply = reply } }
+        func reply(_ method: String) -> TestRPCReply? {
+            switch method {
+            case "session.mutate": return lock.withLock { mutateReply }
+            case "projects.tree": return .result(["projects": .array([])])
+            default: return nil
+            }
+        }
+    }
+
+    private nonisolated static let sessions = #"""
+        {"sessions":[
+          {"id":"stored-p","title":"Parent chat","title_source":"user","updated_at":100,"profile":"work"},
+          {"id":"stored-c","title":"Parent chat #2","title_source":"derived","_branched_from":"stored-p",
+           "parent_session_id":"stored-p","fork_after_row_id":12,"first_branch_message":"Other way",
+           "updated_at":200,"profile":"work"}]}
+        """#
+
+    private func connectedModel(_ calls: Calls) async throws -> (AppModel, HermesTestServer, () -> Void) {
+        let server = try await HermesTestServer.start(rpcReply: { method, _ in calls.reply(method) }) { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/status"):
+                return TestHTTPResponse(200, #"{"auth_required": false}"#)
+            case ("GET", "/api/sessions/stored-p/mutation-snapshot"):
+                return TestHTTPResponse(200, #"{"session_id":"stored-p","exists":true,"runtime_revision":7,"runtime_generation":3}"#)
+            case ("GET", "/api/profiles/sessions"):
+                return TestHTTPResponse(200, Self.sessions)
+            default:
+                return TestHTTPResponse(200, #"{"messages": []}"#)
+            }
+        }
+        server.sessionAuthority = true
+        let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
+        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
+        let model = AppModel(tokenStore: store)
+        await model.connect(endpoint: endpoint, credentials: nil)
+        try #require(
+            await eventually {
+                if case .ready = model.phase { return model.sessionTools.isAvailable(.branch) }
+                return false
+            })
+        return (model, server, {
+            model.disconnect()
+            server.stop()
+            try? store.deleteToken(for: endpoint)
+        })
+    }
+
+    private func mutations(_ server: HermesTestServer) -> [JSONValue] {
+        server.rpcRequests.filter { $0.method == "session.mutate" }.map(\.params)
+    }
+
+    private func request(replacing: Bool, row: Int? = nil) -> BranchRequest {
+        BranchRequest(sessionID: "stored-p", throughRowID: row, profile: "work", replacesOpenChat: replacing)
+    }
+
+    @Test func aRowBranchOfAnUnopenedChatSeedsFencesAndOnlyLists() async throws {
+        let calls = Calls()
+        let (model, server, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+        let window = WindowNavigation()
+
+        let outcome = await model.branch(request(replacing: false), in: window)
+
+        #expect(outcome == .listed("stored-c"))
+        #expect(window.route == nil)
+        let sent = try #require(mutations(server).last)
+        #expect(sent["operation"] == "branch")
+        #expect(sent["payload"] == [:])
+        #expect(sent["expected_revision"] == 7)
+        #expect(sent["expected_generation"] == 3)
+        // session.mutate is _PROFILE_IMPLICIT: the kit stamps the seeded
+        // profile for shared-socket routing and the authority strips it.
+        #expect(sent["profile"] == "work")
+    }
+
+    @Test func branchingTheOpenChatReplacesTheRoute() async throws {
+        let calls = Calls()
+        let (model, server, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+        let window = WindowNavigation()
+
+        let outcome = await model.branch(request(replacing: true, row: 12), in: window)
+
+        #expect(outcome == .opened("stored-c"))
+        guard case .session(let child)? = window.route else {
+            Issue.record("no session route")
+            return
+        }
+        #expect(child.storedID == "stored-c")
+        #expect(child.forkAfterRowID == 12)  // the refreshed list's row
+        #expect(mutations(server).last?["payload"] == ["through_message_id": 12])
+    }
+
+    @Test func aBusyParentFailsWithTheBusyCopy() async throws {
+        let calls = Calls()
+        calls.setMutateReply(.error(code: 4001, message: "session_busy", data: ["reason": "session_busy"]))
+        let (model, _, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+        let window = WindowNavigation()
+
+        let outcome = await model.branch(request(replacing: true, row: 12), in: window)
+
+        #expect(outcome == .failed(HermesError.sessionBusy.errorDescription!))
+        #expect(window.route == nil)
+        #expect(model.sessionTools.isAvailable(.branch))
+    }
+
+    @Test func methodNotFoundHidesBranching() async throws {
+        let calls = Calls()
+        calls.setMutateReply(.error(code: -32601, message: "unknown method", data: ["reason": "unknown_method"]))
+        let (model, _, cleanup) = try await connectedModel(calls)
+        defer { cleanup() }
+
+        _ = await model.branch(request(replacing: false), in: WindowNavigation())
+
+        #expect(!model.sessionTools.isAvailable(.branch))
+    }
+
+    @Test func knownRowsResolveSummaries() async throws {
+        let (model, _, cleanup) = try await connectedModel(Calls())
+        defer { cleanup() }
+        try #require(await eventually { model.knownSessionRows.count == 2 })
+
+        #expect(model.sessionSummary(for: "stored-c", profile: nil)?.firstBranchMessage == "Other way")
+        let unknown = model.sessionSummary(for: "stored-z", profile: "work")
+        #expect(unknown?.storedID == "stored-z" && unknown?.profile == "work")
     }
 }
