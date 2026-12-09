@@ -17,13 +17,29 @@
         private(set) var state: CentralState = .unknown
         var onStateChange: ((CentralState) -> Void)?
         var onDiscover: ((DiscoveredGadget) -> Void)?
-        private var manager: CBCentralManager!
+        /// Made on first need: creating a CBCentralManager asks for Bluetooth
+        /// permission, which users without a gadget should never see.
+        private var cbManager: CBCentralManager?
         private var links: [UUID: CoreBluetoothGadgetLink] = [:]
         private var wantsScan = false
 
         override init() {
             super.init()
-            manager = CBCentralManager(delegate: self, queue: .main)
+            // Already allowed: bringing the radio up asks nothing, so do it now
+            // and the state is known by the time Gadgets opens.
+            if CBManager.authorization == .allowedAlways { activate() }
+        }
+
+        func activate() {
+            guard cbManager == nil else { return }
+            // No "Turn On Bluetooth" alert: the Gadgets list shows its own banner.
+            cbManager = CBCentralManager(
+                delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        }
+
+        private var manager: CBCentralManager {
+            activate()
+            return cbManager!
         }
 
         func startScan() {
@@ -33,9 +49,11 @@
 
         func stopScan() {
             wantsScan = false
-            if manager.isScanning { manager.stopScan() }
+            if let cbManager, cbManager.isScanning { cbManager.stopScan() }
         }
 
+        /// Activates the radio: a link exists only for a gadget being paired or
+        /// already saved, and either way Bluetooth is wanted.
         func link(for id: UUID) -> any GadgetLinking {
             if let link = links[id] { return link }
             let peripheral = manager.retrievePeripherals(withIdentifiers: [id]).first

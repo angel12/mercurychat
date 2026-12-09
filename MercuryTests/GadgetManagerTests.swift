@@ -112,6 +112,23 @@ struct GadgetManagerTests {
         #expect(m.entry(known.id)?.status?.name == "Shelf")
     }
 
+    @Test func emptyStoreDoesNotActivateBluetooth() {
+        #expect(!central.activated)
+    }
+
+    @Test func savedGadgetActivatesBluetoothAtLaunch() throws {
+        let known = KnownGadget(peripheralID: UUID(), deviceID: "hg-9", name: "Shelf")
+        store.save([known])
+        let fresh = FakeCentral()
+        _ = GadgetManager(central: fresh, store: store, sleep: { _ in })
+        #expect(fresh.activated)
+    }
+
+    @Test func activateBluetoothBringsUpTheRadio() {
+        manager.activateBluetooth()
+        #expect(central.activated)
+    }
+
     @Test func forgetRemovesAndDisconnects() async throws {
         let id = try await pairedGadget()
         manager.forget(id)

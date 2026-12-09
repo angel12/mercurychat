@@ -27,6 +27,8 @@
                 .navigationDestination(for: UUID.self) { GadgetDetailView(id: $0) }
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
                 .sheet(isPresented: $addShown) { GadgetSetupView() }
+                // First use asks for Bluetooth permission here, not at launch.
+                .onAppear { gadgets.activateBluetooth() }
             }
         }
 

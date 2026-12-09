@@ -23,6 +23,10 @@ public protocol GadgetCentral: AnyObject {
     var state: CentralState { get }
     var onStateChange: ((CentralState) -> Void)? { get set }
     var onDiscover: ((DiscoveredGadget) -> Void)? { get set }
+    /// Brings up the radio. On iOS the first activation asks for Bluetooth
+    /// permission, so it waits until the user has a gadget or opens Gadgets.
+    /// `startScan` and `link(for:)` activate too. Repeat calls do nothing.
+    func activate()
     func startScan()
     func stopScan()
     /// The same object for the same id on every call.

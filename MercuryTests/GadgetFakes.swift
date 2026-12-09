@@ -39,9 +39,15 @@ final class FakeCentral: GadgetCentral {
     var onStateChange: ((CentralState) -> Void)?
     var onDiscover: ((DiscoveredGadget) -> Void)?
     private(set) var scanning = false
+    /// Whether the radio was brought up (on iOS that asks for Bluetooth permission).
+    private(set) var activated = false
     var links: [UUID: FakeLink] = [:]
 
-    func startScan() { scanning = true }
+    func activate() { activated = true }
+    func startScan() {
+        activated = true
+        scanning = true
+    }
     func stopScan() { scanning = false }
 
     func link(for id: UUID) -> any GadgetLinking {

@@ -42,8 +42,15 @@ final class GadgetManager {
         gadgets = store.load().map { Entry(known: $0) }
         central.onStateChange = { [weak self] in self?.centralState = $0 }
         central.onDiscover = { [weak self] found in self?.noteDiscovered(found) }
+        // Bluetooth comes up at launch only for someone who already has a
+        // gadget; everyone else is asked when they open Gadgets.
+        if !gadgets.isEmpty { central.activate() }
         for entry in gadgets { observe(central.link(for: entry.id)) }
     }
+
+    /// Brings up Bluetooth (and, the first time on iOS, asks for permission)
+    /// so `centralState` reflects the radio. Called when Gadgets opens.
+    func activateBluetooth() { central.activate() }
 
     func entry(_ id: UUID) -> Entry? { gadgets.first { $0.id == id } }
 

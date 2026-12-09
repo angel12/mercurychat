@@ -13,7 +13,8 @@ struct MercuryApp: App {
     #endif
     #if os(iOS)
         /// Hermes Gadgets over Bluetooth. Made at launch so Plan 3's state
-        /// restoration finds its central.
+        /// restoration finds its central; Bluetooth itself (and its permission
+        /// prompt) comes up only once there is a gadget or Gadgets opens.
         @State private var gadgets = GadgetManager(central: CoreBluetoothGadgetCentral(), store: GadgetStore())
     #endif
     @Environment(\.scenePhase) private var scenePhase
