@@ -371,6 +371,7 @@ struct CheckpointDiffView: View {
 
                 if let error {
                     Text(error).font(.caption).foregroundStyle(.red)
+                    Button("Retry") { Task { await loadDiff() } }
                 }
                 if let diff {
                     if diff.isEmpty {
@@ -405,16 +406,19 @@ struct CheckpointDiffView: View {
         } message: {
             Text("Changes Hermes made after it are undone, and this chat's latest turn may be removed. Files you edited yourself are kept.")
         }
-        .task {
-            do {
-                let loaded = try await controller.loadCheckpointDiff(checkpoint.id)
-                guard !Task.isCancelled else { return }
-                diff = loaded
-            } catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.error = error.localizedDescription
-            }
+        .task { await loadDiff() }
+    }
+
+    private func loadDiff() async {
+        do {
+            let loaded = try await controller.loadCheckpointDiff(checkpoint.id)
+            guard !Task.isCancelled else { return }
+            diff = loaded
+            error = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = error.localizedDescription
         }
     }
 
@@ -467,11 +471,15 @@ struct CheckpointDiffView: View {
     private func performRestore() {
         busy = true
         restoreError = nil
+        restore = nil
         Task {
             defer { busy = false }
             do {
                 restore = try await controller.restoreCheckpoint(checkpoint.id)
                 onRestored()
+                diff = nil
+                error = nil
+                await loadDiff()
             } catch {
                 restoreError = error.localizedDescription
             }
