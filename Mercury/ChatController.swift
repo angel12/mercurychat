@@ -79,6 +79,9 @@ final class ChatController: Identifiable {
         return runtimeID == nil ? "Opening session…" : "Loading history…"
     }
     private var openingGeneration: Int?
+    /// Sends parked while the session opens: resumed when a runtime is
+    /// adopted, when the open ends either way, or when the chat is discarded.
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var canLoadOlder = false {
         didSet { store.setHasOlderHistory(canLoadOlder) }
     }
@@ -220,6 +223,21 @@ final class ChatController: Identifiable {
     func invalidate() {
         isInvalidated = true
         beginGeneration += 1
+        releaseOpenWaiters()
+    }
+
+    /// Wake every send parked behind the open; each re-checks `runtimeID`.
+    private func releaseOpenWaiters() {
+        let waiters = openWaiters
+        openWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Parks the caller until the open in flight adopts a runtime or ends.
+    /// Returns at once when no open is running.
+    private func waitForOpen() async {
+        guard runtimeID == nil, openingGeneration != nil, !isInvalidated else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
     }
 
     func begin(_ mode: Mode) async {
@@ -247,6 +265,7 @@ final class ChatController: Identifiable {
             if generation == beginGeneration {
                 isLoading = false
                 openingGeneration = nil
+                releaseOpenWaiters()
             }
         }
         // Learn the epoch this session's seqs are stamped under (#93). The
@@ -504,6 +523,7 @@ final class ChatController: Identifiable {
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
+        releaseOpenWaiters()
         if handle.desktopContract != nil {
             // session.info payloads flow through the store; seed the header
             // chips from the handle for the first paint.
@@ -1018,6 +1038,10 @@ final class ChatController: Identifiable {
     }
 
     private func performDispatch(text: String, echoID: String) async {
+        // Sent while the chat is still opening (Send only checks for text):
+        // hold the echo at "sending" until the open settles, rather than
+        // failing it with nothing sent.
+        if runtimeID == nil { await waitForOpen() }
         guard let runtimeID else {
             store.setUserMessageState(id: echoID, .failed)
             return
