@@ -142,6 +142,9 @@ final class ChatController: Identifiable {
     /// Opaque cursor for the next older page (v1 gateway, latest-order pages);
     /// nil from older servers, which keeps the offset path.
     private var olderCursor: String?
+    /// Bumped when the server rewrites this session's history (a rewind
+    /// reload): a page fetched before then is stale and must not land.
+    private var historyGeneration = 0
     private static let pageSize = 100
 
     /// Profile the current session was actually resumed under
@@ -494,29 +497,42 @@ final class ChatController: Identifiable {
         }
     }
 
-    /// Refetch the newest page and hydrate from it, dropping older pages
-    /// already scrolled in: the server rewrote this session's history.
+    /// Refetch the newest page after the server rewound this session's
+    /// history (checkpoint restore), replacing the transcript: hydrated
+    /// rows, older pages already scrolled in, and live rows alike. Runs even
+    /// while an older-page fetch is in flight; bumping `historyGeneration`
+    /// discards that page when it lands.
     private func reloadHistory() async {
         historyError = nil
-        await loadFirstPage()
+        historyGeneration += 1
+        await loadFirstPage(replacingLive: true)
     }
 
     /// Fetch the newest transcript page and hydrate the store from it.
     /// `hydrate` replaces the whole hydrated prefix, so older pages already
     /// prepended go too; paging restarts from this page. A failure resets
-    /// paging so a retry hydrates from the top.
-    private func loadFirstPage() async {
-        guard let storedID, !isLoading else { return }
+    /// paging so a retry hydrates from the top. `replacingLive` is the
+    /// rewind reload: it also drops live rows and doesn't wait its turn
+    /// behind `isLoading`.
+    private func loadFirstPage(replacingLive: Bool = false) async {
+        guard let storedID, replacingLive || !isLoading else { return }
         let generation = beginGeneration
+        let history = historyGeneration
+        // An open in flight owns `isLoading` (and its progress row).
+        let ownsLoading = openingGeneration != beginGeneration
         isLoading = true
-        defer { if generation == beginGeneration { isLoading = false } }
+        defer {
+            if ownsLoading, generation == beginGeneration, history == historyGeneration {
+                isLoading = false
+            }
+        }
         let page = await Self.fetchPage(
             connection, storedID: storedID, offset: 0,
             profile: effectiveProfile ?? profile)
-        guard generation == beginGeneration else { return }
+        guard generation == beginGeneration, history == historyGeneration else { return }
         switch page {
         case .success(let page):
-            store.hydrate(page.messages)
+            store.hydrate(page.messages, replacingLive: replacingLive)
             loadedOffset = page.messages.count
             olderCursor = page.nextCursor
             canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
@@ -1476,12 +1492,14 @@ final class ChatController: Identifiable {
         // session — while it is in flight, and the late page belongs to the
         // session it was fetched for, not to the one now on screen.
         let generation = beginGeneration
+        let history = historyGeneration
         isLoading = true
-        defer { if generation == beginGeneration { isLoading = false } }
+        defer { if generation == beginGeneration, history == historyGeneration { isLoading = false } }
         let result = await Self.fetchPage(
             connection, storedID: storedID, offset: olderCursor == nil ? loadedOffset : 0,
             beforeCursor: olderCursor, profile: effectiveProfile ?? profile)
-        guard generation == beginGeneration, storedID == self.storedID else { return }
+        guard generation == beginGeneration, history == historyGeneration, storedID == self.storedID
+        else { return }
         switch result {
         case .success(let page):
             store.prependOlder(page.messages)

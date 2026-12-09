@@ -18,22 +18,50 @@ struct AuthorityChatTests {
         private var historyFetches = 0
 
         /// The REST transcript page (`/api/sessions/<id>/messages`) served from now on.
-        func setHistory(_ rows: [JSONValue]) {
-            let body: JSONValue = [
-                "messages": .array(rows),
-                "pagination": ["limit": 100, "offset": 0, "returned": .number(Double(rows.count))],
-            ]
-            let text = String(decoding: (try? JSONEncoder().encode(body)) ?? Data(), as: UTF8.self)
+        func setHistory(_ rows: [JSONValue], hasMore: Bool = false) {
+            let text = Self.page(rows, hasMore: hasMore)
             lock.withLock { history = text }
         }
 
-        var historyFetchCount: Int { lock.withLock { historyFetches } }
+        /// Hold every older-page request (one with `offset=` or a cursor)
+        /// until `olderGate` is signalled, then answer with `rows`.
+        func holdOlderPages(answering rows: [JSONValue]) {
+            let text = Self.page(rows, hasMore: false)
+            lock.withLock { olderPage = text }
+        }
 
-        func historyPage() -> String {
-            lock.withLock {
+        let olderGate = DispatchSemaphore(value: 0)
+        private var olderPage: String?
+        private var olderRequests = 0
+
+        var historyFetchCount: Int { lock.withLock { historyFetches } }
+        var olderRequestCount: Int { lock.withLock { olderRequests } }
+
+        func historyPage(query: String) -> String {
+            let isOlder = query.contains("offset=") || query.contains("cursor")
+            let older: String? = lock.withLock {
+                guard isOlder, let olderPage else { return nil }
+                olderRequests += 1
+                return olderPage
+            }
+            if let older {
+                olderGate.wait()
+                return older
+            }
+            return lock.withLock {
                 historyFetches += 1
                 return history
             }
+        }
+
+        private static func page(_ rows: [JSONValue], hasMore: Bool) -> String {
+            let body: JSONValue = [
+                "messages": .array(rows),
+                "pagination": [
+                    "limit": 100, "offset": 0, "returned": .number(Double(rows.count)), "has_more": .bool(hasMore),
+                ],
+            ]
+            return String(decoding: (try? JSONEncoder().encode(body)) ?? Data(), as: UTF8.self)
         }
 
         func set(_ method: String, _ reply: TestRPCReply) {
@@ -62,7 +90,7 @@ struct AuthorityChatTests {
             request.path == "/api/status"
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
                 : request.path.hasPrefix("/api/sessions/local-abc/messages")
-                    ? TestHTTPResponse(200, script.historyPage())
+                    ? TestHTTPResponse(200, script.historyPage(query: request.query))
                     : TestHTTPResponse(200, #"{"messages": []}"#)
         }
         server.sessionAuthority = true
@@ -95,6 +123,13 @@ struct AuthorityChatTests {
     private func users(_ chat: ChatController) -> [UserMessage] {
         chat.store.items.compactMap { item in
             if case .user(let message) = item { return message }
+            return nil
+        }
+    }
+
+    private func assistantTexts(_ chat: ChatController) -> [String] {
+        chat.store.items.compactMap { item in
+            if case .assistant(let message) = item { return message.text }
             return nil
         }
     }
@@ -429,6 +464,78 @@ struct AuthorityChatTests {
             if case .assistant(let message) = item { return message.text == "second reply" }
             return false
         })
+    }
+
+    /// The usual restore: the turn being rewound streamed live in this chat,
+    /// so its rows were never hydrated. They go once the page is refetched.
+    @Test func restoreRemovesATurnThatStreamedLive() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 1, "role": "user", "content": "first ask"],
+            ["id": 2, "role": "assistant", "content": "first reply"],
+        ]
+        script.setHistory(firstTurn)
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+
+        await chat.submit("second ask")
+        server.pushEvent(
+            "message.start", sessionID: "local-abc",
+            payload: ["execution_generation": 2, "turn_id": "t2", "admission_id": "a1"])
+        server.pushEvent("message.delta", sessionID: "local-abc", payload: ["text": "second reply"])
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc",
+            payload: ["admission_id": "a1", "text": "second reply", "status": "complete"])
+        server.pushEvent(
+            "session.info", sessionID: "local-abc",
+            payload: ["revision": 4, "execution_generation": 2, "running": false, "pending": []])
+        #expect(await eventually { !chat.store.running && assistantTexts(chat).contains("second reply") })
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2, "restored_files": ["a.txt"]]))
+        _ = try await chat.restoreCheckpoint("h1")
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(assistantTexts(chat) == ["first reply"])
+    }
+
+    /// A rewind lands while an older page is loading: the reload doesn't wait
+    /// or skip, and the stale older page is dropped when it arrives.
+    @Test func aRewindReloadSupersedesAnOlderPageInFlight() async throws {
+        let script = Script()
+        let firstTurn: [JSONValue] = [
+            ["id": 11, "role": "user", "content": "first ask"],
+            ["id": 12, "role": "assistant", "content": "first reply"],
+        ]
+        let secondTurn: [JSONValue] = [
+            ["id": 13, "role": "user", "content": "second ask"],
+            ["id": 14, "role": "assistant", "content": "second reply"],
+        ]
+        script.setHistory(firstTurn + secondTurn, hasMore: true)
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
+        await chat.retryHistory()
+        #expect(chat.canLoadOlder)
+
+        script.holdOlderPages(answering: [["id": 5, "role": "user", "content": "stale older"]])
+        defer { script.olderGate.signal() }  // never strand the server thread
+        let older = Task { await chat.loadOlderMessages() }
+        #expect(await eventually { script.olderRequestCount == 1 })
+        #expect(chat.isLoading)
+
+        script.set("rollback.restore", .result(["success": true, "history_removed": 2]))
+        script.setHistory(firstTurn)
+        _ = try await chat.restoreCheckpoint("h1")
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.canLoadOlder)
+
+        script.olderGate.signal()
+        await older.value
+        #expect(users(chat).map(\.text) == ["first ask"])
+        #expect(!chat.isLoading)
     }
 
     @Test func restoreFailureSurfacesTheMessage() async throws {
