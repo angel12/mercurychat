@@ -94,6 +94,12 @@ struct SessionSettingsView: View {
                     }
                 }
 
+                if controller.sessionTools.isAvailable(.checkpoints) {
+                    Section {
+                        NavigationLink("Checkpoints") { CheckpointsView(controller: controller) }
+                    }
+                }
+
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)

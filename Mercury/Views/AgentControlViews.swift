@@ -260,3 +260,246 @@ struct SubagentDetailView: View {
         }
     }
 }
+
+/// Hermes checkpoints (`rollback.list`) for this chat's working folder.
+struct CheckpointsView: View {
+    let controller: ChatController
+
+    @State private var list: CheckpointList?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            if let error {
+                Section {
+                    Text(error).foregroundStyle(.red)
+                    Button("Retry") { Task { await load() } }
+                }
+            }
+            if let list, list.enabled {
+                let rows = CheckpointRows.rows(list)
+                if !rows.isEmpty {
+                    Section {
+                        ForEach(rows) { row in
+                            NavigationLink {
+                                CheckpointDiffView(
+                                    controller: controller, checkpoint: row,
+                                    onRestored: { Task { await load() } })
+                            } label: { rowLabel(row) }
+                        }
+                    } footer: {
+                        Text("Checkpoints cover this chat's working folder, including changes from other chats in it.")
+                    }
+                }
+            }
+        }
+        .overlay {
+            if list == nil, error == nil {
+                ProgressView()
+            } else if let list, !list.enabled {
+                ContentUnavailableView(
+                    "Checkpoints are off", systemImage: "clock.arrow.circlepath",
+                    description: Text("Turn them on with checkpoints.enabled in Hermes's config.yaml."))
+            } else if let list, list.checkpoints.isEmpty {
+                ContentUnavailableView(
+                    "No checkpoints yet", systemImage: "clock.arrow.circlepath",
+                    description: Text("Hermes takes one before it changes files."))
+            }
+        }
+        .navigationTitle("Checkpoints")
+        #if !os(macOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    private func rowLabel(_ row: CheckpointRow) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(row.title).lineLimit(2)
+            checkpointMeta(row)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func load() async {
+        do {
+            let loaded = try await controller.loadCheckpoints()
+            guard !Task.isCancelled else { return }
+            list = loaded
+            error = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private func checkpointMeta(_ row: CheckpointRow) -> Text {
+    let hash = Text(row.shortHash).font(.caption.monospaced())
+    if let timestamp = row.timestamp {
+        return Text("\(hash) · \(Text(timestamp, style: .relative)) ago")
+    }
+    return hash
+}
+
+/// One checkpoint: what changed since it, and a confirmed restore.
+struct CheckpointDiffView: View {
+    let controller: ChatController
+    let checkpoint: CheckpointRow
+    let onRestored: () -> Void
+
+    @State private var diff: CheckpointDiff?
+    @State private var error: String?
+    @State private var confirmRestore = false
+    @State private var busy = false
+    @State private var restore: CheckpointRestore?
+    @State private var restoreError: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(checkpoint.title).font(.headline)
+                    checkpointMeta(checkpoint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let error {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+                if let diff {
+                    if diff.isEmpty {
+                        Text("No changes since this checkpoint.").foregroundStyle(.secondary)
+                    } else {
+                        if !diff.stat.isEmpty {
+                            Text(diff.stat).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        DiffLinesView(text: diff.diff)
+                        if diff.mayBeTruncated {
+                            Text("The server shortens long diffs; this one may be cut off.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } else if error == nil {
+                    ProgressView()
+                }
+
+                restoreControls
+                restoreResult
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .navigationTitle("Checkpoint")
+        #if !os(macOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .confirmationDialog("Restore files to this checkpoint?", isPresented: $confirmRestore) {
+            Button("Restore", role: .destructive) { performRestore() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Changes Hermes made after it are undone, and this chat's latest turn may be removed. Files you edited yourself are kept.")
+        }
+        .task {
+            do {
+                let loaded = try await controller.loadCheckpointDiff(checkpoint.id)
+                guard !Task.isCancelled else { return }
+                diff = loaded
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private var restoreControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button("Restore…", role: .destructive) { confirmRestore = true }
+                .disabled(busy || controller.store.running)
+            if controller.store.running {
+                Text("Stop the current turn to restore.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let restoreError {
+                Text(restoreError).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder private var restoreResult: some View {
+        if let restore {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Self.restoredSummary(restore.restoredFiles.count)).font(.subheadline.bold())
+                if !restore.skippedUserEdits.isEmpty {
+                    Text("Kept your edits to: \(restore.skippedUserEdits.joined(separator: ", "))")
+                }
+                if !restore.skippedOversize.isEmpty {
+                    Text("Skipped large files: \(restore.skippedOversize.joined(separator: ", "))")
+                }
+                if !restore.failedDeletes.isEmpty {
+                    Text("Couldn't delete: \(restore.failedDeletes.joined(separator: ", "))")
+                }
+                if restore.historyRemoved > 0 {
+                    Text(
+                        restore.historyRemoved == 1
+                            ? "Removed 1 message from this chat."
+                            : "Removed \(restore.historyRemoved) messages from this chat.")
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    private static func restoredSummary(_ count: Int) -> String {
+        switch count {
+        case 0: "No files needed restoring."
+        case 1: "Restored 1 file."
+        default: "Restored \(count) files."
+        }
+    }
+
+    private func performRestore() {
+        busy = true
+        restoreError = nil
+        Task {
+            defer { busy = false }
+            do {
+                restore = try await controller.restoreCheckpoint(checkpoint.id)
+                onRestored()
+            } catch {
+                restoreError = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// A unified diff, one line per row, tinted by add/remove.
+private struct DiffLinesView: View {
+    let text: String
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(line.isEmpty ? " " : line)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(line.hasPrefix("@@") ? .secondary : .primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tint(line))
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func tint(_ line: String) -> Color {
+        if line.hasPrefix("+"), !line.hasPrefix("+++") { return .green.opacity(0.12) }
+        if line.hasPrefix("-"), !line.hasPrefix("---") { return .red.opacity(0.12) }
+        return .clear
+    }
+}
