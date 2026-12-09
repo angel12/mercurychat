@@ -47,6 +47,8 @@ struct ConsoleTests {
     @Test func rejectsBadLines() {
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand(raw: "status\nfactory-reset") }
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\rb") }
+        #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand(raw: "status\r\nfactory-reset") }
+        #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\r\nb") }
         #expect(throws: ConsoleError.lineTooLong) { try ConsoleCommand(raw: String(repeating: "x", count: 257)) }
         #expect(throws: ConsoleError.lineTooLong) { try ConsoleCommand(raw: "") }
         // 128 two-byte characters = 256 bytes is allowed; one more is not.

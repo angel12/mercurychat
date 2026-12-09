@@ -62,7 +62,8 @@ public struct ConsoleCommand: Equatable, Sendable {
     public let line: String
 
     public init(raw line: String) throws {
-        if line.contains(where: { $0 == "\n" || $0 == "\r" }) { throw ConsoleError.containsNewline }
+        // Byte level: "\r\n" is one Character, so Character checks miss it.
+        if line.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) { throw ConsoleError.containsNewline }
         let count = line.utf8.count
         guard count > 0, count <= Self.maxBytes else { throw ConsoleError.lineTooLong }
         self.line = line
