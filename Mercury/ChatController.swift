@@ -958,6 +958,11 @@ final class ChatController: Identifiable {
             flushPendingDeltas()
             store.apply(event)
         }
+        if SessionRewind.removedRows(in: event) != nil {
+            // Another viewer's checkpoint restore or /undo removed rows: a
+            // restore made here refetches too, and the newer reload wins.
+            Task { await reloadHistory() }
+        }
         // A session.title event may also rename; keep the stored id fresh
         // if the server re-anchors it.
         if event.type == GatewayEvent.Kind.sessionInfo,
