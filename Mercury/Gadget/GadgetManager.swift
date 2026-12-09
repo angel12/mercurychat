@@ -1,0 +1,165 @@
+import Foundation
+import GadgetCore
+import Observation
+
+/// Hermes Gadgets this phone talks to over Bluetooth: scanning, pairing, the
+/// console, and (Task 6) provisioning. Platform-free: the radio is behind
+/// `GadgetCentral`, so this compiles and tests on macOS.
+@MainActor
+@Observable
+final class GadgetManager {
+    enum Connection: Equatable {
+        case disconnected, connecting, connected
+        /// The gadget no longer accepts this phone's bond: forget it in iOS
+        /// Settings › Bluetooth and pair again.
+        case needsRepair
+        case failed(String)
+    }
+
+    struct Entry: Identifiable, Equatable {
+        var known: KnownGadget
+        var connection: Connection = .disconnected
+        var status: GadgetStatus?
+        var id: UUID { known.peripheralID }
+    }
+
+    private(set) var centralState: CentralState
+    private(set) var discovered: [DiscoveredGadget] = []
+    private(set) var gadgets: [Entry]
+
+    private let central: any GadgetCentral
+    private let store: GadgetStore
+    let sleep: @Sendable (Duration) async throws -> Void
+
+    init(
+        central: any GadgetCentral, store: GadgetStore,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
+        self.central = central
+        self.store = store
+        self.sleep = sleep
+        centralState = central.state
+        gadgets = store.load().map { Entry(known: $0) }
+        central.onStateChange = { [weak self] in self?.centralState = $0 }
+        central.onDiscover = { [weak self] found in self?.noteDiscovered(found) }
+        for entry in gadgets { observe(central.link(for: entry.id)) }
+    }
+
+    func entry(_ id: UUID) -> Entry? { gadgets.first { $0.id == id } }
+
+    // MARK: Scanning
+
+    func startScanning() {
+        discovered = []
+        central.startScan()
+    }
+
+    func stopScanning() { central.stopScan() }
+
+    private func noteDiscovered(_ found: DiscoveredGadget) {
+        if let i = discovered.firstIndex(where: { $0.id == found.id }) {
+            discovered[i] = found
+        } else {
+            discovered.append(found)
+        }
+    }
+
+    // MARK: Pairing and connection
+
+    /// Connects to a gadget found by scanning. The first console write triggers
+    /// iOS's passkey sheet; on success the gadget is remembered.
+    func pair(_ found: DiscoveredGadget) async throws -> UUID {
+        stopScanning()
+        let link = central.link(for: found.id)
+        observe(link)
+        try await link.connect()
+        let status: GadgetStatus
+        do {
+            status = try await link.send(.status).decode(GadgetStatus.self, tag: "status")
+        } catch {
+            link.disconnect()
+            throw error
+        }
+        let known = KnownGadget(
+            peripheralID: found.id, deviceID: status.deviceID, name: status.name.isEmpty ? found.name : status.name)
+        // A re-paired gadget comes back under a new peripheral id: replace it.
+        gadgets.removeAll { $0.known.deviceID == status.deviceID || $0.id == found.id }
+        gadgets.append(Entry(known: known, connection: .connected, status: status))
+        persist()
+        return found.id
+    }
+
+    func connect(_ id: UUID) async {
+        guard entry(id) != nil else { return }
+        update(id) { $0.connection = .connecting }
+        let link = central.link(for: id)
+        do {
+            try await link.connect()
+            update(id) { $0.connection = .connected }
+            try await refreshStatus(id)
+        } catch let error as ConsoleError {
+            mark(id, error)
+        } catch {
+            update(id) { $0.connection = .failed(error.localizedDescription) }
+        }
+    }
+
+    func forget(_ id: UUID) {
+        central.link(for: id).disconnect()
+        gadgets.removeAll { $0.id == id }
+        persist()
+    }
+
+    // MARK: Console
+
+    /// Sends one line, retrying once when the gadget says it's busy.
+    func send(_ command: ConsoleCommand, to id: UUID) async throws -> ConsoleReply {
+        let link = central.link(for: id)
+        do {
+            let reply = try await link.send(command)
+            guard reply.isBusy else { return reply }
+            return try await link.send(command)
+        } catch let error as ConsoleError {
+            mark(id, error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    func refreshStatus(_ id: UUID) async throws -> GadgetStatus {
+        let status = try await send(.status, to: id).decode(GadgetStatus.self, tag: "status")
+        update(id) {
+            $0.status = status
+            $0.connection = .connected
+            if !status.name.isEmpty { $0.known.name = status.name }
+        }
+        persist()
+        return status
+    }
+
+    // MARK: Helpers
+
+    private func observe(_ link: any GadgetLinking) {
+        let id = link.id
+        link.onDisconnect = { [weak self] error in
+            guard let self else { return }
+            if error == .authenticationRequired { self.mark(id, .authenticationRequired) }
+            else { self.update(id) { $0.connection = .disconnected } }
+        }
+    }
+
+    private func mark(_ id: UUID, _ error: ConsoleError) {
+        switch error {
+        case .authenticationRequired: update(id) { $0.connection = .needsRepair }
+        case .disconnected, .notConnected: update(id) { $0.connection = .disconnected }
+        default: break  // a failed command leaves the link as it was
+        }
+    }
+
+    private func update(_ id: UUID, _ change: (inout Entry) -> Void) {
+        guard let i = gadgets.firstIndex(where: { $0.id == id }) else { return }
+        change(&gadgets[i])
+    }
+
+    private func persist() { store.save(gadgets.map(\.known)) }
+}
