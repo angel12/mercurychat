@@ -35,13 +35,17 @@ struct SidebarView: View {
         NavigationStack(path: $path) {
             rootPage
                 .navigationDestination(for: Page.self) { page in
-                    Group {
+                    // The row menus' prompts present from the pushed page:
+                    // on iPhone the collapsed split view nests this stack in
+                    // the sidebar column, and a prompt hung on the stack
+                    // itself never shows over a pushed page.
+                    sessionRowPrompts(Group {
                         switch page {
                         case .sessions: sessionsPage
                         case .workspaces: workspacesPage
                         case .inbox: InboxView()
                         }
-                    }
+                    })
                     #if os(macOS)
                         // macOS 26: the system back button of a stack in a
                         // split view's sidebar column sets the pushed page's
@@ -60,39 +64,6 @@ struct SidebarView: View {
                         }
                     #endif
                 }
-        }
-        .alert("Rename Session", isPresented: renameAlertShown) {
-            TextField("Title", text: $renameText)
-            Button("Rename") {
-                if let target = renameTarget {
-                    Task { await model.renameSession(target, to: renameText) }
-                }
-                renameTarget = nil
-            }
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-        }
-        .confirmationDialog(
-            "Delete \"\(deleteTarget?.title ?? "this session")\"? This removes its transcript from the server.",
-            isPresented: deleteDialogShown,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Session", role: .destructive) {
-                if let target = deleteTarget {
-                    Task { await model.deleteSession(target) }
-                }
-                deleteTarget = nil
-            }
-            Button("Cancel", role: .cancel) { deleteTarget = nil }
-        }
-        .alert(
-            "Couldn't branch this chat",
-            isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
-            presenting: branchFailure
-        ) { failure in
-            Button("Retry") { startBranch(failure.request) }
-            Button("Cancel", role: .cancel) {}
-        } message: { failure in
-            Text(failure.message)
         }
         #if os(iOS)
             .sheet(isPresented: $notificationsShown) { NotificationSettingsView() }
@@ -628,6 +599,45 @@ struct SidebarView: View {
     private func isOpenHere(_ session: SessionSummary) -> Bool {
         if case .session(let open)? = navigation.route { return open.storedID == session.storedID }
         return false
+    }
+
+    /// Rename, delete and branch-failure prompts for the session rows'
+    /// context menus.
+    private func sessionRowPrompts(_ content: some View) -> some View {
+        content
+            .alert("Rename Session", isPresented: renameAlertShown) {
+                TextField("Title", text: $renameText)
+                Button("Rename") {
+                    if let target = renameTarget {
+                        Task { await model.renameSession(target, to: renameText) }
+                    }
+                    renameTarget = nil
+                }
+                Button("Cancel", role: .cancel) { renameTarget = nil }
+            }
+            .confirmationDialog(
+                "Delete \"\(deleteTarget?.title ?? "this session")\"? This removes its transcript from the server.",
+                isPresented: deleteDialogShown,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Session", role: .destructive) {
+                    if let target = deleteTarget {
+                        Task { await model.deleteSession(target) }
+                    }
+                    deleteTarget = nil
+                }
+                Button("Cancel", role: .cancel) { deleteTarget = nil }
+            }
+            .alert(
+                "Couldn't branch this chat",
+                isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
+                presenting: branchFailure
+            ) { failure in
+                Button("Retry") { startBranch(failure.request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { failure in
+                Text(failure.message)
+            }
     }
 
     private func startBranch(_ request: BranchRequest) {
