@@ -24,12 +24,29 @@ final class PushCoordinator {
     static let keychainService = "com.mercury.push"
     private static let logger = Logger(subsystem: "Mercury", category: "Push")
 
+    /// The APNs environment this build's device tokens belong to. It follows the build's signing,
+    /// not Debug vs Release: a Release build installed from Xcode is signed with
+    /// `aps-environment = development` and gets sandbox tokens, which APNs production rejects
+    /// (BadDeviceToken), and the relay then drops the device.
     static var currentEnvironment: PushEnvironment {
-        #if DEBUG
-            .sandbox
-        #else
-            .production
-        #endif
+        let bundle = Bundle.main
+        let url = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
+            ?? bundle.bundleURL.appending(path: "Contents/embedded.provisionprofile")
+        return environment(provisioningProfile: try? Data(contentsOf: url))
+    }
+
+    /// Reads the `aps-environment` entitlement from an embedded provisioning profile. No profile
+    /// (App Store and TestFlight installs) or an unreadable one means production.
+    nonisolated static func environment(provisioningProfile data: Data?) -> PushEnvironment {
+        guard let data,
+            let start = data.range(of: Data("<?xml".utf8)),
+            let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+            let plist = try? PropertyListSerialization.propertyList(
+                from: data[start.lowerBound..<end.upperBound], format: nil) as? [String: Any],
+            let entitlements = plist["Entitlements"] as? [String: Any]
+        else { return .production }
+        let value = entitlements["aps-environment"] ?? entitlements["com.apple.developer.aps-environment"]
+        return value as? String == "development" ? .sandbox : .production
     }
 
     private let pairing: PushPairing
