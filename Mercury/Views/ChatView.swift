@@ -140,6 +140,8 @@ private struct ChatContentView: View {
     @State private var routinesShown = false
     @State private var branchFailure: BranchFailure?
     @State private var settingsShown = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isOnScreen = false
 
     private var titleOverride: String? { botContext?.displayTitle }
     @State private var composerText = ""
@@ -159,47 +161,19 @@ private struct ChatContentView: View {
     /// "Expand work logs" (Settings): folds the reader never touched start open.
     @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
-    /// The queue panel or a prompt card is above the composer: the todo
-    /// panel stays on one line beside them.
+    /// The status card (background tasks, queue) or a prompt card is above
+    /// the composer: the todo panel stays on one line beside them.
     private var sharesComposerSpace: Bool {
         let store = controller.store
-        return store.queueHeld
-            || store.visibleQueue.contains { $0.status == .queued || $0.status == .unknown }
+        return QueuePanel.isShown(store) || !controller.status.groups.isEmpty
             || store.pendingApproval != nil || store.pendingConnection != nil
     }
 
+    // `body` is split in two: one modifier chain this long made the iOS
+    // type checker give up ("unable to type-check this expression in
+    // reasonable time").
     var body: some View {
-        VStack(spacing: 0) {
-            transcript
-                .environment(\.branchAction, branchAction)
-                .environment(\.openForkParent, openForkParent)
-            promptCards
-            QueuePanel(controller: controller)
-            TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
-            ComposerView(
-                controller: controller, text: $composerText, attachments: attachments)
-        }
-        .overlay { dropTarget }
-        .onChange(of: composerText) { _, text in
-            controller.hasUnsentDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        // Slash commands that need the view: bare /model or /reasoning open
-        // the settings, /undo hands back a draft, /new opens a fresh chat.
-        .onChange(of: controller.settingsRequested) { _, requested in
-            guard requested else { return }
-            controller.settingsRequested = false
-            settingsShown = true
-        }
-        .onChange(of: controller.composerPrefill) { _, prefill in
-            guard let prefill else { return }
-            controller.composerPrefill = nil
-            composerText = prefill
-        }
-        .onAppear {
-            controller.onNewChatRequested = { [model, navigation] in
-                model.requestNewSession(in: navigation)
-            }
-        }
+        chatSurface
         .sheet(isPresented: $settingsShown) {
             SessionSettingsView(controller: controller)
         }
@@ -251,6 +225,47 @@ private struct ChatContentView: View {
             Button("Cancel", role: .cancel) {}
         } message: { failure in
             Text(failure.message)
+        }
+    }
+
+    /// The chat column and the modifiers that keep it and the controller in step.
+    private var chatSurface: some View {
+        VStack(spacing: 0) {
+            transcript
+                .environment(\.branchAction, branchAction)
+                .environment(\.openForkParent, openForkParent)
+            promptCards
+            SessionStatusStack(controller: controller)
+            TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
+            ComposerView(
+                controller: controller, text: $composerText, attachments: attachments)
+        }
+        .overlay { dropTarget }
+        .onChange(of: composerText) { _, text in
+            controller.hasUnsentDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        // Slash commands that need the view: bare /model or /reasoning open
+        // the settings, /undo hands back a draft, /new opens a fresh chat.
+        .onChange(of: controller.settingsRequested) { _, requested in
+            guard requested else { return }
+            controller.settingsRequested = false
+            settingsShown = true
+        }
+        .onChange(of: controller.composerPrefill) { _, prefill in
+            guard let prefill else { return }
+            controller.composerPrefill = nil
+            composerText = prefill
+        }
+        .onAppear {
+            isOnScreen = true
+            controller.setStatusActive(scenePhase == .active)
+            controller.onNewChatRequested = { [model, navigation] in
+                model.requestNewSession(in: navigation)
+            }
+        }
+        .onDisappear { isOnScreen = false; controller.setStatusActive(false) }
+        .onChange(of: scenePhase) { _, phase in
+            controller.setStatusActive(isOnScreen && phase == .active)
         }
     }
 

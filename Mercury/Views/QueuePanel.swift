@@ -12,12 +12,19 @@ struct QueuePanel: View {
     @Bindable var controller: ChatController
     @State private var editing: QueuedPrompt?
 
-    private var rows: [QueuedPrompt] {
-        controller.store.visibleQueue.filter { $0.status == .queued || $0.status == .unknown }
+    static func visibleRows(_ queue: [QueuedPrompt]) -> [QueuedPrompt] {
+        queue.filter { $0.status == .queued || $0.status == .unknown }
+    }
+
+    private var rows: [QueuedPrompt] { Self.visibleRows(controller.store.visibleQueue) }
+
+    /// The panel has something to show: rows waiting, or a held queue.
+    static func isShown(_ store: TranscriptStore) -> Bool {
+        store.queueHeld || !visibleRows(store.visibleQueue).isEmpty
     }
 
     var body: some View {
-        if !rows.isEmpty || controller.store.queueHeld {
+        if Self.isShown(controller.store) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     if controller.store.queueHeld {
@@ -47,10 +54,6 @@ struct QueuePanel: View {
                         remove: { Task { await controller.removeQueued(row) } })
                 }
             }
-            .padding(10)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
             .sheet(item: $editing) { row in
                 QueueEditSheet(controller: controller, row: row)
             }
