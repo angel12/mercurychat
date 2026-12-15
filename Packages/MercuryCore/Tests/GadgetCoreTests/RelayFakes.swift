@@ -1,0 +1,58 @@
+import Foundation
+
+@testable import GadgetCore
+
+@MainActor
+final class FakeRelayChannel: RelayChannel {
+    var onBytes: ((Data) -> Void)?
+    var onClosed: (() -> Void)?
+    /// False makes `write` refuse, as a full send buffer would.
+    var accepts = true
+    private(set) var closed = false
+    private(set) var frames: [RelayFrame] = []
+    private var decoder = RelayFrameDecoder()
+
+    func write(_ data: Data) -> Bool {
+        guard accepts, !closed else { return false }
+        frames += decoder.feed(data)
+        return true
+    }
+
+    func close() { closed = true }
+
+    /// The gadget sends a frame.
+    func deliver(_ type: RelayFrameType, _ payload: Data = Data()) { onBytes?(RelayFrame(type, payload).encoded()!) }
+}
+
+@MainActor
+final class FakeRelaySocket: RelaySocket {
+    var onOpen: (() -> Void)?
+    var onText: ((String) -> Void)?
+    var onBinary: ((Data) -> Void)?
+    var onClose: ((String) -> Void)?
+    private(set) var opened: (url: URL, subprotocol: String)?
+    private(set) var texts: [String] = []
+    private(set) var binaries: [Data] = []
+    private(set) var closed = false
+
+    func open(url: URL, subprotocol: String) { opened = (url, subprotocol) }
+    func send(text: String) { texts.append(text) }
+    func send(binary: Data) { binaries.append(binary) }
+    func close() { closed = true }
+}
+
+@MainActor
+final class FakeOpus: OpusDecoding {
+    var result: [Int16]? = [0]
+    private(set) var packets: [Data] = []
+
+    func decode(_ packet: Data) -> [Int16]? {
+        packets.append(packet)
+        return result
+    }
+}
+
+/// Lets the session's URL-check task run.
+func settle() async {
+    for _ in 0..<10 { await Task.yield() }
+}
