@@ -7,7 +7,9 @@ final class FakeLink: GadgetLinking {
     var isConnected = false
     var onDisconnect: ((ConsoleError?) -> Void)?
     var staysConnected = false
-    var onRelayWanted: ((UInt16) -> Void)?
+    var onRelayWanted: ((UInt16, Bool) -> Void)?
+    /// Runs inside `connect()`, as the real link's discovery reads the relay characteristic.
+    var onConnect: (() -> Void)?
     var relayChannel = FakeRelayChannel()
     var relayOpenError: ConsoleError?
     private(set) var relayPSMs: [UInt16] = []
@@ -25,6 +27,7 @@ final class FakeLink: GadgetLinking {
     func connect() async throws {
         if let connectError { throw connectError }
         isConnected = true
+        onConnect?()
     }
 
     func disconnect() { isConnected = false }

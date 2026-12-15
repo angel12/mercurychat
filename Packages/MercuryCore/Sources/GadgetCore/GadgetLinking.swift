@@ -48,8 +48,9 @@ public protocol GadgetLinking: AnyObject {
     /// no timeout, even while Mercury is suspended. Set for every saved gadget, so
     /// the gadget can count on a connected phone for its relay.
     var staysConnected: Bool { get set }
-    /// The gadget raised "relay wanted" on its relay characteristic. Carries the channel's PSM.
-    var onRelayWanted: ((UInt16) -> Void)? { get set }
+    /// The gadget's relay characteristic changed or was read. Carries the channel's PSM and
+    /// whether "relay wanted" is up. The device lowers it once the channel opens or it gives up.
+    var onRelayWanted: ((UInt16, Bool) -> Void)? { get set }
     /// Opens the gadget's L2CAP relay channel. Throws `ConsoleError`.
     func openRelayChannel(psm: UInt16) async throws -> any RelayChannel
 }

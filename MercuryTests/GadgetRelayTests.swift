@@ -45,7 +45,7 @@ struct GadgetRelayTests {
 
     /// The gadget asks, the channel opens and the gadget sends `open`.
     private func startRelay(url: String? = nil) async {
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         link.relayChannel.deliver(.open, openJSON(url ?? server))
         await settle()
@@ -103,7 +103,7 @@ struct GadgetRelayTests {
     @Test func oneRelayAtATime() async {
         link.queue("status", GadgetFixtures.status())
         await startRelay()
-        central.fakeLink(other).onRelayWanted?(0x0081)
+        central.fakeLink(other).onRelayWanted?(0x0081, true)
         await settle()
         #expect(central.fakeLink(other).relayPSMs.isEmpty)
     }
@@ -111,24 +111,45 @@ struct GadgetRelayTests {
     @Test func wantedAgainWhileOpenIsIgnored() async {
         link.queue("status", GadgetFixtures.status())
         await startRelay()
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         #expect(link.relayPSMs.count == 1)
     }
 
     @Test func aFailedOpenCanBeRetried() async {
         link.relayOpenError = .timeout
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         link.relayOpenError = nil
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         #expect(link.relayPSMs.count == 2)
     }
 
+    @Test func relayWantedDuringPairIsServedAfterPair() async throws {
+        let found = DiscoveredGadget(id: UUID(), name: "New", rssi: -50)
+        let newLink = central.fakeLink(found.id)
+        newLink.queue("status", GadgetFixtures.status(deviceID: "hg-3"))
+        newLink.onConnect = { newLink.onRelayWanted?(0x0081, true) }
+        _ = try await manager.pair(found)
+        await settle()
+        #expect(newLink.relayPSMs == [0x0081])
+    }
+
+    @Test func aWithdrawnFlagStopsTheRetries() async {
+        link.relayOpenError = .timeout
+        link.onRelayWanted?(0x0081, true)
+        await settle()
+        link.onRelayWanted?(0x0081, false)
+        link.relayOpenError = nil
+        manager.tickRelays(now: .now + .seconds(6))
+        await settle()
+        #expect(link.relayPSMs.count == 1)
+    }
+
     @Test func aFailedOpenIsRetriedFromTheTicker() async {
         link.relayOpenError = .timeout
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         link.relayOpenError = nil
         manager.tickRelays(now: .now)
@@ -142,7 +163,7 @@ struct GadgetRelayTests {
     @Test func theNextGadgetGetsTheRelayWhenTheFirstEnds() async {
         link.queue("status", GadgetFixtures.status())
         await startRelay()
-        central.fakeLink(other).onRelayWanted?(0x0081)
+        central.fakeLink(other).onRelayWanted?(0x0081, true)
         await settle()
         #expect(central.fakeLink(other).relayPSMs.isEmpty)
         link.onDisconnect?(nil)
@@ -153,7 +174,7 @@ struct GadgetRelayTests {
     @Test func forgettingAPendingGadgetDropsItsRequest() async {
         link.queue("status", GadgetFixtures.status())
         await startRelay()
-        central.fakeLink(other).onRelayWanted?(0x0081)
+        central.fakeLink(other).onRelayWanted?(0x0081, true)
         await settle()
         manager.forget(other)
         link.onDisconnect?(nil)
@@ -168,7 +189,7 @@ struct GadgetRelayTests {
         #expect(link.relayChannel.closed)
         #expect(manager.entry(id)?.relayState == .idle)
         link.relayChannel = FakeRelayChannel()
-        link.onRelayWanted?(0x0081)
+        link.onRelayWanted?(0x0081, true)
         await settle()
         #expect(link.relayPSMs.count == 2)
     }
@@ -188,7 +209,7 @@ struct GadgetRelayTests {
         let soloStore = GadgetStore(defaults: try #require(UserDefaults(suiteName: "GadgetRelayTests-solo-\(UUID())")))
         soloStore.save([KnownGadget(peripheralID: id, deviceID: "hg-1", name: "Desk")])
         let off = GadgetManager(central: solo, store: soloStore, sleep: { _ in })
-        solo.fakeLink(id).onRelayWanted?(0x0081)
+        solo.fakeLink(id).onRelayWanted?(0x0081, true)
         await settle()
         #expect(solo.fakeLink(id).relayPSMs.isEmpty)
         withExtendedLifetime(off) {}

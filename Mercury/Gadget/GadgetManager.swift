@@ -109,11 +109,17 @@ final class GadgetManager {
         stopScanning()
         let link = central.link(for: found.id)
         observe(link)
-        try await link.connect()
+        do {
+            try await link.connect()
+        } catch {
+            pendingRelays[found.id] = nil
+            throw error
+        }
         let status: GadgetStatus
         do {
             status = try await link.send(.status).decode(GadgetStatus.self, tag: "status")
         } catch {
+            pendingRelays[found.id] = nil
             link.disconnect()
             throw error
         }
@@ -133,6 +139,7 @@ final class GadgetManager {
         link.staysConnected = true
         servers[found.id] = status.server
         persist()
+        serveRelayRequests()
         return found.id
     }
 
@@ -228,8 +235,11 @@ final class GadgetManager {
 
     /// The gadget raised "relay wanted". Its flag stays up until the channel opens, so the
     /// request is kept until served; a fresh signal ignores the retry backoff.
-    private func relayWanted(_ id: UUID, psm: UInt16) {
-        guard makeRelaySocket != nil, entry(id) != nil else { return }
+    /// A request raised while a gadget is still pairing is kept, and served once it is saved.
+    /// `wanted == false` is the device withdrawing it (channel open, or it gave up).
+    private func relayWanted(_ id: UUID, psm: UInt16, wanted: Bool) {
+        guard makeRelaySocket != nil else { return }
+        guard wanted else { pendingRelays[id] = nil; return }
         pendingRelays[id] = psm
         startRelayTicker()
         serveRelayRequests()
@@ -239,7 +249,7 @@ final class GadgetManager {
     /// An open-but-idle channel is never taken from its gadget.
     private func serveRelayRequests() {
         guard makeRelaySocket != nil, relays.isEmpty, openingRelay.isEmpty,
-              let id = pendingRelays.keys.sorted(by: { $0.uuidString < $1.uuidString }).first,
+              let id = pendingRelays.keys.filter({ entry($0) != nil }).sorted(by: { $0.uuidString < $1.uuidString }).first,
               let psm = pendingRelays[id]
         else { return }
         openingRelay.insert(id)
@@ -330,7 +340,7 @@ final class GadgetManager {
             if error == .authenticationRequired { self.mark(id, .authenticationRequired) }
             else { self.update(id) { if $0.connection != .needsRepair { $0.connection = .disconnected } } }
         }
-        link.onRelayWanted = { [weak self] psm in self?.relayWanted(id, psm: psm) }
+        link.onRelayWanted = { [weak self] psm, wanted in self?.relayWanted(id, psm: psm, wanted: wanted) }
     }
 
     private func mark(_ id: UUID, _ error: ConsoleError) {

@@ -160,7 +160,7 @@
                 manager.connect(peripheral)
             }
         }
-        var onRelayWanted: ((UInt16) -> Void)?
+        var onRelayWanted: ((UInt16, Bool) -> Void)?
 
         func openRelayChannel(psm: UInt16) async throws -> any RelayChannel {
             guard relayOpenWaiter == nil, let peripheral, peripheral.state == .connected else {
@@ -453,7 +453,7 @@
                 let base = value.startIndex
                 let psm = UInt16(value[base]) | UInt16(value[base + 1]) << 8
                 let wanted = value[base + 2] & 1 == 1
-                MainActor.assumeIsolated { if wanted { onRelayWanted?(psm) } }
+                MainActor.assumeIsolated { onRelayWanted?(psm, wanted) }
                 return
             }
             guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
@@ -506,13 +506,19 @@
         /// faster than Bluetooth carries (the spike measured ~47 kbps downlink).
         static let maxQueued = 512 * 1024
 
-        var onBytes: ((Data) -> Void)?
+        /// Nothing is read until someone listens: the gadget's first frame must not be lost.
+        var onBytes: ((Data) -> Void)? {
+            didSet { if onBytes != nil { readAll() } }
+        }
         var onClosed: (() -> Void)?
         /// Holding the channel keeps it open.
-        private let channel: CBL2CAPChannel
+        private var channel: CBL2CAPChannel?
         private var queued = Data()
         private var done = false
-        private var streams: [Stream] { [channel.inputStream, channel.outputStream].compactMap { $0 as Stream? } }
+        private var streams: [Stream] {
+            guard let channel else { return [] }
+            return [channel.inputStream, channel.outputStream].compactMap { $0 as Stream? }
+        }
 
         init(_ channel: CBL2CAPChannel) {
             self.channel = channel
@@ -538,7 +544,7 @@
         }
 
         private func pump() {
-            guard let out = channel.outputStream else { return }
+            guard let out = channel?.outputStream else { return }
             while !done, !queued.isEmpty, out.hasSpaceAvailable {
                 let n = queued.withUnsafeBytes { out.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) }
                 if n < 0 { return ended() }
@@ -548,7 +554,7 @@
         }
 
         private func readAll() {
-            guard let input = channel.inputStream else { return }
+            guard onBytes != nil, let input = channel?.inputStream else { return }
             var buffer = [UInt8](repeating: 0, count: 4096)
             while !done, input.hasBytesAvailable {
                 let n = input.read(&buffer, maxLength: buffer.count)
@@ -572,6 +578,7 @@
                 stream.remove(from: .main, forMode: .default)
             }
             queued.removeAll()
+            channel = nil  // releases the radio channel
         }
 
         nonisolated func stream(_ aStream: Stream, handle eventCode: Stream.Event) {

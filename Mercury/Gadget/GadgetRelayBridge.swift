@@ -114,7 +114,10 @@ extension URLSessionRelaySocket: URLSessionWebSocketDelegate {
 #if os(iOS)
     /// Keeps Mercury running while a relay session is active, so a Hermes reply
     /// that arrives in a quiet gap of Bluetooth traffic still gets through. iOS
-    /// grants about 30 s at a time; the relay tick re-arms it while a session runs.
+    /// grants a limited time per background task and doesn't refill it by starting
+    /// another. One task is held while a session is active, and a new one is begun
+    /// after the old one expires. What actually wakes the app is Bluetooth traffic,
+    /// under `bluetooth-central`.
     @MainActor
     final class RelayBackgroundTime {
         private var task: UIBackgroundTaskIdentifier = .invalid
