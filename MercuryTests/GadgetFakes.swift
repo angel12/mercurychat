@@ -6,6 +6,11 @@ final class FakeLink: GadgetLinking {
     let id: UUID
     var isConnected = false
     var onDisconnect: ((ConsoleError?) -> Void)?
+    var staysConnected = false
+    var onRelayWanted: ((UInt16) -> Void)?
+    var relayChannel = FakeRelayChannel()
+    var relayOpenError: ConsoleError?
+    private(set) var relayPSMs: [UInt16] = []
     var connectError: ConsoleError?
     /// Replies queued per command line, consumed in order. A line with no
     /// queued reply times out, as an unanswered line would.
@@ -23,6 +28,12 @@ final class FakeLink: GadgetLinking {
     }
 
     func disconnect() { isConnected = false }
+
+    func openRelayChannel(psm: UInt16) async throws -> any RelayChannel {
+        relayPSMs.append(psm)
+        if let relayOpenError { throw relayOpenError }
+        return relayChannel
+    }
 
     func send(_ command: ConsoleCommand) async throws -> ConsoleReply {
         sent.append(command.line)
@@ -75,4 +86,59 @@ enum GadgetFixtures {
         if let error { json += #","error":"\#(error)""# }
         return .tagged(tag: "status", body: json + "}")
     }
+}
+
+@MainActor
+final class FakeRelayChannel: RelayChannel {
+    var onBytes: ((Data) -> Void)?
+    var onClosed: (() -> Void)?
+    /// False makes `write` refuse, as a full send buffer would.
+    var accepts = true
+    private(set) var closed = false
+    private(set) var frames: [RelayFrame] = []
+    private var decoder = RelayFrameDecoder()
+
+    func write(_ data: Data) -> Bool {
+        guard accepts, !closed else { return false }
+        frames += decoder.feed(data)
+        return true
+    }
+
+    func close() { closed = true }
+
+    /// The gadget sends a frame.
+    func deliver(_ type: RelayFrameType, _ payload: Data = Data()) { onBytes?(RelayFrame(type, payload).encoded()!) }
+}
+
+@MainActor
+final class FakeRelaySocket: RelaySocket {
+    var onOpen: (() -> Void)?
+    var onText: ((String) -> Void)?
+    var onBinary: ((Data) -> Void)?
+    var onClose: ((String) -> Void)?
+    private(set) var opened: (url: URL, subprotocol: String)?
+    private(set) var texts: [String] = []
+    private(set) var binaries: [Data] = []
+    private(set) var closed = false
+
+    func open(url: URL, subprotocol: String) { opened = (url, subprotocol) }
+    func send(text: String) { texts.append(text) }
+    func send(binary: Data) { binaries.append(binary) }
+    func close() { closed = true }
+}
+
+@MainActor
+final class FakeOpus: OpusDecoding {
+    var result: [Int16]? = [0]
+    private(set) var packets: [Data] = []
+
+    func decode(_ packet: Data) -> [Int16]? {
+        packets.append(packet)
+        return result
+    }
+}
+
+/// Lets the session's URL-check task run.
+func settle() async {
+    for _ in 0..<10 { await Task.yield() }
 }

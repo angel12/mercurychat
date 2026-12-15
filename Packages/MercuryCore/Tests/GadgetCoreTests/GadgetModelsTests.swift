@@ -59,4 +59,16 @@ struct GadgetModelsTests {
             try ConsoleReply.ok("x").decode(SettingValue.self, tag: "value")
         }
     }
+
+    @Test func decodesTheRelayObject() throws {
+        let line = #"@status {"device_id":"hg-0000000000000000","name":"Watch","board":"esp32s3-touch-amoled-2.06","firmware":"0.7.0","phase":"online","screen":"ready","paired":true,"profile":"default","server":"ws://192.168.1.10:8765/gadget","network":true,"display_sleeping":false,"language":"en","language_auto":false,"power":{"available":true,"battery_present":true,"battery_mv":4197,"battery_percent":78,"charging":true,"external_power":true},"phone":{"paired":1,"connected":false,"pairing":false},"relay":{"link":"auto","active":false,"since_ms":0,"last_error":"","encode_max_us":0}}"#
+        let status = try ConsoleReply(parsing: line).decode(GadgetStatus.self, tag: "status")
+        #expect(status.relay == RelayStatus(link: "auto", active: false, sinceMs: 0, lastError: "", encodeMaxUs: 0))
+        #expect(status.server == "ws://192.168.1.10:8765/gadget")
+    }
+
+    @Test func relayIsAbsentOnOlderFirmware() throws {
+        let line = #"@status {"device_id":"hg-1","name":"Desk","board":"lilygo-tdeck-plus","firmware":"0.9.1","phase":"online","screen":"idle","paired":true,"server":"ws://10.0.0.2:8765/gadget","network":true}"#
+        #expect(try ConsoleReply(parsing: line).decode(GadgetStatus.self, tag: "status").relay == nil)
+    }
 }

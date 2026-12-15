@@ -133,6 +133,12 @@
     final class CoreBluetoothGadgetLink: NSObject, GadgetLinking {
         let id: UUID
         var onDisconnect: ((ConsoleError?) -> Void)?
+        var staysConnected = false
+        var onRelayWanted: ((UInt16) -> Void)?
+
+        func openRelayChannel(psm: UInt16) async throws -> any RelayChannel {
+            throw ConsoleError.notConnected  // Task 6 opens the L2CAP channel
+        }
         /// Connected and subscribed to replies, not merely linked.
         var isConnected: Bool { peripheral?.state == .connected && command != nil && isReady }
 
