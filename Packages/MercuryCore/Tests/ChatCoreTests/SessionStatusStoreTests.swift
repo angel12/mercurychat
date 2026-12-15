@@ -12,6 +12,30 @@ struct SessionStatusStoreTests {
         BackgroundProcessEntry(id: id, command: id, uptimeSeconds: uptime, status: status)
     }
 
+    @Test func goalGroupComesFirstAndClears() {
+        let store = SessionStatusStore()
+        store.apply(processes: [proc("a", .running)], at: .now)
+        let goal = GoalSnapshot(title: "Ship", status: .active, turnsUsed: 2, maxTurns: 250)
+        store.apply(control: SessionControlState(goal: goal, revision: "r1"))
+        #expect(store.goal == goal)
+        #expect(store.groups.map(\.kind) == [.goal, .background])
+
+        store.apply(control: SessionControlState(goal: nil, revision: ""))
+        #expect(store.goal == nil)
+        #expect(store.groups.map(\.kind) == [.background])
+    }
+
+    @Test func sameControlRevisionIsANoOp() {
+        let store = SessionStatusStore()
+        let first = GoalSnapshot(title: "Ship", status: .active)
+        store.apply(control: SessionControlState(goal: first, revision: "r1"))
+        store.apply(control: SessionControlState(goal: GoalSnapshot(title: "Other", status: .paused), revision: "r1"))
+        #expect(store.goal == first)
+        store.reset()
+        #expect(store.goal == nil)
+        #expect(store.groups.isEmpty)
+    }
+
     @Test func emptyStoreHasNoGroupsOrSummary() {
         let store = SessionStatusStore()
         #expect(store.groups.isEmpty)

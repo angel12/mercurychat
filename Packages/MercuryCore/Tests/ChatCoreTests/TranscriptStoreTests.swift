@@ -30,6 +30,38 @@ private func connectionPayload(op: String, seq: Int, settled: Bool? = nil) -> St
 @MainActor
 @Suite("TranscriptStore reduction")
 struct TranscriptStoreTests {
+    @Test func unsavedReplyAddsTheServersWarning() {
+        let store = TranscriptStore()
+        store.appendUserMessage("hello")
+        store.apply(event("message.start"))
+        store.apply(event(
+            "message.complete",
+            #"{"text": "Hi!", "status": "complete", "unsaved": "disk", "warning": "Reply not saved: disk full."}"#))
+        let notices = store.items.compactMap { item -> SystemNotice? in
+            if case .notice(let notice) = item { return notice } else { return nil }
+        }
+        #expect(notices.map(\.text) == ["Reply not saved: disk full."])
+        #expect(notices.first?.level == .error)
+        // The reply itself still shows.
+        #expect(store.items.contains { if case .assistant(let b) = $0 { b.text == "Hi!" } else { false } })
+    }
+
+    @Test func unsavedReplyWithoutAWarningUsesTheFallback() {
+        let store = TranscriptStore()
+        store.apply(event("message.start"))
+        store.apply(event("message.complete", #"{"text": "Hi!", "status": "complete", "unsaved": "disk"}"#))
+        #expect(store.items.contains {
+            if case .notice(let n) = $0 { n.text == TranscriptStore.unsavedReplyNotice } else { false }
+        })
+    }
+
+    @Test func savedReplyAddsNoNotice() {
+        let store = TranscriptStore()
+        store.apply(event("message.start"))
+        store.apply(event("message.complete", #"{"text": "Hi!", "status": "complete", "warning": ""}"#))
+        #expect(!store.items.contains { if case .notice = $0 { true } else { false } })
+    }
+
     @Test func streamsASimpleTurn() {
         let store = TranscriptStore()
         store.appendUserMessage("hello")
