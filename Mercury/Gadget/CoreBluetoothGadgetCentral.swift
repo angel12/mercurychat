@@ -189,6 +189,10 @@
         private var relayOpenWaiter: CheckedContinuation<any RelayChannel, Error>?
         private var relayOpenToken = UUID()
         static let relayOpenTimeout: Duration = .seconds(10)
+        /// How long to wait before re-arming the standing connect after the phone itself failed the link.
+        static let failedLayoutRetryDelay: Duration = .seconds(30)
+        /// Why the phone cancelled the connection itself; CoreBluetooth reports that cancel with no error.
+        private var pendingFailure: ConsoleError?
         private var assembler = ReplyAssembler()
         private var replies: [ConsoleReply] = []
 
@@ -333,18 +337,31 @@
             isReady = false
             assembler.reset()
             quietUntil = nil
-            let failure = error ?? .disconnected
+            let cause = error ?? pendingFailure
+            let phoneFailed = error == nil && pendingFailure != nil
+            pendingFailure = nil
+            let failure = cause ?? .disconnected
             resumeConnect(throwing: failure)
             writeWaiter?.resume(throwing: failure); writeWaiter = nil
             replyWaiter?.resume(throwing: failure); replyWaiter = nil
-            onDisconnect?(error)
+            onDisconnect?(cause)
             relayCharacteristic = nil
             relayOpenWaiter?.resume(throwing: failure)
             relayOpenWaiter = nil
             // Put the standing connect back, unless the gadget refused our bond (the user must re-pair)
             // or the radio is down (`radioReady` restores it).
-            if staysConnected, error != .authenticationRequired, let peripheral, manager.state == .poweredOn {
-                manager.connect(peripheral)
+            if staysConnected, cause != .authenticationRequired, let peripheral, manager.state == .poweredOn {
+                if phoneFailed {
+                    // The phone rejected the gadget's layout: retrying at once would loop.
+                    Task { [weak self] in
+                        try? await Task.sleep(for: Self.failedLayoutRetryDelay)
+                        guard let self, self.staysConnected, self.manager.state == .poweredOn,
+                              peripheral.state == .disconnected else { return }
+                        self.manager.connect(peripheral)
+                    }
+                } else {
+                    manager.connect(peripheral)
+                }
             }
         }
 
@@ -355,6 +372,7 @@
 
         private func fail(_ error: ConsoleError) {
             resumeConnect(throwing: error)
+            pendingFailure = error
             disconnect()
         }
 
