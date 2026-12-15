@@ -211,6 +211,17 @@ struct GadgetRelayTests {
         try await manager.apply("link", "phone", on: id)
         #expect(link.sent.last == "set link phone")
     }
+
+    @Test func relaySummaryReadsBothSides() {
+        let idle = RelayStatus(link: "auto", active: false, sinceMs: 0, lastError: "", encodeMaxUs: nil)
+        #expect(GadgetManager.relaySummary(idle, phone: .idle) == "Not in use: Wi-Fi reaches Hermes")
+        #expect(GadgetManager.relaySummary(idle, phone: .connecting) == "Connecting through this iPhone…")
+        #expect(GadgetManager.relaySummary(idle, phone: .open) == "Carrying Hermes through this iPhone")
+        let active = RelayStatus(link: "auto", active: true, sinceMs: 5_000, lastError: "", encodeMaxUs: 900)
+        #expect(GadgetManager.relaySummary(active, phone: .idle) == "Carrying Hermes through a phone")
+        let phoneOnly = RelayStatus(link: "phone", active: false, sinceMs: 0, lastError: "", encodeMaxUs: nil)
+        #expect(GadgetManager.relaySummary(phoneOnly, phone: .idle) == "Waiting for a phone")
+    }
 }
 
 @MainActor

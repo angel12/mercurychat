@@ -482,6 +482,18 @@ extension GadgetManager {
         try await send(.wifiForget(ssid: ssid), to: id).requireOK()
     }
 
+    /// One line for Gadget details: the phone's side wins, since it's live; the
+    /// gadget's `status.relay` is as of the last status read.
+    static func relaySummary(_ relay: RelayStatus, phone: RelaySession.State) -> String {
+        switch phone {
+        case .open: return "Carrying Hermes through this iPhone"
+        case .checking, .connecting: return "Connecting through this iPhone…"
+        case .idle:
+            if relay.active { return "Carrying Hermes through a phone" }
+            return relay.link == "phone" ? "Waiting for a phone" : "Not in use: Wi-Fi reaches Hermes"
+        }
+    }
+
     /// The gadget takes only `ws://` or `wss://` addresses with a host.
     static func validateServer(_ url: String) throws {
         guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
