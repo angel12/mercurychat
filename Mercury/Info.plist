@@ -37,6 +37,7 @@
 	<array>
 		<string>audio</string>
 		<string>voip</string>
+		<string>bluetooth-central</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

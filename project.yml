@@ -37,6 +37,7 @@ targets:
       - path: Mercury/ScheduledSessionFilter.swift
       - path: Mercury/Gadget/GadgetManager.swift
       - path: Mercury/Gadget/OpusPacketDecoder.swift
+      - path: Mercury/Gadget/GadgetRelayBridge.swift
       - path: Mercury/Views/TranscriptScrollState.swift
       - path: Mercury/Views/MarkdownBlocks.swift
       - path: Mercury/Push/PushSystem.swift
@@ -160,10 +161,12 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         # Voice conversations keep running behind the lock screen as a
-        # CallKit call (sub-project 3).
+        # CallKit call (sub-project 3). The gadget relay runs on Bluetooth
+        # events (gadget BLE Plan 4).
         UIBackgroundModes:
           - audio
           - voip
+          - bluetooth-central
         # The voice conversation's Live Activity (sub-project 4).
         NSSupportsLiveActivities: true
         UILaunchScreen: {}

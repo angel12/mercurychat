@@ -12,10 +12,10 @@ struct MercuryApp: App {
         @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     #endif
     #if os(iOS)
-        /// Hermes Gadgets over Bluetooth. Made at launch so Plan 3's state
+        /// Hermes Gadgets over Bluetooth. Made at launch so the relay's state
         /// restoration finds its central; Bluetooth itself (and its permission
         /// prompt) comes up only once there is a gadget or Gadgets opens.
-        @State private var gadgets = GadgetManager(central: CoreBluetoothGadgetCentral(), store: GadgetStore())
+        @State private var gadgets = MercuryApp.makeGadgets()
     #endif
     @Environment(\.scenePhase) private var scenePhase
 
@@ -46,6 +46,19 @@ struct MercuryApp: App {
             }
         #endif
     }
+
+    #if os(iOS)
+        /// Gadgets with the phone relay on: the central exists from launch, so
+        /// state restoration finds it (gadget BLE Plan 4).
+        private static func makeGadgets() -> GadgetManager {
+            let background = RelayBackgroundTime()
+            return GadgetManager(
+                central: CoreBluetoothGadgetCentral(), store: GadgetStore(),
+                relaySocket: { URLSessionRelaySocket() },
+                opusDecoder: { OpusPacketDecoder() },
+                keepAwake: { background.setActive($0) })
+        }
+    #endif
 
     /// The chat window group's id, for New Window (`openWindow`).
     static let mainWindowID = "main"
