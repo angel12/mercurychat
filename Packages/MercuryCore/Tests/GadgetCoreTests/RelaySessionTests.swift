@@ -256,4 +256,14 @@ struct RelaySessionTests {
         #expect(try #require(h.socket).closed)
         #expect(h.ended == 1)
     }
+
+    @Test func aSessionWhoseOpenedCantBeSentStaysClosed() async {
+        let h = Harness()
+        await h.open()
+        h.channel.accepts = false
+        h.socket?.onOpen?()
+        #expect(h.session.state == .idle)
+        #expect(h.ended == 1)
+        #expect(!h.states.contains(.open))
+    }
 }

@@ -213,7 +213,7 @@ public final class RelaySession {
         state = .connecting
         socket.onOpen = { [weak self] in
             guard let self, self.generation == mine, self.state == .connecting else { return }
-            self.send(.opened)
+            guard self.send(.opened) else { return }
             self.openedAt = self.now()
             self.state = .open
         }
