@@ -36,6 +36,7 @@ targets:
       - path: Mercury/ImagePasteboardReader.swift
       - path: Mercury/ScheduledSessionFilter.swift
       - path: Mercury/Gadget/GadgetManager.swift
+      - path: Mercury/Gadget/OpusPacketDecoder.swift
       - path: Mercury/Views/TranscriptScrollState.swift
       - path: Mercury/Views/MarkdownBlocks.swift
       - path: Mercury/Push/PushSystem.swift
