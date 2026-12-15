@@ -3,8 +3,8 @@ import MercuryKit
 import Observation
 
 /// The kinds of session status shown above the composer, in display order
-/// (Hermes Desktop's `TYPE_ORDER`). Only `.background` is produced so far;
-/// subagents, todos and goal arrive in later sub-projects.
+/// (Hermes Desktop's `TYPE_ORDER`). `.goal` and `.background` are produced
+/// here; todos and subagents have their own panels.
 public enum StatusGroupKind: Sendable, CaseIterable {
     case goal, todo, subagent, background
 }
@@ -22,8 +22,20 @@ public final class SessionStatusStore {
     public private(set) var processes: [BackgroundProcessEntry] = []
     /// When `processes` arrived; live uptime counts from here.
     public private(set) var receivedAt = Date.distantPast
+    /// The session's goal (`session.control.read` / `session.control.update`),
+    /// nil when it has none.
+    public private(set) var goal: GoalSnapshot?
+    private var controlRevision: String?
 
     public init() {}
+
+    /// A control snapshot from a read, an action's reply or the update event.
+    /// The same revision is a no-op, so a reply and its event repaint once.
+    public func apply(control: SessionControlState) {
+        guard control.revision.isEmpty || control.revision != controlRevision else { return }
+        controlRevision = control.revision
+        goal = control.goal
+    }
 
     public func apply(processes: [BackgroundProcessEntry], at date: Date) {
         self.processes = processes.enumerated().sorted { a, b in
@@ -41,13 +53,16 @@ public final class SessionStatusStore {
     public func reset() {
         processes = []
         receivedAt = .distantPast
+        goal = nil
+        controlRevision = nil
     }
 
     public var groups: [StatusGroup] {
         StatusGroupKind.allCases.compactMap { kind in
             switch kind {
             case .background: processes.isEmpty ? nil : StatusGroup(kind: .background)
-            case .goal, .todo, .subagent: nil
+            case .goal: goal == nil ? nil : StatusGroup(kind: .goal)
+            case .todo, .subagent: nil
             }
         }
     }

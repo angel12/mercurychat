@@ -598,6 +598,34 @@ final class ChatController: Identifiable {
         } else {
             processMonitor.refresh()
         }
+        refreshGoal(runtimeID: handle.runtimeID)
+    }
+
+    /// Read the session's goal. Updates after this arrive as
+    /// `session.control.update`; a reconnect reads again for what it missed.
+    /// A backend without the method just shows no goal.
+    private func refreshGoal(runtimeID runtime: String) {
+        Task { [connection, status] in
+            guard let state = try? await connection.sessionControl(sessionID: runtime),
+                runtime == self.runtimeID
+            else { return }
+            status.apply(control: state)
+        }
+    }
+
+    /// Pause, resume, continue (a resume of an out-of-turns goal) or clear
+    /// the session's goal. The reply's state repaints the row; its line
+    /// lands in the transcript as a note.
+    func performGoalAction(_ action: GoalAction) async {
+        guard let runtimeID else { return }
+        do {
+            let outcome = try await connection.performGoalAction(action, sessionID: runtimeID)
+            guard runtimeID == self.runtimeID else { return }
+            status.apply(control: outcome.state)
+            if let message = outcome.message { store.appendNotice(message) }
+        } catch {
+            errorMessage = Self.describe(error)
+        }
     }
 
     /// `running`, `inflight`, and `auto_continue` from the resume result.
@@ -1764,6 +1792,10 @@ final class ChatController: Identifiable {
 
     /// Events after which the session's process list may have changed.
     private func noteStatusTrigger(_ event: GatewayEvent) {
+        if let control = SessionControlState(event: event) {
+            status.apply(control: control)
+            return
+        }
         switch event.type {
         case GatewayEvent.Kind.messageComplete:
             processMonitor.refresh()

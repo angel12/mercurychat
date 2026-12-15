@@ -1102,6 +1102,11 @@ public final class TranscriptStore {
             } else {
                 completeTurnMessage(event.payload)
                 stampPersistedTurn(event.persistedTurn)
+                // The store didn't take the reply (a full disk, say): it is
+                // on screen now but gone after a reload, so say so.
+                if event.unsavedCause != nil {
+                    appendNotice(event.completionWarning ?? Self.unsavedReplyNotice, level: .error)
+                }
             }
 
         case GatewayEvent.Kind.toolGenerating:
@@ -1350,6 +1355,10 @@ public final class TranscriptStore {
 
     /// `message.complete` — terminal for this message (the turn may chain;
     /// `session.info.running == false` is the true end-of-turn).
+    /// Shown when an unsaved `message.complete` carries no `warning` of its own.
+    static let unsavedReplyNotice =
+        "This reply wasn't saved, so it won't be here after a reload. Check the server's free disk space."
+
     private func completeTurnMessage(_ payload: JSONValue) {
         let status = payload["status"]?.stringValue
         let finalText = payload["text"]?.stringValue ?? ""

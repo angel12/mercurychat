@@ -122,6 +122,12 @@ struct SessionSettingsView: View {
                 approvalMode = await controller.loadApprovalMode()
                     ?? store.approvalMode.flatMap(ApprovalMode.init(rawValue:))
             }
+            // hermes ≥ v1.0.4 re-sends session.info with `approval_mode` when
+            // the profile's mode changes anywhere (Desktop, `hermes config
+            // set`, a hand edit): follow it while the sheet is open.
+            .onChange(of: store.approvalMode) { _, raw in
+                if let mode = raw.flatMap(ApprovalMode.init(rawValue:)) { approvalMode = mode }
+            }
             // Keyed by the runtime and the gating: a sheet opened before
             // the resume finished loads once the session is open.
             .task(id: "\(controller.runtimeID ?? "")|\(controller.sessionTools.isAvailable(.worktrees))") {

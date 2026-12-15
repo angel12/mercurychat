@@ -8,8 +8,8 @@ import SwiftUI
     import UIKit
 #endif
 
-/// The status card above the composer: background processes (and, later,
-/// subagents, todos and goal) grouped by kind, with the queue as the last
+/// The status card above the composer: the session's goal and its
+/// background processes grouped by kind, with the queue as the last
 /// group — Hermes Desktop's composer status stack
 /// (`apps/desktop/src/app/chat/composer/status-stack/`). Hidden when empty.
 /// Compact width shows only a summary pill that opens a sheet.
@@ -72,6 +72,11 @@ struct SessionStatusStack: View {
 
     private var card: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let goal = status.goal {
+                GoalRow(goal: goal) { action in
+                    Task { await controller.performGoalAction(action) }
+                }
+            }
             if isCompact {
                 if let summary = status.summary { pill(summary) }
                 if hasQueue { QueuePanel(controller: controller) }
@@ -128,8 +133,96 @@ struct SessionStatusStack: View {
                         stop: { Task { await controller.stopProcess(process) } })
                 }
             case .goal, .todo, .subagent:
+                // The goal row sits above the groups, outside the collapse.
                 EmptyView()
             }
+        }
+    }
+}
+
+/// The session's goal: title, status and turn count, with the actions its
+/// state allows. A goal paused for running out of turns offers Continue
+/// inline (a fresh round of its turn budget), as Desktop does.
+struct GoalRow: View {
+    let goal: GoalSnapshot
+    let perform: (GoalAction) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: goal.status == .done ? "checkmark.seal" : "target")
+                .foregroundStyle(goal.status == .active ? Color.accentColor : .secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(goal.title)
+                    .font(.callout)
+                    .lineLimit(2)
+                Text(Self.caption(goal))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if goal.isBudgetSpent {
+                Button { perform(.resume) } label: {
+                    Label("Continue +\(goal.maxTurns)", systemImage: "play.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Continue for \(goal.maxTurns) more turns")
+            }
+            Menu {
+                ForEach(Self.actions(goal), id: \.self) { action in
+                    Button(Self.label(action, goal: goal), role: action == .clear ? .destructive : nil) {
+                        perform(action)
+                    }
+                }
+            } label: {
+                Label("Goal actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.borderless)
+            .fixedSize()
+        }
+        .frame(minHeight: 32)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Goal: \(goal.title), \(Self.caption(goal))")
+        .accessibilityActions {
+            ForEach(Self.actions(goal), id: \.self) { action in
+                Button(Self.label(action, goal: goal)) { perform(action) }
+            }
+        }
+    }
+
+    /// "Paused · 250/250 turns", "Waiting · 3/250 turns", "Active · 12/250 turns".
+    static func caption(_ goal: GoalSnapshot) -> String {
+        let state =
+            switch goal.status {
+            case .active: "Active"
+            case .paused where goal.isWaiting: "Waiting"
+            case .paused where goal.isBudgetSpent: "Out of turns"
+            case .paused: "Paused"
+            case .done: "Done"
+            default: goal.status.rawValue.capitalized
+            }
+        guard goal.maxTurns > 0 else { return state }
+        return "\(state) · \(goal.turnsUsed)/\(goal.maxTurns) turns"
+    }
+
+    /// What the goal's state allows, most likely first.
+    static func actions(_ goal: GoalSnapshot) -> [GoalAction] {
+        switch goal.status {
+        case .active: [.pause, .clear]
+        case .paused where goal.isWaiting: [.unwait, .clear]
+        case .paused: [.resume, .clear]
+        default: [.clear]
+        }
+    }
+
+    static func label(_ action: GoalAction, goal: GoalSnapshot) -> String {
+        switch action {
+        case .pause: "Pause Goal"
+        case .resume: goal.isBudgetSpent ? "Continue for \(goal.maxTurns) Turns" : "Resume Goal"
+        case .unwait: "Stop Waiting"
+        case .clear: "Clear Goal"
         }
     }
 }
