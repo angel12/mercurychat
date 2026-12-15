@@ -76,6 +76,7 @@
 		525D4B5897E98A233265BD13 /* VoiceLiveActivityTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D3528013FDBB02F0EB82344 /* VoiceLiveActivityTestSupport.swift */; };
 		539AA08FE874D44AE007BD46 /* BotAdvancedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63BEC3749530E29DB9F96DE8 /* BotAdvancedView.swift */; };
 		54C830964274C0FC00E5196C /* GadgetCore in Frameworks */ = {isa = PBXBuildFile; productRef = 9F258CE78C81D0C11B3B32A8 /* GadgetCore */; };
+		55CA6202C133E579C43BE117 /* GadgetRelayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63F25368459607B675D89C77 /* GadgetRelayTests.swift */; };
 		5668A18E23A7184B08AF04EE /* VoiceIntentBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CB3B665181F0A2084BF6128 /* VoiceIntentBridge.swift */; };
 		56A1328C31F8F4CCFF7AC6DB /* InboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F41ECA285758634B1FFD9E64 /* InboxView.swift */; };
 		56DEB0E5454D3BB45F87A835 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5AB9D4B96A47F2A0E24656A /* RootView.swift */; };
@@ -316,6 +317,7 @@
 		629F701CD5CA3089B5EBE37F /* SessionStatusStack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStatusStack.swift; sourceTree = "<group>"; };
 		636481A0A181F86339135246 /* QueuedTrackerResetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedTrackerResetTests.swift; sourceTree = "<group>"; };
 		63BEC3749530E29DB9F96DE8 /* BotAdvancedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotAdvancedView.swift; sourceTree = "<group>"; };
+		63F25368459607B675D89C77 /* GadgetRelayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GadgetRelayTests.swift; sourceTree = "<group>"; };
 		673C576B36C5802C09C49D66 /* GadgetManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GadgetManagerTests.swift; sourceTree = "<group>"; };
 		696FDD7EA0879D6A21F3E07B /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		6C4EE2C81BEFB76C4C4ED40D /* VoiceCallTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCallTestSupport.swift; sourceTree = "<group>"; };
@@ -505,6 +507,7 @@
 				93D65F0074EF6EE5EDF5872C /* GadgetFakes.swift */,
 				673C576B36C5802C09C49D66 /* GadgetManagerTests.swift */,
 				6C7A0A4D8ED431BF1EDAD7E7 /* GadgetProvisioningTests.swift */,
+				63F25368459607B675D89C77 /* GadgetRelayTests.swift */,
 				7F21A1AC8C5FFD5B691B0C01 /* HermesTestServer.swift */,
 				203F65924516F37DA6C2B1C2 /* HermesTestServerTests.swift */,
 				AF0EF1FA0B2C23FD41721AD9 /* ImageAttachmentPreparerTests.swift */,
@@ -1018,6 +1021,7 @@
 				D24C1F30D409AC4C729BE7A8 /* GadgetManager.swift in Sources */,
 				33D7216EA557FC631B05D867 /* GadgetManagerTests.swift in Sources */,
 				D087CB0EA68B38EAEC9D91BE /* GadgetProvisioningTests.swift in Sources */,
+				55CA6202C133E579C43BE117 /* GadgetRelayTests.swift in Sources */,
 				17721F6144E12E1977F71B6A /* HarnessGate.swift in Sources */,
 				21A656ABC237B3E540CC7FB3 /* HermesTestServer.swift in Sources */,
 				36EC6983D79D6DAC1F1CE947 /* HermesTestServerTests.swift in Sources */,
