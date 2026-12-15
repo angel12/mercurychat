@@ -81,6 +81,10 @@ Push notifications are off until you turn them on in **Notifications**. When the
 - The installation ID, its secret, and the pairing records are stored in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synchronized).
 - Turning notifications off revokes the pairings. The relay deletes installations that have no pairings, and ones idle for 90 days.
 
+## Hermes Gadgets (Bluetooth, optional)
+
+If you add a gadget, Mercury Chat talks to it over Bluetooth only. Wi-Fi network names and passwords, and the Hermes address you enter, go to the gadget and nowhere else; Mercury Chat doesn't keep the passwords. It remembers each gadget's name and ID on this device.
+
 ## Network and transport
 
 Mercury Chat requests **Local Network** access on iOS and visionOS so it can reach a Hermes Agent server

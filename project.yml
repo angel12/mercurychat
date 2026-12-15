@@ -35,6 +35,7 @@ targets:
       - path: Mercury/ImageAttachmentPreparer.swift
       - path: Mercury/ImagePasteboardReader.swift
       - path: Mercury/ScheduledSessionFilter.swift
+      - path: Mercury/Gadget/GadgetManager.swift
       - path: Mercury/Views/TranscriptScrollState.swift
       - path: Mercury/Views/MarkdownBlocks.swift
       - path: Mercury/Push/PushSystem.swift
@@ -67,6 +68,8 @@ targets:
         product: MercuryVoiceEngine
       - package: MercuryCore
         product: ChatCore
+      - package: MercuryCore
+        product: GadgetCore
     settings:
       base:
         SWIFT_VERSION: "6.0"
@@ -118,6 +121,8 @@ targets:
         product: MercuryVoiceEngine
       - package: MercuryCore
         product: ChatCore
+      - package: MercuryCore
+        product: GadgetCore
       # Widgets and the voice Live Activity: iOS only (no ActivityKit on
       # visionOS or macOS).
       - target: MercuryWidgets
@@ -146,6 +151,8 @@ targets:
         NSLocalNetworkUsageDescription: >-
           Mercury Chat connects to Hermes Agent servers running on your local
           network.
+        NSBluetoothAlwaysUsageDescription: >-
+          Mercury Chat uses Bluetooth to set up and manage your Hermes Gadget.
         NSMicrophoneUsageDescription: >-
           Mercury Chat listens in the Voice tab so you can talk with your
           Hermes agent hands-free.

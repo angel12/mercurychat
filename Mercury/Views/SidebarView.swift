@@ -22,6 +22,7 @@ struct SidebarView: View {
     @State private var showHiddenBots = false
     @State private var newBotShown = false
     @State private var notificationsShown = false
+    @State private var gadgetsShown = false
     @AppStorage(ScheduledSessionFilter.preferenceKey) private var hideScheduled = false
     @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
@@ -67,6 +68,7 @@ struct SidebarView: View {
         }
         #if os(iOS)
             .sheet(isPresented: $notificationsShown) { NotificationSettingsView() }
+            .sheet(isPresented: $gadgetsShown) { GadgetListView() }
         #endif
     }
 
@@ -108,6 +110,13 @@ struct SidebarView: View {
                         notificationsShown = true
                     } label: {
                         Label("Notifications", systemImage: "bell")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        gadgetsShown = true
+                    } label: {
+                        Label("Gadgets", systemImage: "antenna.radiowaves.left.and.right")
                     }
                 }
             #endif
