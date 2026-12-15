@@ -147,6 +147,18 @@ struct GadgetRelayTests {
         #expect(link.relayPSMs.count == 1)
     }
 
+    @Test func aFlagLoweredAsTheChannelOpensKeepsTheChannel() async {
+        link.queue("status", GadgetFixtures.status())
+        let l = link
+        l.onOpenRelay = { l.onRelayWanted?(0x0081, false) }
+        l.onRelayWanted?(0x0081, true)
+        await settle()
+        #expect(l.relayChannel.closed == false)
+        l.relayChannel.deliver(.open, openJSON(server))
+        await settle()
+        #expect(sockets.made.count == 1)
+    }
+
     @Test func aFailedOpenIsRetriedFromTheTicker() async {
         link.relayOpenError = .timeout
         link.onRelayWanted?(0x0081, true)

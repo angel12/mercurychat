@@ -118,8 +118,8 @@ public final class RelaySession {
         self.makeDecoder = makeDecoder
         self.now = now
         lastPing = now()
-        channel.onBytes = { [weak self] in self?.receive($0) }
         channel.onClosed = { [weak self] in self?.channelEnded() }
+        channel.onBytes = { [weak self] in self?.receive($0) }
     }
 
     // MARK: Driving

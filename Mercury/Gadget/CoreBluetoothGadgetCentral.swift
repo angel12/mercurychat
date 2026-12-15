@@ -508,7 +508,8 @@
 
         /// Nothing is read until someone listens: the gadget's first frame must not be lost.
         var onBytes: ((Data) -> Void)? {
-            didSet { if onBytes != nil { readAll() } }
+            // Next turn, so the listener is fully wired before buffered bytes arrive.
+            didSet { if onBytes != nil { DispatchQueue.main.async { [weak self] in self?.readAll() } } }
         }
         var onClosed: (() -> Void)?
         /// Holding the channel keeps it open.

@@ -260,7 +260,7 @@ final class GadgetManager {
                 return
             }
             // Forgotten, dropped or raced while opening.
-            guard entry(id) != nil, pendingRelays[id] != nil, relays.isEmpty else { return channel.close() }
+            guard entry(id) != nil, relays.isEmpty else { return channel.close() }
             pendingRelays[id] = nil  // the device clears its flag once the channel opens
             startRelay(id, channel)
         }

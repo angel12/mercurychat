@@ -10,6 +10,8 @@ final class FakeLink: GadgetLinking {
     var onRelayWanted: ((UInt16, Bool) -> Void)?
     /// Runs inside `connect()`, as the real link's discovery reads the relay characteristic.
     var onConnect: (() -> Void)?
+    /// Runs inside `openRelayChannel`, before it returns.
+    var onOpenRelay: (() -> Void)?
     var relayChannel = FakeRelayChannel()
     var relayOpenError: ConsoleError?
     private(set) var relayPSMs: [UInt16] = []
@@ -34,6 +36,7 @@ final class FakeLink: GadgetLinking {
 
     func openRelayChannel(psm: UInt16) async throws -> any RelayChannel {
         relayPSMs.append(psm)
+        onOpenRelay?()
         if let relayOpenError { throw relayOpenError }
         return relayChannel
     }
