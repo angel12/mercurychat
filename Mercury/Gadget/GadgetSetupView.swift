@@ -127,12 +127,10 @@
             else { step = .wifi }
         }
 
-        /// A failed Wi-Fi join shows the result screen; success (on Wi-Fi, or
-        /// already with Hermes) moves on to `next`.
+        /// Only `.networkUp` (on Wi-Fi, not yet with Hermes) moves on to
+        /// `next`; online, an approval code or a failure shows its result.
         private func finish(_ outcome: ProvisionOutcome, next: Step?) {
-            if case .failed = outcome { step = .result(outcome); return }
-            if outcome == .online { step = .result(.online); return }
-            step = next ?? .result(outcome)
+            if outcome == .networkUp, let next { step = next } else { step = .result(outcome) }
         }
 
         private func run(_ work: @escaping @MainActor () async throws -> Void) {

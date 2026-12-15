@@ -89,7 +89,11 @@ final class GadgetManager {
         }
         let known = KnownGadget(
             peripheralID: found.id, deviceID: status.deviceID, name: status.name.isEmpty ? found.name : status.name)
-        // A re-paired gadget comes back under a new peripheral id: replace it.
+        // A re-paired gadget comes back under a new peripheral id: replace it,
+        // dropping the old peripheral's link too.
+        for old in gadgets where old.known.deviceID == status.deviceID && old.id != found.id {
+            central.link(for: old.id).disconnect()
+        }
         gadgets.removeAll { $0.known.deviceID == status.deviceID || $0.id == found.id }
         gadgets.append(Entry(known: known, connection: .connected, status: status))
         persist()
@@ -98,6 +102,12 @@ final class GadgetManager {
 
     func connect(_ id: UUID) async {
         guard let before = entry(id)?.connection else { return }
+        // Say why at once: CoreBluetooth ignores a connect while the radio is
+        // down, which would otherwise look like a gadget out of range.
+        if let problem = Self.radioProblem(centralState) {
+            update(id) { if $0.connection != .needsRepair { $0.connection = .failed(problem) } }
+            return
+        }
         update(id) { $0.connection = .connecting }
         let link = central.link(for: id)
         do {
@@ -115,7 +125,20 @@ final class GadgetManager {
                 }
             }
         } catch {
-            update(id) { $0.connection = .failed(error.localizedDescription) }
+            // Links throw only ConsoleError, so this is a status reply that
+            // didn't decode: the link itself is up, so leave it connected.
+            update(id) { if $0.connection == .connecting { $0.connection = .failed(error.localizedDescription) } }
+        }
+    }
+
+    /// Why no gadget can connect right now, or nil if the radio is usable
+    /// (or not known yet).
+    static func radioProblem(_ state: CentralState) -> String? {
+        switch state {
+        case .poweredOff: "Bluetooth is off"
+        case .unauthorized: "Bluetooth isn't allowed"
+        case .unsupported: "Bluetooth LE isn't supported"
+        case .poweredOn, .unknown: nil
         }
     }
 
@@ -128,13 +151,14 @@ final class GadgetManager {
     // MARK: Console
 
     /// Sends one line, retrying once when the gadget says it's busy. The
-    /// firmware still runs a line it called busy once it frees up, so pass
-    /// `retryOnBusy: false` for lines that mustn't run twice (the console).
-    func send(_ command: ConsoleCommand, to id: UUID, retryOnBusy: Bool = true) async throws -> ConsoleReply {
+    /// firmware may still run a line it called busy (it timed out waiting, not
+    /// refused it), so by default only read-only lines are resent; a write
+    /// returns the busy reply. Pass `retryOnBusy: false` to never resend (the console).
+    func send(_ command: ConsoleCommand, to id: UUID, retryOnBusy: Bool? = nil) async throws -> ConsoleReply {
         let link = central.link(for: id)
         do {
             let reply = try await link.send(command)
-            guard reply.isBusy, retryOnBusy else { return reply }
+            guard reply.isBusy, retryOnBusy ?? command.isReadOnly else { return reply }
             return try await link.send(command)
         } catch let error as ConsoleError {
             mark(id, error)
@@ -145,12 +169,14 @@ final class GadgetManager {
     @discardableResult
     func refreshStatus(_ id: UUID) async throws -> GadgetStatus {
         let status = try await send(.status, to: id).decode(GadgetStatus.self, tag: "status")
+        let renamed = !status.name.isEmpty && entry(id)?.known.name != status.name
         update(id) {
             $0.status = status
             $0.connection = .connected
-            if !status.name.isEmpty { $0.known.name = status.name }
+            if renamed { $0.known.name = status.name }
         }
-        persist()
+        // Polled every 2 s while provisioning: save only what changed.
+        if renamed { persist() }
         return status
     }
 

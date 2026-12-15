@@ -44,6 +44,15 @@ struct ConsoleTests {
         #expect(try ConsoleCommand.wifiForget(ssid: "Home").line == "wifi forget \"Home\"")
     }
 
+    @Test func onlyReadsAreReadOnly() throws {
+        #expect(ConsoleCommand.status.isReadOnly && ConsoleCommand.wifiList.isReadOnly && ConsoleCommand.phone.isReadOnly)
+        #expect(try ConsoleCommand.get("volume").isReadOnly)
+        #expect(try !ConsoleCommand.set("volume", "80").isReadOnly)
+        #expect(try !ConsoleCommand.wifiJoin(ssid: "Home").isReadOnly)
+        #expect(try !ConsoleCommand(raw: "wifi listen").isReadOnly)
+        #expect(try !ConsoleCommand(raw: "getaway").isReadOnly)
+    }
+
     @Test func rejectsBadLines() {
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand(raw: "status\nfactory-reset") }
         #expect(throws: ConsoleError.containsNewline) { try ConsoleCommand.set("name", "a\rb") }

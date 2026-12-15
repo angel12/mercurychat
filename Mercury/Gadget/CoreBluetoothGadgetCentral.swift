@@ -179,6 +179,9 @@
 
         func connect() async throws {
             if isConnected { return }
+            // CoreBluetooth ignores a connect while the radio is down (no
+            // callback), which would sit until the connect timeout.
+            guard manager.state == .poweredOn else { throw ConsoleError.notConnected }
             if peripheral == nil, let p = manager.retrievePeripherals(withIdentifiers: [id]).first { adopt(p) }
             guard let peripheral else { throw ConsoleError.notConnected }
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in

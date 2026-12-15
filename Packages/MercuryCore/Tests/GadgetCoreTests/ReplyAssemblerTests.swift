@@ -23,6 +23,19 @@ struct ReplyAssemblerTests {
         #expect(a.feed(Data(bytes[7...]) + Data([0])) == ["@ok café"])
     }
 
+    @Test func dropsAnOversizedReplyAndRecovers() {
+        var a = ReplyAssembler()
+        #expect(a.feed(Data(repeating: 0x41, count: ReplyAssembler.maxBytes + 10)).isEmpty)
+        #expect(a.feed(Data("tail".utf8) + Data([0])).isEmpty)  // the rest of the dropped reply
+        #expect(a.feed(Data("@ok next".utf8) + Data([0])) == ["@ok next"])
+    }
+
+    @Test func keepsAReplyOfExactlyTheLimit() {
+        var a = ReplyAssembler()
+        let replies = a.feed(Data(repeating: 0x41, count: ReplyAssembler.maxBytes) + Data([0]))
+        #expect(replies.map(\.utf8.count) == [ReplyAssembler.maxBytes])
+    }
+
     @Test func resetDropsPartialReply() {
         var a = ReplyAssembler()
         _ = a.feed(Data("@ok stale".utf8))

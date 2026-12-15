@@ -169,6 +169,52 @@ struct GadgetManagerTests {
         #expect(manager.centralState == .unauthorized)
     }
 
+    @Test func writeIsNotResentWhenBusy() async throws {
+        let id = try await pairedGadget()
+        let link = central.fakeLink(id)
+        // A busy write may still run on the gadget, so it isn't sent twice.
+        link.queue("set volume 80", .error("device busy"))
+        link.queue("set volume 80", .ok("volume"))
+        #expect(try await manager.send(try .set("volume", "80"), to: id) == .error("device busy"))
+        #expect(link.sent.filter { $0 == "set volume 80" }.count == 1)
+    }
+
+    @Test func repairingDisconnectsTheOldPeripheral() async throws {
+        let first = try await pairedGadget()
+        #expect(central.fakeLink(first).isConnected)
+        let second = DiscoveredGadget(id: UUID(), name: "Desk", rssi: -50)
+        central.fakeLink(second.id).queue("status", GadgetFixtures.status())
+        _ = try await manager.pair(second)
+        #expect(!central.fakeLink(first).isConnected)
+        #expect(central.fakeLink(second.id).isConnected)
+    }
+
+    @Test func connectWithBluetoothOffFailsAtOnce() async throws {
+        let known = KnownGadget(peripheralID: UUID(), deviceID: "hg-9", name: "Shelf")
+        store.save([known])
+        let m = GadgetManager(central: central, store: store, sleep: { _ in })
+        central.onStateChange?(.poweredOff)
+        await m.connect(known.id)
+        #expect(m.entry(known.id)?.connection == .failed("Bluetooth is off"))
+        #expect(!central.fakeLink(known.id).isConnected)
+    }
+
+    @Test func undecodableStatusLeavesTheLinkConnected() async throws {
+        let known = KnownGadget(peripheralID: UUID(), deviceID: "hg-9", name: "Shelf")
+        store.save([known])
+        let m = GadgetManager(central: central, store: store, sleep: { _ in })
+        central.fakeLink(known.id).queue("status", .tagged(tag: "status", body: "{}"))
+        await m.connect(known.id)
+        #expect(m.entry(known.id)?.connection == .connected)
+    }
+
+    @Test func renameFromStatusIsSaved() async throws {
+        let id = try await pairedGadget()
+        central.fakeLink(id).queue("status", GadgetFixtures.status(name: "Kitchen"))
+        try await manager.refreshStatus(id)
+        #expect(store.load().map(\.name) == ["Kitchen"])
+    }
+
     private func pairedGadget() async throws -> UUID {
         let found = DiscoveredGadget(id: UUID(), name: "Desk", rssi: -50)
         central.fakeLink(found.id).queue("status", GadgetFixtures.status())

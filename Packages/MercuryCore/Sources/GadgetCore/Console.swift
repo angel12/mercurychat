@@ -82,6 +82,13 @@ public struct ConsoleCommand: Equatable, Sendable {
 
     public static func get(_ key: String) throws -> ConsoleCommand { try .init(raw: "get \(key)") }
 
+    /// A line that only reads, so running it twice changes nothing. The
+    /// firmware still runs a line it timed out on as busy, so only these are
+    /// safe to resend after `@error device busy`.
+    public var isReadOnly: Bool {
+        line == "status" || line == "phone" || line == "wifi list" || line.hasPrefix("get ")
+    }
+
     /// `set` takes the rest of the line as the value, unquoted.
     public static func set(_ key: String, _ value: String) throws -> ConsoleCommand {
         try .init(raw: "set \(key) \(value)")

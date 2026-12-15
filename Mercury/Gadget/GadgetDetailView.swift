@@ -51,7 +51,7 @@
                         LabeledContent("Approve with", value: "hermes pairing approve gadget \(code)").textSelection(.enabled)
                     }
                 }
-                if entry.connection != .connected { Button("Connect") { Task { await gadgets.connect(id); await load() } } }
+                if entry.connection != .connected { Button("Connect") { Task { await load() } } }
             }
         }
 
@@ -68,19 +68,18 @@
                 LabeledContent("Brightness") {
                     Slider(value: number("brightness"), in: 5...100, step: 5, onEditingChanged: { if !$0 { save("brightness") } })
                 }
-                Picker("Talk", selection: binding("talk_mode")) {
+                // Pickers save from their bindings, so only a user's pick is sent,
+                // never a value `load()` just read from the gadget.
+                Picker("Talk", selection: binding("talk_mode", saving: true)) {
                     Text("Hold to talk").tag("hold")
                     Text("Tap to talk").tag("tap")
                 }
-                .onChange(of: settings["talk_mode"]) { old, _ in if old != nil { save("talk_mode") } }
-                Picker("Screen timeout", selection: binding("screen_timeout")) {
+                Picker("Screen timeout", selection: binding("screen_timeout", saving: true)) {
                     ForEach(["0", "30", "60", "120", "300"], id: \.self) { Text($0 == "0" ? "Off" : "\($0) s").tag($0) }
                 }
-                .onChange(of: settings["screen_timeout"]) { old, _ in if old != nil { save("screen_timeout") } }
-                Picker("Language", selection: binding("language")) {
+                Picker("Language", selection: binding("language", saving: true)) {
                     ForEach(["auto", "en", "es", "de"], id: \.self) { Text($0).tag($0) }
                 }
-                .onChange(of: settings["language"]) { old, _ in if old != nil { save("language") } }
                 TextField("Hermes address", text: binding("server"))
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                     .onSubmit { provision { (try await gadgets.setServer(settings["server"] ?? "", on: id), nil) } }
@@ -115,8 +114,15 @@
             }
         }
 
-        private func binding(_ key: String) -> Binding<String> {
-            Binding(get: { settings[key] ?? "" }, set: { settings[key] = $0 })
+        /// `saving` sends the new value to the gadget when the user changes it.
+        private func binding(_ key: String, saving: Bool = false) -> Binding<String> {
+            Binding(
+                get: { settings[key] ?? "" },
+                set: {
+                    let changed = settings[key] != $0
+                    settings[key] = $0
+                    if saving, changed { save(key) }
+                })
         }
 
         private func number(_ key: String) -> Binding<Double> {
@@ -162,15 +168,24 @@
         private func load() async {
             if gadgets.entry(id)?.connection != .connected { await gadgets.connect(id) }
             guard gadgets.entry(id)?.connection == .connected else { return }
-            do {
-                try await gadgets.refreshStatus(id)
-                var loaded: [String: String] = [:]
-                for key in Self.settingKeys { loaded[key] = try await gadgets.setting(key, on: id) }
-                settings = loaded
-                await loadWifi()
-            } catch {
-                self.error = GadgetText.error(error)
+            var firstError: Error?
+            do { try await gadgets.refreshStatus(id) } catch { firstError = error }
+            // Each key on its own: firmware that lacks one (`@error unknown key`)
+            // still shows the rest.
+            var loaded: [String: String] = [:]
+            for key in Self.settingKeys {
+                guard gadgets.entry(id)?.connection == .connected else { break }
+                do {
+                    loaded[key] = try await gadgets.setting(key, on: id)
+                } catch ConsoleError.device(_) {
+                    continue
+                } catch {
+                    firstError = firstError ?? error
+                }
             }
+            settings = loaded
+            await loadWifi()
+            self.error = firstError.map(GadgetText.error)
         }
 
         private func loadWifi() async { wifi = try? await gadgets.wifiNetworks(on: id) }
