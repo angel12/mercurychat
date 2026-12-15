@@ -126,6 +126,41 @@ struct GadgetRelayTests {
         #expect(link.relayPSMs.count == 2)
     }
 
+    @Test func aFailedOpenIsRetriedFromTheTicker() async {
+        link.relayOpenError = .timeout
+        link.onRelayWanted?(0x0081)
+        await settle()
+        link.relayOpenError = nil
+        manager.tickRelays(now: .now)
+        await settle()
+        #expect(link.relayPSMs.count == 1)
+        manager.tickRelays(now: .now + .seconds(6))
+        await settle()
+        #expect(link.relayPSMs.count == 2)
+    }
+
+    @Test func theNextGadgetGetsTheRelayWhenTheFirstEnds() async {
+        link.queue("status", GadgetFixtures.status())
+        await startRelay()
+        central.fakeLink(other).onRelayWanted?(0x0081)
+        await settle()
+        #expect(central.fakeLink(other).relayPSMs.isEmpty)
+        link.onDisconnect?(nil)
+        await settle()
+        #expect(central.fakeLink(other).relayPSMs == [0x0081])
+    }
+
+    @Test func forgettingAPendingGadgetDropsItsRequest() async {
+        link.queue("status", GadgetFixtures.status())
+        await startRelay()
+        central.fakeLink(other).onRelayWanted?(0x0081)
+        await settle()
+        manager.forget(other)
+        link.onDisconnect?(nil)
+        await settle()
+        #expect(central.fakeLink(other).relayPSMs.isEmpty)
+    }
+
     @Test func aLinkDropEndsTheRelay() async {
         link.queue("status", GadgetFixtures.status())
         await startRelay()

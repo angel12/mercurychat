@@ -44,6 +44,10 @@ final class GadgetManager {
     /// Each gadget's effective Hermes address (`status.server`) as read on this Bluetooth connection.
     private var servers: [UUID: String] = [:]
     private var relayTicker: Task<Void, Never>?
+    /// The latest PSM of each gadget whose "relay wanted" flag is up and not yet served.
+    private var pendingRelays: [UUID: UInt16] = [:]
+    /// Not before this instant does the ticker retry a request that failed to open.
+    private var relayRetryAt: ContinuousClock.Instant?
 
     init(
         central: any GadgetCentral, store: GadgetStore,
@@ -120,6 +124,7 @@ final class GadgetManager {
         for old in gadgets where old.known.deviceID == status.deviceID && old.id != found.id {
             let oldLink = central.link(for: old.id)
             oldLink.staysConnected = false
+            pendingRelays[old.id] = nil
             relays[old.id]?.closeChannel()
             oldLink.disconnect()
         }
@@ -176,6 +181,7 @@ final class GadgetManager {
     func forget(_ id: UUID) {
         let link = central.link(for: id)
         link.staysConnected = false
+        pendingRelays[id] = nil
         relays[id]?.closeChannel()
         link.disconnect()
         servers[id] = nil
@@ -218,15 +224,34 @@ final class GadgetManager {
 
     // MARK: Relay
 
-    /// The gadget raised "relay wanted": open its channel, unless the relay is off,
-    /// the channel is already open, or another gadget is being relayed.
+    static let relayRetryDelay: Duration = .seconds(5)
+
+    /// The gadget raised "relay wanted". Its flag stays up until the channel opens, so the
+    /// request is kept until served; a fresh signal ignores the retry backoff.
     private func relayWanted(_ id: UUID, psm: UInt16) {
-        guard makeRelaySocket != nil, entry(id) != nil, relays.isEmpty, openingRelay.isEmpty else { return }
+        guard makeRelaySocket != nil, entry(id) != nil else { return }
+        pendingRelays[id] = psm
+        startRelayTicker()
+        serveRelayRequests()
+    }
+
+    /// Opens the channel of one pending gadget, unless a channel is open or opening.
+    /// An open-but-idle channel is never taken from its gadget.
+    private func serveRelayRequests() {
+        guard makeRelaySocket != nil, relays.isEmpty, openingRelay.isEmpty,
+              let id = pendingRelays.keys.sorted(by: { $0.uuidString < $1.uuidString }).first,
+              let psm = pendingRelays[id]
+        else { return }
         openingRelay.insert(id)
         Task {
             defer { openingRelay.remove(id) }
-            guard let channel = try? await central.link(for: id).openRelayChannel(psm: psm) else { return }
-            guard entry(id) != nil, relays.isEmpty else { return channel.close() }  // forgotten, or raced
+            guard let channel = try? await central.link(for: id).openRelayChannel(psm: psm) else {
+                if pendingRelays[id] != nil { relayRetryAt = .now + Self.relayRetryDelay }
+                return
+            }
+            // Forgotten, dropped or raced while opening.
+            guard entry(id) != nil, pendingRelays[id] != nil, relays.isEmpty else { return channel.close() }
+            pendingRelays[id] = nil  // the device clears its flag once the channel opens
             startRelay(id, channel)
         }
     }
@@ -252,6 +277,7 @@ final class GadgetManager {
                 $0.relayError = session?.lastError ?? $0.relayError
             }
             self.noteRelayActivity()
+            self.serveRelayRequests()
         }
         relays[id] = session
         startRelayTicker()
@@ -269,6 +295,7 @@ final class GadgetManager {
     func tickRelays(now: ContinuousClock.Instant) {
         for session in relays.values { session.tick(now: now) }
         noteRelayActivity()
+        if !pendingRelays.isEmpty, relayRetryAt.map({ now >= $0 }) ?? true { serveRelayRequests() }
     }
 
     private func noteRelayActivity() {
@@ -281,7 +308,7 @@ final class GadgetManager {
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard let self else { return }
-                if self.relays.isEmpty {
+                if self.relays.isEmpty && self.pendingRelays.isEmpty {
                     self.relayTicker = nil
                     return
                 }
@@ -298,6 +325,7 @@ final class GadgetManager {
             guard let self else { return }
             // A new connection may follow a server change: read it again then.
             self.servers[id] = nil
+            self.pendingRelays[id] = nil
             self.relays[id]?.closeChannel(detail: "Bluetooth link dropped")
             if error == .authenticationRequired { self.mark(id, .authenticationRequired) }
             else { self.update(id) { if $0.connection != .needsRepair { $0.connection = .disconnected } } }
