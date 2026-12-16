@@ -44,4 +44,16 @@ struct ChatEchoAttachmentTests {
         #expect(echo.filename == "spec.pdf")
         #expect(echo.kind == .pdf)
     }
+
+    @Test func clipEchoCarriesItsLocalCopyButNoBytes() {
+        let copy = URL(fileURLWithPath: "/tmp/MediaClips/local/x/memo.m4a")
+        let attachment = PendingAttachment(
+            id: "c1", filename: "memo.m4a", data: Data("clip".utf8), kind: .audio,
+            localURL: copy)
+        let echo = ChatController.echoAttachment(for: attachment)
+        #expect(echo.kind == .audio)
+        #expect(echo.previewData == nil)
+        #expect(echo.localURL == copy)
+        #expect(echo.isPlayable)
+    }
 }

@@ -99,7 +99,8 @@ public enum AttachmentMarkers {
         // Structured content (native-vision persistence): the text part
         // carries the same trailing refs — parse it identically. Fall back
         // to counting image parts ONLY when no refs were found; doing both
-        // would double-count the same images.
+        // would double-count the same images. A video's frames are image
+        // parts too, so they never count as images.
         if let parts = rawContent?.arrayValue, !parts.isEmpty,
             parts.contains(where: { $0["type"]?.stringValue == "image_url" })
         {
@@ -107,15 +108,129 @@ public enum AttachmentMarkers {
                 .filter { $0["type"]?.stringValue == "text" }
                 .compactMap { $0["text"]?.stringValue }
                 .joined(separator: "\n")
-            let parsed = hydrate(joinedText)
-            if !parsed.attachments.isEmpty { return parsed }
-            let imageCount = parts.filter { $0["type"]?.stringValue == "image_url" }.count
+            let lifted = liftClipHints(joinedText)
+            let parsed = hydrate(lifted.text)
+            if !parsed.attachments.isEmpty || !lifted.clips.isEmpty {
+                return (parsed.text, numbered(lifted.clips + parsed.attachments))
+            }
+            let imageCount = imagePartsOutsideVideoFrames(parts)
             let fallback = (0..<imageCount).map {
                 MessageAttachment(id: "hydrated-\($0)", kind: .image, filename: "Image")
             }
             return (parsed.text, fallback)
         }
-        return hydrate(text)
+        let lifted = liftClipHints(text)
+        let parsed = hydrate(lifted.text)
+        guard !lifted.clips.isEmpty else { return parsed }
+        return (parsed.text, numbered(lifted.clips + parsed.attachments))
+    }
+
+    /// Ids `hydrated-0…` in display order, so chips from both parsers never
+    /// share an id.
+    private static func numbered(_ attachments: [MessageAttachment]) -> [MessageAttachment] {
+        attachments.enumerated().map { index, attachment in
+            var attachment = attachment
+            attachment.id = "hydrated-\(index)"
+            return attachment
+        }
+    }
+
+    // MARK: Clips
+
+    /// The caption the gateway supplies for an attachment-only turn; the user
+    /// never typed it.
+    static let defaultClipCaption = "What's in this attachment?"
+
+    /// Lines a stored user turn carries for each audio or video clip, after
+    /// Desktop's `liftMediaHints` (`apps/desktop/src/lib/media-attachments.ts`):
+    ///
+    /// - native mode: `[Audio attached at: <path> | 8m00s]` /
+    ///   `[Video attached at: <path> | …]` hints, plus a video's
+    ///   `[Video frames from …]` label, the `[screenshot]` placeholders its
+    ///   frames flatten to, and `[audio omitted: not kept in saved history]`;
+    /// - text mode: the CLI's `[The user attached an audio file at: <path>]` /
+    ///   `[The user attached a video at: <path>]`, and the session owner's
+    ///   `[The user sent an audio file attachment: 'name'. It is saved at:
+    ///   <path>. Its content is not inlined here. …]` (probed on v1.0.4).
+    ///
+    /// Each clip line becomes a chip carrying the server path; the rest of
+    /// those lines are dropped. Lines can sit anywhere in the row, not only
+    /// at the end, so this runs before the trailing-ref parser.
+    static func liftClipHints(_ text: String) -> (text: String, clips: [MessageAttachment]) {
+        guard text.contains(" attached at: ") || text.contains("[Video frames from ")
+            || text.contains("[The user attached an audio") || text.contains("[The user attached a video")
+            || text.contains("[The user sent an audio") || text.contains("[The user sent a video")
+        else { return (text, []) }
+        var clips: [MessageAttachment] = []
+        var kept: [Substring] = []
+        var inFrameGroup = false
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let clip = clipLine(trimmed) {
+                clips.append(clip)
+                continue
+            }
+            if trimmed.hasPrefix("[Video frames from "), trimmed.hasSuffix("]") {
+                inFrameGroup = true
+                continue
+            }
+            if trimmed == "[audio omitted: not kept in saved history]" { continue }
+            if inFrameGroup, trimmed.wholeMatch(of: /\[screenshot(?: detail=\w+)?\]/) != nil {
+                continue
+            }
+            inFrameGroup = false
+            kept.append(line)
+        }
+        if clips.isEmpty && kept.count == lines.count { return (text, []) }
+        let rest = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!clips.isEmpty && rest == defaultClipCaption ? "" : rest, clips)
+    }
+
+    /// A chip for one clip hint or note line, else nil.
+    private static func clipLine(_ line: String) -> MessageAttachment? {
+        guard line.hasPrefix("["), line.hasSuffix("]") else { return nil }
+        var kind: MessageAttachment.Kind?
+        var path: String?
+        if let match = line.wholeMatch(of: /\[(Audio|Video) attached at: (.+?)(?: \| [^\]|]*)?\]/) {
+            kind = match.1 == "Audio" ? .audio : .video
+            path = String(match.2)
+        } else if let match = line.wholeMatch(
+            of: /\[The user attached (an audio file|a video) at: (.+)\]/)
+        {
+            kind = match.1 == "a video" ? .video : .audio
+            path = String(match.2)
+        } else if let match = line.wholeMatch(
+            of:
+                /\[The user sent (an audio file|a video) attachment: '.*?'\. It is saved at: (.+?)\. Its content is not inlined here\..*\]/
+        ) {
+            kind = match.1 == "a video" ? .video : .audio
+            path = String(match.2)
+        }
+        guard let kind, let path = path?.trimmingCharacters(in: .whitespaces), !path.isEmpty
+        else { return nil }
+        return MessageAttachment(
+            id: "", kind: kind, filename: (path as NSString).lastPathComponent, serverPath: path)
+    }
+
+    /// Image parts that are real images: a `[Video frames from …]` text part
+    /// opens a video's frame group, and the image parts right after it are
+    /// that video's frames.
+    private static func imagePartsOutsideVideoFrames(_ parts: [JSONValue]) -> Int {
+        var count = 0
+        var inFrameGroup = false
+        for part in parts {
+            switch part["type"]?.stringValue {
+            case "image_url":
+                if !inFrameGroup { count += 1 }
+            case "text":
+                let text = part["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                inFrameGroup = text?.hasPrefix("[Video frames from ") == true
+            default:
+                inFrameGroup = false
+            }
+        }
+        return count
     }
 
     /// Three passes, because a persisted row can sandwich the server's

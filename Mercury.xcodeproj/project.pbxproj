@@ -160,6 +160,7 @@
 		AE957BC111041EF852F11F7B /* VoiceIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B083E4C182E62363A784D3 /* VoiceIntents.swift */; };
 		AEDCA81F6197B6FE970AD06E /* CarbonHotKeyRegistrar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 938CB8ED2CBB2FA546FF9D1F /* CarbonHotKeyRegistrar.swift */; };
 		AF9D93B14BD5D0101A1AF4D8 /* ReplaySupersessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED858CF1CA3401AEF0585956 /* ReplaySupersessionTests.swift */; };
+		AFD4EF8AC807EC4A1F726982 /* ClipPlayerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41B1E468C5730A4D5F2EADF0 /* ClipPlayerSheet.swift */; };
 		B00173E8CE2B188A405CD230 /* R05ReplayGapSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 620D4CFFB407E930DB22D8C7 /* R05ReplayGapSafetyTests.swift */; };
 		B104B662ADF128D4DE3E9C8F /* VoicePromptNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A259C00B027155E3A06087 /* VoicePromptNotifier.swift */; };
 		B1F2270D0B5C6923F354216B /* TTSLeaseControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1015EE2BE11FD55EBBE24D6A /* TTSLeaseControllerTests.swift */; };
@@ -300,6 +301,7 @@
 		3AFF5DEACE86DFE4481CA90D /* VoiceActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceActivityAttributes.swift; sourceTree = "<group>"; };
 		3C7D11718D49275BD388B653 /* FileAttachmentWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileAttachmentWire.swift; sourceTree = "<group>"; };
 		401441B5559E261DC51F2AA5 /* ComposerAttachmentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerAttachmentsTests.swift; sourceTree = "<group>"; };
+		41B1E468C5730A4D5F2EADF0 /* ClipPlayerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipPlayerSheet.swift; sourceTree = "<group>"; };
 		425187F2CFFB95B4F75BB301 /* ClarifyBatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClarifyBatchTests.swift; sourceTree = "<group>"; };
 		42A1E4935A3AB6773E6E20FF /* VoiceIntentEntities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceIntentEntities.swift; sourceTree = "<group>"; };
 		4529C08F9865AA34CDA050F3 /* OpenRequestReconcileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenRequestReconcileTests.swift; sourceTree = "<group>"; };
@@ -611,6 +613,7 @@
 				B4F2EB9420A2A5C328AB1CC0 /* BotEditViews.swift */,
 				FDB791832F7A5EDCF9BCA81C /* BotViews.swift */,
 				CF52417D9BAD3C00374A1420 /* ChatView.swift */,
+				41B1E468C5730A4D5F2EADF0 /* ClipPlayerSheet.swift */,
 				8DF179C9F278DF4C94236661 /* ConnectView.swift */,
 				956A617D0123C2A53D6690E6 /* CredentialSheets.swift */,
 				F41ECA285758634B1FFD9E64 /* InboxView.swift */,
@@ -906,6 +909,7 @@
 				8B5F8EF23C7156F46304EC10 /* ChatController.swift in Sources */,
 				FA95AE9AA589D021659E84B2 /* ChatView.swift in Sources */,
 				D06883DE81E238AEAC4D4E47 /* ClarifyBatch.swift in Sources */,
+				AFD4EF8AC807EC4A1F726982 /* ClipPlayerSheet.swift in Sources */,
 				FC75FD144E1934CFF4688F19 /* ComposerAttachments.swift in Sources */,
 				16C6B3EB63A57219CDBA6293 /* ConnectView.swift in Sources */,
 				6E107C8BB39BC226AE4D7D14 /* ConversationController.swift in Sources */,
@@ -1450,7 +1454,7 @@
 			repositoryURL = "https://github.com/angel12/mercurykit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.15.0;
+				version = 0.16.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

@@ -194,6 +194,41 @@ struct ComposerAttachmentsTests {
         #expect(ComposerAttachments.kind(forFilename: "noext") == .file)
     }
 
+    @Test func classifiesClipsByTheGatewaysExtensions() {
+        #expect(ComposerAttachments.kind(forFilename: "memo.m4a") == .audio)
+        #expect(ComposerAttachments.kind(forFilename: "song.MP3") == .audio)
+        #expect(ComposerAttachments.kind(forFilename: "trip.mov") == .video)
+        #expect(ComposerAttachments.kind(forFilename: "clip.webm") == .video)
+        // Audio by UTType, but not a clip the gateway takes: a plain file.
+        #expect(ComposerAttachments.kind(forFilename: "voice.caf") == .file)
+    }
+
+    @MainActor @Test func clipStagesRawBytesAndACachedCopy() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipcache-\(UUID().uuidString)")
+        MediaClipCache.directoryOverride = root
+        defer {
+            MediaClipCache.directoryOverride = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+        let attachments = ComposerAttachments()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("memo-\(UUID().uuidString).m4a")
+        try Data("clip".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        attachments.beginBatch()
+        attachments.reserveSlots(1)
+        await attachments.addReserved(contentsOf: url)
+        #expect(attachments.items.count == 1)
+        let item = try #require(attachments.items.first)
+        #expect(item.kind == .audio)
+        #expect(item.data == Data("clip".utf8))
+        #expect(item.thumbnail == nil)
+        let copy = try #require(item.localURL)
+        #expect(copy.path.hasPrefix(root.path))
+        #expect(try Data(contentsOf: copy) == Data("clip".utf8))
+    }
+
     @MainActor @Test func nonImageFileStagesRawBytesWithoutImagePreparer() async {
         let attachments = ComposerAttachments()
         let url = FileManager.default.temporaryDirectory
