@@ -144,6 +144,7 @@
         ) {
             let id = peripheral.identifier
             let mapped = CoreBluetoothGadgetLink.map(error)
+            RelayLog.note("BLE disconnected \(String(describing: error))")
             MainActor.assumeIsolated { links[id]?.didDisconnect(mapped) }
         }
     }
@@ -525,6 +526,7 @@
         init(_ channel: CBL2CAPChannel) {
             self.channel = channel
             super.init()
+            RelayLog.note("L2CAP channel open psm \(channel.psm)")
             for stream in streams {
                 stream.delegate = self
                 stream.schedule(in: .main, forMode: .default)
@@ -544,6 +546,7 @@
 
         func close() {
             guard !done else { return }
+            RelayLog.note("L2CAP channel closed by Mercury")
             done = true
             shutDown()
         }
@@ -569,8 +572,10 @@
             }
         }
 
-        private func ended() {
+        private func ended(_ why: String = "write failed") {
             guard !done else { return }
+            let errs = streams.compactMap { $0.streamError.map { "\($0)" } }
+            RelayLog.note("L2CAP channel ended (\(why)), errors \(errs)")
             done = true
             shutDown()
             onClosed?()
@@ -588,11 +593,13 @@
 
         nonisolated func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
             let event = eventCode
+            let side = aStream is InputStream ? "input" : "output"
             MainActor.assumeIsolated {
                 switch event {
                 case .hasBytesAvailable: readAll()
                 case .hasSpaceAvailable: pump()
-                case .endEncountered, .errorOccurred: ended()
+                case .endEncountered: ended("\(side) end")
+                case .errorOccurred: ended("\(side) error")
                 default: break
                 }
             }

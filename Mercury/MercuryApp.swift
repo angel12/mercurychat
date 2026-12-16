@@ -52,11 +52,13 @@ struct MercuryApp: App {
         /// state restoration finds it (gadget BLE Plan 4).
         private static func makeGadgets() -> GadgetManager {
             let background = RelayBackgroundTime()
-            return GadgetManager(
+            let gadgets = GadgetManager(
                 central: CoreBluetoothGadgetCentral(), store: GadgetStore(),
                 relaySocket: { URLSessionRelaySocket() },
                 opusDecoder: { OpusPacketDecoder() },
                 keepAwake: { background.setActive($0) })
+            background.onExpire = { [weak gadgets] in gadgets?.backgroundTimeRanOut() }
+            return gadgets
         }
     #endif
 
