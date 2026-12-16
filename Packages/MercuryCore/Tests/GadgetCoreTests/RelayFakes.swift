@@ -10,13 +10,24 @@ final class FakeRelayChannel: RelayChannel {
     var accepts = true
     private(set) var closed = false
     private(set) var frames: [RelayFrame] = []
+    /// Every write (with its urgent flag) and discard, in order.
+    private(set) var log: [Event] = []
     private var decoder = RelayFrameDecoder()
 
-    func write(_ data: Data) -> Bool {
+    enum Event: Equatable {
+        case write(RelayFrameType, urgent: Bool)
+        case discard
+    }
+
+    func write(_ frame: Data, urgent: Bool) -> Bool {
         guard accepts, !closed else { return false }
-        frames += decoder.feed(data)
+        let decoded = decoder.feed(frame)
+        frames += decoded
+        log += decoded.map { .write($0.type, urgent: urgent) }
         return true
     }
+
+    func discardQueued() { log.append(.discard) }
 
     func close() { closed = true }
 

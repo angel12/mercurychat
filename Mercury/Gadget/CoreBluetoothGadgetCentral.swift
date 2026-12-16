@@ -502,8 +502,8 @@
     /// A gadget's relay channel: the L2CAP channel's two streams, on the main run loop.
     @MainActor
     final class L2CAPRelayChannel: NSObject, RelayChannel, StreamDelegate {
-        /// Bytes queued for the gadget before `write` refuses: Hermes is sending
-        /// faster than Bluetooth carries (the spike measured ~47 kbps downlink).
+        /// Bytes queued for the gadget before `write` refuses a non-urgent frame: Hermes
+        /// is sending faster than Bluetooth carries (hardware measured ~6 KB/s downlink).
         static let maxQueued = 512 * 1024
 
         /// Nothing is read until someone listens: the gadget's first frame must not be lost.
@@ -514,7 +514,8 @@
         var onClosed: (() -> Void)?
         /// Holding the channel keeps it open.
         private var channel: CBL2CAPChannel?
-        private var queued = Data()
+        /// Frames for the gadget, kept whole; pings and pongs go first.
+        private var queue = RelayFrameQueue(capacity: L2CAPRelayChannel.maxQueued)
         private var done = false
         private var streams: [Stream] {
             guard let channel else { return [] }
@@ -531,11 +532,14 @@
             }
         }
 
-        func write(_ data: Data) -> Bool {
-            guard !done, queued.count + data.count <= Self.maxQueued else { return false }
-            queued.append(data)
+        func write(_ frame: Data, urgent: Bool) -> Bool {
+            guard !done, queue.push(frame, urgent: urgent) else { return false }
             pump()
             return true
+        }
+
+        func discardQueued() {
+            queue.discardUnstarted()
         }
 
         func close() {
@@ -546,11 +550,11 @@
 
         private func pump() {
             guard let out = channel?.outputStream else { return }
-            while !done, !queued.isEmpty, out.hasSpaceAvailable {
-                let n = queued.withUnsafeBytes { out.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) }
+            while !done, !queue.isEmpty, out.hasSpaceAvailable {
+                let n = queue.withNextBytes { out.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) } ?? 0
                 if n < 0 { return ended() }
                 if n == 0 { return }
-                queued.removeFirst(n)
+                queue.advance(n)
             }
         }
 
@@ -578,7 +582,7 @@
                 stream.close()
                 stream.remove(from: .main, forMode: .default)
             }
-            queued.removeAll()
+            queue.removeAll()
             channel = nil  // releases the radio channel
         }
 

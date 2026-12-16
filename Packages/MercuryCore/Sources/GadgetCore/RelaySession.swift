@@ -8,8 +8,19 @@ public protocol RelayChannel: AnyObject {
     /// The channel ended on its own (the gadget or the Bluetooth link dropped it).
     /// Not called after `close()`.
     var onClosed: (() -> Void)? { get set }
-    /// Queues bytes for the gadget. False when the channel is gone or its send buffer is full.
-    @discardableResult func write(_ data: Data) -> Bool
+    /// Queues one whole encoded relay frame for the gadget. Frames go out whole and in
+    /// order, except that an urgent frame (ping, pong) goes ahead of every queued frame
+    /// that hasn't started going out (never inside one partly written); urgent frames
+    /// keep their order among themselves.
+    ///
+    /// False when the channel is gone, or when its send buffer is full (512 KB over all
+    /// queued bytes). An urgent frame is taken even when the buffer is full, so a pong
+    /// can always get out.
+    @discardableResult func write(_ frame: Data, urgent: Bool) -> Bool
+    /// Drops every queued frame that hasn't started going out. A frame partly written
+    /// finishes, so the byte stream stays frame-aligned. Used when a session ends: the
+    /// next session must not get the last one's frames.
+    func discardQueued()
     func close()
 }
 
@@ -271,9 +282,11 @@ public final class RelaySession {
         stop()
     }
 
-    /// Tears the session down without a word to the gadget.
+    /// Tears the session down without a word to the gadget, and drops its frames still
+    /// queued for the gadget (nothing from one session may reach the next).
     private func stop() {
         generation += 1
+        channel.discardQueued()
         if let old = socket {
             old.onOpen = nil
             old.onText = nil
@@ -313,7 +326,7 @@ public final class RelaySession {
             close(reason: "ws", detail: "message over 64 KiB")
             return false
         }
-        if channel.write(bytes) { return true }
+        if channel.write(bytes, urgent: type == .ping || type == .pong) { return true }
         dropChannel(detail: "the Bluetooth channel can't keep up")
         return false
     }

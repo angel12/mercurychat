@@ -266,4 +266,51 @@ struct RelaySessionTests {
         #expect(h.ended == 1)
         #expect(!h.states.contains(.open))
     }
+
+    // MARK: Urgent frames and discarding
+
+    @Test func onlyPingsAndPongsAreUrgent() async throws {
+        let h = Harness()
+        await h.openFully()
+        h.channel.deliver(.ping, Data([1, 2, 3, 4]))
+        h.session.tick(now: h.clock + .seconds(10))
+        let socket = try #require(h.socket)
+        socket.onText?("hi")
+        socket.onBinary?(Data([1]))
+        socket.onClose?("bye")
+        let writes = h.channel.log.filter { $0 != .discard }
+        #expect(writes == [
+            .write(.opened, urgent: false),
+            .write(.pong, urgent: true),
+            .write(.ping, urgent: true),
+            .write(.text, urgent: false),
+            .write(.binary, urgent: false),
+            .write(.closed, urgent: false),
+        ])
+    }
+
+    @Test func theGadgetEndingASessionDiscardsItsQueuedFrames() async {
+        let h = Harness()
+        await h.openFully()
+        let before = h.channel.log.count
+        h.channel.deliver(.closed, Data(#"{"reason":"peer","detail":"device closed"}"#.utf8))
+        #expect(Array(h.channel.log[before...]) == [.discard])
+    }
+
+    @Test func thePhoneClosingDiscardsBeforeSayingClosed() async throws {
+        let h = Harness()
+        await h.openFully()
+        let before = h.channel.log.count
+        try #require(h.socket).onClose?("Hermes closed the connection (1000)")
+        #expect(Array(h.channel.log[before...]) == [.discard, .write(.closed, urgent: false)])
+    }
+
+    @Test func aNewOpenDiscardsTheOldSessionsFramesFirst() async {
+        let h = Harness()
+        await h.openFully()
+        let before = h.channel.log.count
+        await h.open()
+        h.socket?.onOpen?()
+        #expect(Array(h.channel.log[before...]) == [.discard, .write(.opened, urgent: false)])
+    }
 }
