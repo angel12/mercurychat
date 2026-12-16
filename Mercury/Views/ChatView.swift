@@ -139,6 +139,7 @@ private struct ChatContentView: View {
     var botContext: ChatView.BotChatContext?
     @State private var routinesShown = false
     @State private var branchFailure: BranchFailure?
+    @State private var playingClip: MessageAttachment?
     @State private var settingsShown = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var isOnScreen = false
@@ -234,6 +235,7 @@ private struct ChatContentView: View {
             transcript
                 .environment(\.branchAction, branchAction)
                 .environment(\.openForkParent, openForkParent)
+                .environment(\.playClip, playClip)
             promptCards
             SessionStatusStack(controller: controller)
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
@@ -241,6 +243,11 @@ private struct ChatContentView: View {
                 controller: controller, text: $composerText, attachments: attachments)
         }
         .overlay { dropTarget }
+        .sheet(item: $playingClip) { attachment in
+            ClipPlayerSheet(attachment: attachment) { [controller] attachment in
+                try await controller.playableClipURL(for: attachment)
+            }
+        }
         .onChange(of: composerText) { _, text in
             controller.hasUnsentDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -516,6 +523,14 @@ private struct ChatContentView: View {
                 BranchRequest(
                     sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
                     replacesOpenChat: true))
+        }
+    }
+
+    /// A clip chip's tap: opens the player sheet. Equal across body passes
+    /// for the same chat, like `branchAction`.
+    private var playClip: PlayClipAction {
+        PlayClipAction(chatID: controller.id) { attachment in
+            playingClip = attachment
         }
     }
 
@@ -1345,10 +1360,7 @@ private struct AttachmentTray: View {
                                 // PDFs and plain files stage without thumbnail
                                 // bytes — a kind icon over the name instead.
                                 VStack(spacing: 4) {
-                                    Image(
-                                        systemName: attachment.kind == .pdf
-                                            ? "doc.richtext" : "doc"
-                                    )
+                                    Image(systemName: attachment.kind.chipIcon)
                                     .font(.title3)
                                     .foregroundStyle(.secondary)
                                     Text(attachment.filename)

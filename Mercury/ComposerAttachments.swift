@@ -1,6 +1,7 @@
 import ChatCore
 import Foundation
 import Observation
+import MercuryKit
 import UniformTypeIdentifiers
 
 #if os(macOS)
@@ -59,7 +60,16 @@ final class ComposerAttachments {
     /// purpose: a `.txt` must never take the image decode path just because
     /// trial-decoding is possible, and raw pasted/picked image DATA (no
     /// filename) never reaches this — those inputs are inherently images.
+    ///
+    /// Clips come first, by the gateway's own extension lists (`MediaKind`):
+    /// the server decides a clip's kind from its extension, so a file UTType
+    /// calls audio but the server doesn't list stays a plain file.
     nonisolated static func kind(forFilename name: String) -> MessageAttachment.Kind {
+        switch MediaKind(filename: name) {
+        case .audio: return .audio
+        case .video: return .video
+        case nil: break
+        }
         let ext = (name as NSString).pathExtension
         guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return .file }
         if type.conforms(to: .image) { return .image }
@@ -180,6 +190,15 @@ final class ComposerAttachments {
                 // No transcode for non-images: raw bytes go on the wire, and
                 // there is no thumbnail — the tray/transcript render a chip.
                 append(PendingAttachment(filename: url.lastPathComponent, data: data, kind: kind))
+            case .audio, .video:
+                // Raw bytes go on the wire; a copy in the clip cache lets the
+                // sent row play the clip without holding the bytes.
+                let name = url.lastPathComponent
+                let localURL = await Task.detached {
+                    MediaClipCache.storeLocalCopy(data, filename: name)
+                }.value
+                append(
+                    PendingAttachment(filename: name, data: data, kind: kind, localURL: localURL))
             }
         case .failure(.tooLarge):
             error =
@@ -187,7 +206,9 @@ final class ComposerAttachments {
                 ? "PDF is too large to send (50 MB max)."
                 : (kind == .image
                     ? "Image is too large to send (60 MB max)."
-                    : "File is too large to send (60 MB max).")
+                    : (kind.isClip
+                        ? "Clip is too large to send (60 MB max)."
+                        : "File is too large to send (60 MB max)."))
         case .failure(.unreadable):
             error = "Couldn't read \(url.lastPathComponent)."
         }

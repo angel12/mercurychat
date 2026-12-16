@@ -1120,7 +1120,27 @@ final class ChatController: Identifiable {
         MessageAttachment(
             id: attachment.id, kind: attachment.kind, filename: attachment.filename,
             previewData: attachment.kind == .image
-                ? (attachment.thumbnail ?? attachment.data) : nil)
+                ? (attachment.thumbnail ?? attachment.data) : nil,
+            localURL: attachment.kind.isClip ? attachment.localURL : nil)
+    }
+
+    /// A file the clip player can open for `attachment`: the copy written
+    /// when it was attached, else a cached download of the server's copy
+    /// (fetched now when missing). Throws when there is neither, or the
+    /// server no longer has the clip (`HermesError.httpError` 404).
+    func playableClipURL(for attachment: MessageAttachment) async throws -> URL {
+        if let local = attachment.localURL, FileManager.default.fileExists(atPath: local.path) {
+            return local
+        }
+        guard let serverPath = attachment.serverPath else {
+            throw ClipPlaybackError.unavailable
+        }
+        let cached = MediaClipCache.downloadURL(
+            forServerPath: serverPath, server: connection.endpoint.key)
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+        try await connection.rest.downloadMediaFile(
+            path: serverPath, profile: branchProfile, to: cached)
+        return cached
     }
 
     /// Re-send a failed echo, keeping its identity (the retry updates the
@@ -1208,6 +1228,25 @@ final class ChatController: Identifiable {
                                 attachment.data, filename: attachment.filename),
                             name: attachment.filename)
                         return StagedAttachment(detachPaths: [], refText: result.refText)
+                    case .audio, .video:
+                        do {
+                            // Staged like an image: the next submit takes it,
+                            // and a failed send detaches it.
+                            let result = try await connection.attachMediaBytes(
+                                sessionID: runtimeID,
+                                base64: attachment.data.base64EncodedString(),
+                                filename: attachment.filename)
+                            return StagedAttachment(detachPaths: [result.path], refText: nil)
+                        } catch let error as HermesError where error.isMethodNotFound {
+                            // A backend before v1.0.4: send the clip as a
+                            // workspace file the agent opens with its tools.
+                            let result = try await connection.attachFile(
+                                sessionID: runtimeID,
+                                dataURL: FileAttachmentWire.dataURL(
+                                    attachment.data, filename: attachment.filename),
+                                name: attachment.filename)
+                            return StagedAttachment(detachPaths: [], refText: result.refText)
+                        }
                     }
                 },
                 // Cleanup must outlive cancellation: a cancelled send still
@@ -1922,6 +1961,18 @@ enum ApprovalChoiceCopy {
 
 /// A session tool was already hidden (the server answered -32601 before),
 /// so the call wasn't sent.
+/// Why a clip can't be played.
+enum ClipPlaybackError: LocalizedError, Equatable {
+    /// The row has neither a local copy nor a server path.
+    case unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "This clip isn't available on this device."
+        }
+    }
+}
+
 struct SessionToolUnavailable: LocalizedError, Equatable {
     var errorDescription: String? { "Not available on this server." }
 }
