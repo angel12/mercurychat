@@ -1,6 +1,8 @@
 import Foundation
 import Testing
 
+import MercuryKit
+
 @testable import ChatCore
 
 private struct TestError: Error {}
@@ -32,7 +34,7 @@ struct AttachmentUploadTests {
                 return staged("/staged/\(att.filename)")
             },
             detach: { path in await log.record("detach:\(path)") },
-            submit: { text in
+            submit: { text, _ in
                 await log.record("submit:\(text)")
                 return "streaming"
             })
@@ -52,7 +54,7 @@ struct AttachmentUploadTests {
                     return staged("/staged/\(att.filename)")
                 },
                 detach: { path in await log.record("detach:\(path)") },
-                submit: { _ -> String? in
+                submit: { _, _ -> String? in
                     await log.record("submit")
                     return nil
                 })
@@ -68,7 +70,7 @@ struct AttachmentUploadTests {
                 attachments: [pending("a.jpg")],
                 attach: { att in staged("/staged/\(att.filename)") },
                 detach: { path in await log.record("detach:\(path)") },
-                submit: { _ in throw TestError() })
+                submit: { _, _ in throw TestError() })
         }
         #expect(await log.calls == ["detach:/staged/a.jpg"])
     }
@@ -81,7 +83,7 @@ struct AttachmentUploadTests {
                 return staged("")
             },
             detach: { _ in Issue.record("detach must not be called") },
-            submit: { _ in "queued" })
+            submit: { _, _ in "queued" })
         #expect(status == "queued")
     }
 
@@ -94,7 +96,7 @@ struct AttachmentUploadTests {
                 StagedAttachment(detachPaths: [], refText: "@file:/tmp/att/\(att.filename)")
             },
             detach: { _ in Issue.record("detach must not be called") },
-            submit: { text in
+            submit: { text, _ in
                 await log.record("submit:\(text)")
                 return "queued"
             })
@@ -109,7 +111,7 @@ struct AttachmentUploadTests {
             attachments: [pending("a.csv", kind: .file)],
             attach: { _ in StagedAttachment(detachPaths: [], refText: "@file:a.csv") },
             detach: { _ in Issue.record("detach must not be called") },
-            submit: { text -> String? in
+            submit: { text, _ -> String? in
                 await log.record("submit:\(text)")
                 return nil
             })
@@ -130,8 +132,44 @@ struct AttachmentUploadTests {
                         : StagedAttachment(detachPaths: [], refText: "@file:x.bin")
                 },
                 detach: { path in await log.record("detach:\(path)") },
-                submit: { _ in throw TestError() })
+                submit: { _, _ in throw TestError() })
         }
         #expect(await log.calls == ["detach:/p1.png", "detach:/p2.png"])
+    }
+
+    @Test func submitNamesEveryStagedUploadInAttachOrder() async throws {
+        let named = UploadBox()
+        _ = try await AttachmentUpload.dispatch(
+            text: "both",
+            attachments: [
+                PendingAttachment(filename: "a.png", data: Data()),
+                PendingAttachment(filename: "notes.txt", data: Data(), kind: .file),
+                PendingAttachment(filename: "b.wav", data: Data(), kind: .audio),
+            ],
+            attach: { att in
+                switch att.kind {
+                case .file: StagedAttachment(detachPaths: [], refText: "@file:/w/notes.txt")
+                default:
+                    StagedAttachment(
+                        detachPaths: ["/s/\(att.filename)"], refText: nil,
+                        uploads: [StagedUpload(path: "/s/\(att.filename)", mime: "x/\(att.filename)")])
+                }
+            },
+            detach: { _ in },
+            submit: { text, uploads -> String? in
+                await named.set(text, uploads)
+                return "queued"
+            })
+        #expect(await named.text == "both\n@file:/w/notes.txt")
+        #expect(await named.uploads.map(\.path) == ["/s/a.png", "/s/b.wav"])
+    }
+}
+
+private actor UploadBox {
+    var text = ""
+    var uploads: [StagedUpload] = []
+    func set(_ text: String, _ uploads: [StagedUpload]) {
+        self.text = text
+        self.uploads = uploads
     }
 }

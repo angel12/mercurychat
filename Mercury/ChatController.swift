@@ -1181,9 +1181,12 @@ final class ChatController: Identifiable {
             // redirects, or steers per its busy-input policy and says which
             // in the result — surface that, or "/steer worked but nothing
             // acknowledged it" (#6). Attachments are staged first and consumed
-            // by the submit, with two cleanup modes: images and PDF pages are
-            // detached on failure (an orphaned staged image is silently
-            // swallowed by the NEXT prompt), while staged files are inert —
+            // by the submit, with two cleanup modes: images, clips and PDF
+            // pages are detached on failure (on the legacy wire an orphaned
+            // staged image is silently swallowed by the NEXT prompt; on a
+            // session authority the submit names its uploads, so an orphan is
+            // inert there even though the detach can't reach it), while
+            // staged files are inert —
             // nothing reads them until a prompt names them, so a failed send
             // simply leaves them unreferenced. Retrying a file send re-stages
             // it and the earlier orphan stays on the gateway disk as
@@ -1201,14 +1204,21 @@ final class ChatController: Identifiable {
                             sessionID: runtimeID,
                             base64: attachment.data.base64EncodedString(),
                             filename: attachment.filename)
-                        return StagedAttachment(detachPaths: [result.path], refText: nil)
+                        return StagedAttachment(
+                            detachPaths: [result.path], refText: nil,
+                            uploads: result.stagedUpload.map { [$0] } ?? [])
                     case .pdf:
                         do {
                             let result = try await connection.attachPDF(
                                 sessionID: runtimeID,
                                 base64: attachment.data.base64EncodedString(),
                                 filename: attachment.filename)
-                            return StagedAttachment(detachPaths: result.pagePaths, refText: nil)
+                            // Pages render to PNGs in the image staging folder.
+                            return StagedAttachment(
+                                detachPaths: result.pagePaths, refText: nil,
+                                uploads: result.pagePaths.map {
+                                    StagedUpload(path: $0, mime: "image/png")
+                                })
                         } catch let HermesError.rpcError(code, _, _)
                             where code == 5028 || code == -32601
                         {
@@ -1236,7 +1246,9 @@ final class ChatController: Identifiable {
                                 sessionID: runtimeID,
                                 base64: attachment.data.base64EncodedString(),
                                 filename: attachment.filename)
-                            return StagedAttachment(detachPaths: [result.path], refText: nil)
+                            return StagedAttachment(
+                                detachPaths: [result.path], refText: nil,
+                                uploads: [result.stagedUpload])
                         } catch let error as HermesError where error.isMethodNotFound {
                             // A backend before v1.0.4: send the clip as a
                             // workspace file the agent opens with its tools.
@@ -1262,9 +1274,14 @@ final class ChatController: Identifiable {
                         try? await connection.detachImage(sessionID: runtimeID, path: path)
                     }.value
                 },
-                submit: { @Sendable [connection, submissionID] text in
+                // On a session authority the submit names its uploads
+                // (`attachments`): that is all it attaches, so an upload a
+                // failed send staged can't ride on the next prompt there,
+                // where `image.detach` doesn't reach it.
+                submit: { @Sendable [connection, submissionID] text, uploads in
                     try await connection.submit(
-                        sessionID: runtimeID, text: text, submissionID: submissionID)
+                        sessionID: runtimeID, text: text, submissionID: submissionID,
+                        attachments: uploads)
                 })
             let status = receipt.status
             hasSharedQueue = await connection.isSessionAuthority

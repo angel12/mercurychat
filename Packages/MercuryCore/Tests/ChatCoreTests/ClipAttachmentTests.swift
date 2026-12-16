@@ -8,7 +8,8 @@ private func json(_ text: String) -> JSONValue {
     try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
 }
 
-@Suite("Clip attachments")
+/// Serialized: two tests read or set `MediaClipCache.directoryOverride`.
+@Suite("Clip attachments", .serialized)
 struct ClipAttachmentTests {
     /// The row a v1.0.4 owner stored for a text-mode audio send (probed live).
     @Test func ownerNoteBecomesAnAudioChipWithItsServerPath() {
@@ -102,9 +103,10 @@ struct ClipAttachmentTests {
     @Test func downloadKeyDependsOnServerAndPathAndKeepsTheExtension() {
         let a = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://a:1")
         let b = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://b:1")
-        #expect(a != b)
+        #expect(a.lastPathComponent != b.lastPathComponent)
         #expect(a.pathExtension == "mov")
-        #expect(a == MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://a:1"))
+        let again = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://a:1")
+        #expect(a.lastPathComponent == again.lastPathComponent)
     }
 
     @Test func safeNameStripsSeparatorsAndLeadingDots() {

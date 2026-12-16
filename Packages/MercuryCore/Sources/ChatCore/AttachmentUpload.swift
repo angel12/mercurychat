@@ -1,4 +1,5 @@
 import Foundation
+import MercuryKit
 
 /// What one attach step staged: gateway paths that must be unstaged on any
 /// later failure (images and rendered PDF pages sit in `attached_images`
@@ -9,15 +10,21 @@ import Foundation
 public struct StagedAttachment: Sendable, Equatable {
     public var detachPaths: [String]
     public var refText: String?
+    /// The entries a session-authority submit names in its `attachments`
+    /// list. There, staged uploads attach only when the submit names them,
+    /// so a send that fails leaves nothing behind for the next prompt.
+    public var uploads: [StagedUpload]
 
-    public init(detachPaths: [String], refText: String?) {
+    public init(detachPaths: [String], refText: String?, uploads: [StagedUpload] = []) {
         self.detachPaths = detachPaths
         self.refText = refText
+        self.uploads = uploads
     }
 }
 
 /// Sequences a send with attachments: stage every attachment, then submit
-/// the text with each staged attachment's `@file:` ref line appended.
+/// the text with each staged attachment's `@file:` ref line appended, and
+/// the staged uploads to name in the submit.
 ///
 /// Failure atomicity is the whole point: an image staged by a successful
 /// attach whose submit then fails stays staged server-side and would be
@@ -34,7 +41,7 @@ public enum AttachmentUpload {
         attachments: [PendingAttachment],
         attach: (PendingAttachment) async throws -> StagedAttachment,
         detach: (String) async -> Void,
-        submit: (String) async throws -> Receipt
+        submit: (String, [StagedUpload]) async throws -> Receipt
     ) async throws -> Receipt {
         var staged: [StagedAttachment] = []
         do {
@@ -48,7 +55,7 @@ public enum AttachmentUpload {
                 : (text.isEmpty
                     ? refs.joined(separator: "\n")
                     : text + "\n" + refs.joined(separator: "\n"))
-            return try await submit(outgoing)
+            return try await submit(outgoing, staged.flatMap(\.uploads))
         } catch {
             for path in staged.flatMap(\.detachPaths) { await detach(path) }
             throw error
