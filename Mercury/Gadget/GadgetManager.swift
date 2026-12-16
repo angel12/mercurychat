@@ -280,6 +280,7 @@ final class GadgetManager {
             self?.noteRelayActivity()
         }
         session.onEnded = { [weak self, weak session] in
+            RelayLog.note("relay session ended: \(session?.lastError ?? "-")")
             guard let self else { return }
             if let session, self.relays[id] === session { self.relays[id] = nil }
             self.update(id) {
@@ -306,6 +307,14 @@ final class GadgetManager {
         for session in relays.values { session.tick(now: now) }
         noteRelayActivity()
         if !pendingRelays.isEmpty, relayRetryAt.map({ now >= $0 }) ?? true { serveRelayRequests() }
+    }
+
+    /// Mercury's background time is up and iOS is about to suspend it. A suspended app
+    /// never answers the gadget, and L2CAP data doesn't wake it (only GATT events do), so
+    /// the channel would sit open but dead. Closing it now lets the gadget raise its relay
+    /// flag again, which wakes Mercury, the next time it needs Hermes.
+    func backgroundTimeRanOut() {
+        for session in relays.values { session.closeChannel(detail: "phone app suspended") }
     }
 
     private func noteRelayActivity() {

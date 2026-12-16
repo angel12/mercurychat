@@ -1,5 +1,6 @@
 import Foundation
 import GadgetCore
+import os
 
 #if os(iOS)
     import UIKit
@@ -111,23 +112,46 @@ extension URLSessionRelaySocket: URLSessionWebSocketDelegate {
     }
 }
 
+/// Relay events in the unified log (subsystem com.spencermcguire.mercurychat, category gadget-relay).
+enum RelayLog {
+    static let logger = Logger(subsystem: "com.spencermcguire.mercurychat", category: "gadget-relay")
+
+    static func note(_ message: String) {
+        logger.notice("\(message, privacy: .public)")
+    }
+}
+
 #if os(iOS)
     /// Keeps Mercury running while a relay session is active, so a Hermes reply
     /// that arrives in a quiet gap of Bluetooth traffic still gets through. iOS
-    /// grants a limited time per background task and doesn't refill it by starting
-    /// another. One task is held while a session is active, and a new one is begun
-    /// after the old one expires. What actually wakes the app is Bluetooth traffic,
-    /// under `bluetooth-central`.
+    /// grants a limited time (~30 s) and doesn't refill it by starting another task:
+    /// one begun with seconds left gets Mercury killed. When the time runs out the
+    /// relay is closed (`onExpire`) and Mercury is suspended. Only GATT events wake a
+    /// `bluetooth-central` app, not L2CAP data, so the gadget sends a GATT notify every
+    /// few seconds while a channel is open, which keeps Mercury running while locked.
     @MainActor
     final class RelayBackgroundTime {
         private var task: UIBackgroundTaskIdentifier = .invalid
+        /// Below this much time left, no new task is begun: iOS doesn't refill the time
+        /// by starting another, and a task begun with seconds left gets Mercury killed.
+        static let minimumGrant: TimeInterval = 10
+        /// The time ran out and Mercury is about to be suspended.
+        var onExpire: (() -> Void)?
 
         func setActive(_ active: Bool) {
             if active {
                 guard task == .invalid else { return }
+                let app = UIApplication.shared
+                guard app.applicationState == .active || app.backgroundTimeRemaining > Self.minimumGrant else { return }
                 task = UIApplication.shared.beginBackgroundTask(withName: "Gadget relay") { [weak self] in
-                    MainActor.assumeIsolated { self?.end() }
+                    RelayLog.note("background time expired, remaining \(UIApplication.shared.backgroundTimeRemaining)")
+                    MainActor.assumeIsolated {
+                        self?.onExpire?()
+                        self?.end()
+                    }
                 }
+                let r = UIApplication.shared.backgroundTimeRemaining
+                RelayLog.note("background task \(task.rawValue) begun, remaining \(r > 1e6 ? "inf" : String(Int(r)))")
             } else {
                 end()
             }
@@ -135,6 +159,7 @@ extension URLSessionRelaySocket: URLSessionWebSocketDelegate {
 
         private func end() {
             guard task != .invalid else { return }
+            RelayLog.note("background task \(task.rawValue) ended")
             UIApplication.shared.endBackgroundTask(task)
             task = .invalid
         }
