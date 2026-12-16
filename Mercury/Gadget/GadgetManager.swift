@@ -20,6 +20,10 @@ final class GadgetManager {
         var known: KnownGadget
         var connection: Connection = .disconnected
         var status: GadgetStatus?
+        /// The phone's side of this gadget's relay.
+        var relayState: RelaySession.State = .idle
+        /// How the phone's last relay session ended.
+        var relayError: String?
         var id: UUID { known.peripheralID }
     }
 
@@ -30,14 +34,36 @@ final class GadgetManager {
     private let central: any GadgetCentral
     private let store: GadgetStore
     let sleep: @Sendable (Duration) async throws -> Void
+    private let makeRelaySocket: (@MainActor () -> any RelaySocket)?
+    private let makeOpusDecoder: @MainActor () -> (any OpusDecoding)?
+    private let relayTickInterval: Duration?
+    private let keepAwake: @MainActor (Bool) -> Void
+    /// The open relay channel per gadget. At most one gadget is relayed at a time.
+    private var relays: [UUID: RelaySession] = [:]
+    private var openingRelay: Set<UUID> = []
+    /// Each gadget's effective Hermes address (`status.server`) as read on this Bluetooth connection.
+    private var servers: [UUID: String] = [:]
+    private var relayTicker: Task<Void, Never>?
+    /// The latest PSM of each gadget whose "relay wanted" flag is up and not yet served.
+    private var pendingRelays: [UUID: UInt16] = [:]
+    /// Not before this instant does the ticker retry a request that failed to open.
+    private var relayRetryAt: ContinuousClock.Instant?
 
     init(
         central: any GadgetCentral, store: GadgetStore,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        relaySocket: (@MainActor () -> any RelaySocket)? = nil,
+        opusDecoder: @escaping @MainActor () -> (any OpusDecoding)? = { nil },
+        relayTickInterval: Duration? = .seconds(1),
+        keepAwake: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
         self.central = central
         self.store = store
         self.sleep = sleep
+        makeRelaySocket = relaySocket
+        makeOpusDecoder = opusDecoder
+        self.relayTickInterval = relayTickInterval
+        self.keepAwake = keepAwake
         centralState = central.state
         gadgets = store.load().map { Entry(known: $0) }
         central.onStateChange = { [weak self] in self?.centralState = $0 }
@@ -45,7 +71,11 @@ final class GadgetManager {
         // Bluetooth comes up at launch only for someone who already has a
         // gadget; everyone else is asked when they open Gadgets.
         if !gadgets.isEmpty { central.activate() }
-        for entry in gadgets { observe(central.link(for: entry.id)) }
+        for entry in gadgets {
+            let link = central.link(for: entry.id)
+            observe(link)
+            link.staysConnected = true
+        }
     }
 
     /// Brings up Bluetooth (and, the first time on iOS, asks for permission)
@@ -79,11 +109,17 @@ final class GadgetManager {
         stopScanning()
         let link = central.link(for: found.id)
         observe(link)
-        try await link.connect()
+        do {
+            try await link.connect()
+        } catch {
+            pendingRelays[found.id] = nil
+            throw error
+        }
         let status: GadgetStatus
         do {
             status = try await link.send(.status).decode(GadgetStatus.self, tag: "status")
         } catch {
+            pendingRelays[found.id] = nil
             link.disconnect()
             throw error
         }
@@ -92,11 +128,18 @@ final class GadgetManager {
         // A re-paired gadget comes back under a new peripheral id: replace it,
         // dropping the old peripheral's link too.
         for old in gadgets where old.known.deviceID == status.deviceID && old.id != found.id {
-            central.link(for: old.id).disconnect()
+            let oldLink = central.link(for: old.id)
+            oldLink.staysConnected = false
+            pendingRelays[old.id] = nil
+            relays[old.id]?.closeChannel()
+            oldLink.disconnect()
         }
         gadgets.removeAll { $0.known.deviceID == status.deviceID || $0.id == found.id }
         gadgets.append(Entry(known: known, connection: .connected, status: status))
+        link.staysConnected = true
+        servers[found.id] = status.server
         persist()
+        serveRelayRequests()
         return found.id
     }
 
@@ -143,7 +186,12 @@ final class GadgetManager {
     }
 
     func forget(_ id: UUID) {
-        central.link(for: id).disconnect()
+        let link = central.link(for: id)
+        link.staysConnected = false
+        pendingRelays[id] = nil
+        relays[id]?.closeChannel()
+        link.disconnect()
+        servers[id] = nil
         gadgets.removeAll { $0.id == id }
         persist()
     }
@@ -169,6 +217,7 @@ final class GadgetManager {
     @discardableResult
     func refreshStatus(_ id: UUID) async throws -> GadgetStatus {
         let status = try await send(.status, to: id).decode(GadgetStatus.self, tag: "status")
+        servers[id] = status.server
         let renamed = !status.name.isEmpty && entry(id)?.known.name != status.name
         update(id) {
             $0.status = status
@@ -180,15 +229,118 @@ final class GadgetManager {
         return status
     }
 
+    // MARK: Relay
+
+    static let relayRetryDelay: Duration = .seconds(5)
+
+    /// The gadget raised "relay wanted". Its flag stays up until the channel opens, so the
+    /// request is kept until served; a fresh signal ignores the retry backoff.
+    /// A request raised while a gadget is still pairing is kept, and served once it is saved.
+    /// `wanted == false` is the device withdrawing it (channel open, or it gave up).
+    private func relayWanted(_ id: UUID, psm: UInt16, wanted: Bool) {
+        guard makeRelaySocket != nil else { return }
+        guard wanted else { pendingRelays[id] = nil; return }
+        pendingRelays[id] = psm
+        startRelayTicker()
+        serveRelayRequests()
+    }
+
+    /// Opens the channel of one pending gadget, unless a channel is open or opening.
+    /// An open-but-idle channel is never taken from its gadget.
+    private func serveRelayRequests() {
+        guard makeRelaySocket != nil, relays.isEmpty, openingRelay.isEmpty,
+              let id = pendingRelays.keys.filter({ entry($0) != nil }).sorted(by: { $0.uuidString < $1.uuidString }).first,
+              let psm = pendingRelays[id]
+        else { return }
+        openingRelay.insert(id)
+        Task {
+            defer { openingRelay.remove(id) }
+            guard let channel = try? await central.link(for: id).openRelayChannel(psm: psm) else {
+                if pendingRelays[id] != nil { relayRetryAt = .now + Self.relayRetryDelay }
+                return
+            }
+            // Forgotten, dropped or raced while opening.
+            guard entry(id) != nil, relays.isEmpty else { return channel.close() }
+            pendingRelays[id] = nil  // the device clears its flag once the channel opens
+            startRelay(id, channel)
+        }
+    }
+
+    private func startRelay(_ id: UUID, _ channel: any RelayChannel) {
+        guard let makeRelaySocket else { return channel.close() }
+        let session = RelaySession(
+            channel: channel,
+            verifyURL: { [weak self] url in await self?.verifyRelayURL(url, for: id) ?? false },
+            makeSocket: makeRelaySocket, makeDecoder: makeOpusDecoder)
+        session.onStateChange = { [weak self, weak session] state in
+            self?.update(id) {
+                $0.relayState = state
+                $0.relayError = session?.lastError
+            }
+            self?.noteRelayActivity()
+        }
+        session.onEnded = { [weak self, weak session] in
+            guard let self else { return }
+            if let session, self.relays[id] === session { self.relays[id] = nil }
+            self.update(id) {
+                $0.relayState = .idle
+                $0.relayError = session?.lastError ?? $0.relayError
+            }
+            self.noteRelayActivity()
+            self.serveRelayRequests()
+        }
+        relays[id] = session
+        startRelayTicker()
+    }
+
+    /// The relay goes only to the gadget's own Hermes address (spec: Relay destination).
+    func verifyRelayURL(_ url: String, for id: UUID) async -> Bool {
+        if servers[id] == url { return true }
+        // Not read yet, or changed since (it may have been set on the gadget itself): read it once more.
+        guard let status = try? await refreshStatus(id) else { return false }
+        return status.server == url
+    }
+
+    /// Pings and timeouts for open relay sessions; also renews background time.
+    func tickRelays(now: ContinuousClock.Instant) {
+        for session in relays.values { session.tick(now: now) }
+        noteRelayActivity()
+        if !pendingRelays.isEmpty, relayRetryAt.map({ now >= $0 }) ?? true { serveRelayRequests() }
+    }
+
+    private func noteRelayActivity() {
+        keepAwake(relays.values.contains { $0.state != .idle })
+    }
+
+    private func startRelayTicker() {
+        guard relayTicker == nil, let interval = relayTickInterval else { return }
+        relayTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard let self else { return }
+                if self.relays.isEmpty && self.pendingRelays.isEmpty {
+                    self.relayTicker = nil
+                    return
+                }
+                self.tickRelays(now: .now)
+            }
+        }
+    }
+
     // MARK: Helpers
 
     private func observe(_ link: any GadgetLinking) {
         let id = link.id
         link.onDisconnect = { [weak self] error in
             guard let self else { return }
+            // A new connection may follow a server change: read it again then.
+            self.servers[id] = nil
+            self.pendingRelays[id] = nil
+            self.relays[id]?.closeChannel(detail: "Bluetooth link dropped")
             if error == .authenticationRequired { self.mark(id, .authenticationRequired) }
             else { self.update(id) { if $0.connection != .needsRepair { $0.connection = .disconnected } } }
         }
+        link.onRelayWanted = { [weak self] psm, wanted in self?.relayWanted(id, psm: psm, wanted: wanted) }
     }
 
     private func mark(_ id: UUID, _ error: ConsoleError) {
@@ -226,6 +378,7 @@ enum GadgetInputError: Error, Equatable {
     case invalidServer
     case emptySSID
     case outOfRange(String)
+    case notAChoice(String)
 }
 
 extension GadgetManager {
@@ -238,6 +391,9 @@ extension GadgetManager {
     static let ranges: [String: ClosedRange<Int>] = [
         "volume": 0...100, "brightness": 5...100, "screen_timeout": 0...3600,
     ]
+
+    /// Settings that take one of a few words; checked here for the same reason.
+    static let choices: [String: Set<String>] = ["link": ["auto", "wifi", "phone"]]
 
     func joinWifi(ssid: String, password: String?, on id: UUID) async throws -> ProvisionOutcome {
         guard !ssid.trimmingCharacters(in: .whitespaces).isEmpty else { throw GadgetInputError.emptySSID }
@@ -320,6 +476,7 @@ extension GadgetManager {
         if let range = Self.ranges[key] {
             guard let n = Int(value), range.contains(n) else { throw GadgetInputError.outOfRange(key) }
         }
+        if let allowed = Self.choices[key], !allowed.contains(value) { throw GadgetInputError.notAChoice(key) }
         try await send(.set(key, value), to: id).requireOK()
     }
 
@@ -333,6 +490,18 @@ extension GadgetManager {
 
     func forgetWifi(_ ssid: String, on id: UUID) async throws {
         try await send(.wifiForget(ssid: ssid), to: id).requireOK()
+    }
+
+    /// One line for Gadget details: the phone's side wins, since it's live; the
+    /// gadget's `status.relay` is as of the last status read.
+    static func relaySummary(_ relay: RelayStatus, phone: RelaySession.State) -> String {
+        switch phone {
+        case .open: return "Carrying Hermes through this iPhone"
+        case .checking, .connecting: return "Connecting through this iPhone…"
+        case .idle:
+            if relay.active { return "Carrying Hermes through a phone" }
+            return relay.link == "phone" ? "Waiting for a phone" : "Not in use: Wi-Fi reaches Hermes"
+        }
     }
 
     /// The gadget takes only `ws://` or `wss://` addresses with a host.

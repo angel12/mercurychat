@@ -14,7 +14,7 @@
         @State private var newSSID = ""
         @State private var newPassword = ""
 
-        private static let settingKeys = ["name", "volume", "brightness", "talk_mode", "screen_timeout", "language", "server"]
+        private static let settingKeys = ["name", "volume", "brightness", "talk_mode", "screen_timeout", "language", "server", "link"]
 
         var body: some View {
             let entry = gadgets.entry(id)
@@ -46,6 +46,11 @@
                     LabeledContent("Board", value: s.board)
                     LabeledContent("Firmware", value: s.firmware)
                     LabeledContent("Hermes", value: s.server.isEmpty ? "Not set" : s.server)
+                    if let relay = s.relay {
+                        LabeledContent("Phone relay", value: GadgetManager.relaySummary(relay, phone: entry.relayState))
+                        let lastError = entry.relayError ?? (relay.lastError.isEmpty ? nil : relay.lastError)
+                        if let lastError { LabeledContent("Last relay error", value: lastError) }
+                    }
                     if let fault = s.error { LabeledContent("Error", value: fault).foregroundStyle(.red) }
                     if let code = s.pairingCode {
                         LabeledContent("Approve with", value: "hermes pairing approve gadget \(code)").textSelection(.enabled)
@@ -79,6 +84,13 @@
                 }
                 Picker("Language", selection: binding("language", saving: true)) {
                     ForEach(["auto", "en", "es", "de"], id: \.self) { Text($0).tag($0) }
+                }
+                if gadgets.entry(id)?.status?.relay != nil {
+                    Picker("Reach Hermes", selection: binding("link", saving: true)) {
+                        Text("Wi-Fi, or this iPhone").tag("auto")
+                        Text("Wi-Fi only").tag("wifi")
+                        Text("This iPhone only").tag("phone")
+                    }
                 }
                 TextField("Hermes address", text: binding("server"))
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

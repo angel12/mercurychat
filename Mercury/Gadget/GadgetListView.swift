@@ -99,6 +99,7 @@
                 case .invalidServer: return "Enter a ws:// or wss:// address, such as ws://192.168.1.20:8765/gadget."
                 case .emptySSID: return "Enter the network name."
                 case .outOfRange(let key): return "That \(key) is out of range."
+                case .notAChoice: return "That isn't one of the choices."
                 }
             }
             return error.localizedDescription

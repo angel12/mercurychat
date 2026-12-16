@@ -8,6 +8,9 @@
         nonisolated(unsafe) static let service = CBUUID(string: "dc530001-7a2a-400f-b8f6-e87185576192")
         nonisolated(unsafe) static let command = CBUUID(string: "dc530002-7a2a-400f-b8f6-e87185576192")
         nonisolated(unsafe) static let reply = CBUUID(string: "dc530003-7a2a-400f-b8f6-e87185576192")
+        nonisolated(unsafe) static let relay = CBUUID(string: "dc530004-7a2a-400f-b8f6-e87185576192")
+        /// iOS relaunches Mercury for this central's gadget events (spec: Background).
+        static let restoreID = "com.spencermcguire.mercurychat.gadget"
     }
 
     /// The gadget console over CoreBluetooth. Every delegate callback arrives on
@@ -34,7 +37,11 @@
             guard cbManager == nil else { return }
             // No "Turn On Bluetooth" alert: the Gadgets list shows its own banner.
             cbManager = CBCentralManager(
-                delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+                delegate: self, queue: .main,
+                options: [
+                    CBCentralManagerOptionShowPowerAlertKey: false,
+                    CBCentralManagerOptionRestoreIdentifierKey: GadgetUUID.restoreID,
+                ])
         }
 
         private var manager: CBCentralManager {
@@ -79,6 +86,7 @@
                 if !ids.isEmpty {
                     for p in manager.retrievePeripherals(withIdentifiers: ids) { links[p.identifier]?.adopt(p) }
                 }
+                for link in links.values { link.radioReady() }
             } else if mapped != .unknown {
                 for link in links.values { link.didDisconnect(.disconnected) }
             }
@@ -104,6 +112,17 @@
                 if let link = links[found.id] { link.adopt(peripheral) }
                 else { links[found.id] = CoreBluetoothGadgetLink(id: found.id, peripheral: peripheral, manager: manager) }
                 onDiscover?(found)
+            }
+        }
+
+        nonisolated func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+            nonisolated(unsafe) let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+            nonisolated(unsafe) let central = central
+            MainActor.assumeIsolated {
+                for p in restored {
+                    if let link = links[p.identifier] { link.adopt(p) }
+                    else { links[p.identifier] = CoreBluetoothGadgetLink(id: p.identifier, peripheral: p, manager: central) }
+                }
             }
         }
 
@@ -133,12 +152,47 @@
     final class CoreBluetoothGadgetLink: NSObject, GadgetLinking {
         let id: UUID
         var onDisconnect: ((ConsoleError?) -> Void)?
+        /// A standing connect: iOS completes it whenever the gadget is in range, even with Mercury suspended.
+        var staysConnected = false {
+            didSet {
+                guard staysConnected, !oldValue, let peripheral, manager.state == .poweredOn,
+                      peripheral.state == .disconnected else { return }
+                manager.connect(peripheral)
+            }
+        }
+        var onRelayWanted: ((UInt16, Bool) -> Void)?
+
+        func openRelayChannel(psm: UInt16) async throws -> any RelayChannel {
+            guard relayOpenWaiter == nil, let peripheral, peripheral.state == .connected else {
+                throw ConsoleError.notConnected
+            }
+            return try await withCheckedThrowingContinuation { (c: CheckedContinuation<any RelayChannel, Error>) in
+                relayOpenWaiter = c
+                let token = UUID()
+                relayOpenToken = token
+                peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
+                Task { [weak self] in
+                    try? await Task.sleep(for: Self.relayOpenTimeout)
+                    guard let self, self.relayOpenToken == token, let w = self.relayOpenWaiter else { return }
+                    self.relayOpenWaiter = nil
+                    w.resume(throwing: ConsoleError.timeout)
+                }
+            }
+        }
         /// Connected and subscribed to replies, not merely linked.
         var isConnected: Bool { peripheral?.state == .connected && command != nil && isReady }
 
         private var peripheral: CBPeripheral?
         private unowned let manager: CBCentralManager
         private var command: CBCharacteristic?
+        private var relayCharacteristic: CBCharacteristic?
+        private var relayOpenWaiter: CheckedContinuation<any RelayChannel, Error>?
+        private var relayOpenToken = UUID()
+        static let relayOpenTimeout: Duration = .seconds(10)
+        /// How long to wait before re-arming the standing connect after the phone itself failed the link.
+        static let failedLayoutRetryDelay: Duration = .seconds(30)
+        /// Why the phone cancelled the connection itself; CoreBluetooth reports that cancel with no error.
+        private var pendingFailure: ConsoleError?
         private var assembler = ReplyAssembler()
         private var replies: [ConsoleReply] = []
 
@@ -175,6 +229,13 @@
             p.delegate = self
         }
 
+        /// The radio is up: resume a restored connection, or put the standing connect back.
+        func radioReady() {
+            guard let peripheral else { return }
+            if peripheral.state == .connected, !isReady { didConnect() }
+            else if staysConnected, peripheral.state == .disconnected { manager.connect(peripheral) }
+        }
+
         // MARK: GadgetLinking
 
         func connect() async throws {
@@ -194,7 +255,7 @@
                 Task { [weak self] in
                     try? await Task.sleep(for: Self.connectTimeout)
                     guard let self, self.connectToken == token, !self.connectWaiters.isEmpty else { return }
-                    self.manager.cancelPeripheralConnection(peripheral)
+                    if !self.staysConnected { self.manager.cancelPeripheralConnection(peripheral) }
                     self.resumeConnect(throwing: ConsoleError.timeout)
                 }
             }
@@ -276,11 +337,32 @@
             isReady = false
             assembler.reset()
             quietUntil = nil
-            let failure = error ?? .disconnected
+            let cause = error ?? pendingFailure
+            let phoneFailed = error == nil && pendingFailure != nil
+            pendingFailure = nil
+            let failure = cause ?? .disconnected
             resumeConnect(throwing: failure)
             writeWaiter?.resume(throwing: failure); writeWaiter = nil
             replyWaiter?.resume(throwing: failure); replyWaiter = nil
-            onDisconnect?(error)
+            onDisconnect?(cause)
+            relayCharacteristic = nil
+            relayOpenWaiter?.resume(throwing: failure)
+            relayOpenWaiter = nil
+            // Put the standing connect back, unless the gadget refused our bond (the user must re-pair)
+            // or the radio is down (`radioReady` restores it).
+            if staysConnected, cause != .authenticationRequired, let peripheral, manager.state == .poweredOn {
+                if phoneFailed {
+                    // The phone rejected the gadget's layout: retrying at once would loop.
+                    Task { [weak self] in
+                        try? await Task.sleep(for: Self.failedLayoutRetryDelay)
+                        guard let self, self.staysConnected, self.manager.state == .poweredOn,
+                              peripheral.state == .disconnected else { return }
+                        self.manager.connect(peripheral)
+                    }
+                } else {
+                    manager.connect(peripheral)
+                }
+            }
         }
 
         private func ready() {
@@ -290,6 +372,7 @@
 
         private func fail(_ error: ConsoleError) {
             resumeConnect(throwing: error)
+            pendingFailure = error
             disconnect()
         }
 
@@ -315,7 +398,7 @@
             nonisolated(unsafe) let service = peripheral.services?.first { $0.uuid == GadgetUUID.service }
             MainActor.assumeIsolated {
                 guard let service else { return fail(.disconnected) }
-                peripheral.discoverCharacteristics([GadgetUUID.command, GadgetUUID.reply], for: service)
+                peripheral.discoverCharacteristics([GadgetUUID.command, GadgetUUID.reply, GadgetUUID.relay], for: service)
             }
         }
 
@@ -331,6 +414,12 @@
                 else { return fail(.disconnected) }
                 command = cmd
                 peripheral.setNotifyValue(true, for: reply)
+                // Optional: firmware without the relay has no such characteristic.
+                if let relay = chars.first(where: { $0.uuid == GadgetUUID.relay }) {
+                    relayCharacteristic = relay
+                    peripheral.setNotifyValue(true, for: relay)
+                    peripheral.readValue(for: relay)  // the flag may already be up
+                }
             }
         }
 
@@ -338,7 +427,9 @@
             _ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?
         ) {
             let mapped = Self.map(error)
+            let isReply = characteristic.uuid == GadgetUUID.reply
             MainActor.assumeIsolated {
+                guard isReply else { return }
                 if let mapped { fail(mapped) } else { ready() }
             }
         }
@@ -357,6 +448,14 @@
         nonisolated func peripheral(
             _ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?
         ) {
+            if characteristic.uuid == GadgetUUID.relay {
+                guard error == nil, let value = characteristic.value, value.count >= 3 else { return }
+                let base = value.startIndex
+                let psm = UInt16(value[base]) | UInt16(value[base + 1]) << 8
+                let wanted = value[base + 2] & 1 == 1
+                MainActor.assumeIsolated { onRelayWanted?(psm, wanted) }
+                return
+            }
             guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
             MainActor.assumeIsolated {
                 for text in assembler.feed(value) {
@@ -367,6 +466,134 @@
                     } else {
                         replies.append(reply)
                     }
+                }
+            }
+        }
+
+        nonisolated func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+            nonisolated(unsafe) let peripheral = peripheral
+            let ours = invalidatedServices.contains { $0.uuid == GadgetUUID.service }
+            MainActor.assumeIsolated {
+                guard ours else { return }
+                command = nil
+                relayCharacteristic = nil
+                isReady = false
+                peripheral.discoverServices([GadgetUUID.service])
+            }
+        }
+
+        nonisolated func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
+            nonisolated(unsafe) let channel = channel
+            let mapped = Self.map(error)
+            MainActor.assumeIsolated {
+                guard let w = relayOpenWaiter else {
+                    // Opened after a timeout: nobody wants it.
+                    channel?.inputStream.close()
+                    channel?.outputStream.close()
+                    return
+                }
+                relayOpenWaiter = nil
+                if let channel, mapped == nil { w.resume(returning: L2CAPRelayChannel(channel)) }
+                else { w.resume(throwing: mapped ?? ConsoleError.disconnected) }
+            }
+        }
+    }
+
+    /// A gadget's relay channel: the L2CAP channel's two streams, on the main run loop.
+    @MainActor
+    final class L2CAPRelayChannel: NSObject, RelayChannel, StreamDelegate {
+        /// Bytes queued for the gadget before `write` refuses a non-urgent frame: Hermes
+        /// is sending faster than Bluetooth carries (hardware measured ~6 KB/s downlink).
+        static let maxQueued = 512 * 1024
+
+        /// Nothing is read until someone listens: the gadget's first frame must not be lost.
+        var onBytes: ((Data) -> Void)? {
+            // Next turn, so the listener is fully wired before buffered bytes arrive.
+            didSet { if onBytes != nil { DispatchQueue.main.async { [weak self] in self?.readAll() } } }
+        }
+        var onClosed: (() -> Void)?
+        /// Holding the channel keeps it open.
+        private var channel: CBL2CAPChannel?
+        /// Frames for the gadget, kept whole; pings and pongs go first.
+        private var queue = RelayFrameQueue(capacity: L2CAPRelayChannel.maxQueued)
+        private var done = false
+        private var streams: [Stream] {
+            guard let channel else { return [] }
+            return [channel.inputStream, channel.outputStream].compactMap { $0 as Stream? }
+        }
+
+        init(_ channel: CBL2CAPChannel) {
+            self.channel = channel
+            super.init()
+            for stream in streams {
+                stream.delegate = self
+                stream.schedule(in: .main, forMode: .default)
+                stream.open()
+            }
+        }
+
+        func write(_ frame: Data, urgent: Bool) -> Bool {
+            guard !done, queue.push(frame, urgent: urgent) else { return false }
+            pump()
+            return true
+        }
+
+        func discardQueued() {
+            queue.discardUnstarted()
+        }
+
+        func close() {
+            guard !done else { return }
+            done = true
+            shutDown()
+        }
+
+        private func pump() {
+            guard let out = channel?.outputStream else { return }
+            while !done, !queue.isEmpty, out.hasSpaceAvailable {
+                let n = queue.withNextBytes { out.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) } ?? 0
+                if n < 0 { return ended() }
+                if n == 0 { return }
+                queue.advance(n)
+            }
+        }
+
+        private func readAll() {
+            guard onBytes != nil, let input = channel?.inputStream else { return }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while !done, input.hasBytesAvailable {
+                let n = input.read(&buffer, maxLength: buffer.count)
+                if n < 0 { return ended() }
+                if n == 0 { return }
+                onBytes?(Data(buffer[0..<n]))
+            }
+        }
+
+        private func ended() {
+            guard !done else { return }
+            done = true
+            shutDown()
+            onClosed?()
+        }
+
+        private func shutDown() {
+            for stream in streams {
+                stream.delegate = nil
+                stream.close()
+                stream.remove(from: .main, forMode: .default)
+            }
+            queue.removeAll()
+            channel = nil  // releases the radio channel
+        }
+
+        nonisolated func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+            let event = eventCode
+            MainActor.assumeIsolated {
+                switch event {
+                case .hasBytesAvailable: readAll()
+                case .hasSpaceAvailable: pump()
+                case .endEncountered, .errorOccurred: ended()
+                default: break
                 }
             }
         }

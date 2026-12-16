@@ -20,10 +20,11 @@ public struct GadgetStatus: Decodable, Equatable, Sendable {
     public var phone: PhoneState?
     /// The firmware's fatal error (`fatal_` in app.cpp), when it has one.
     public var error: String?
+    public var relay: RelayStatus?
 
     enum CodingKeys: String, CodingKey {
         case deviceID = "device_id", name, board, firmware, phase, screen, paired, server, network
-        case pairingCode = "pairing_code", unpairedReason = "unpaired_reason", phone, error
+        case pairingCode = "pairing_code", unpairedReason = "unpaired_reason", phone, error, relay
     }
 }
 
@@ -36,6 +37,30 @@ public struct PhoneState: Decodable, Equatable, Sendable {
         self.paired = paired
         self.connected = connected
         self.pairing = pairing
+    }
+}
+
+/// `status.relay`, on firmware with the phone relay (SDK docs/protocol.md, "Choosing the link").
+public struct RelayStatus: Decodable, Equatable, Sendable {
+    /// The mode in effect: `auto`, `wifi` or `phone` (`wifi` when the relay didn't start).
+    public var link: String
+    /// The phone is carrying an open session.
+    public var active: Bool
+    public var sinceMs: Int
+    /// The last session's end, `reason: detail`, or empty.
+    public var lastError: String
+    public var encodeMaxUs: Int?
+
+    public init(link: String, active: Bool, sinceMs: Int, lastError: String, encodeMaxUs: Int?) {
+        self.link = link
+        self.active = active
+        self.sinceMs = sinceMs
+        self.lastError = lastError
+        self.encodeMaxUs = encodeMaxUs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case link, active, sinceMs = "since_ms", lastError = "last_error", encodeMaxUs = "encode_max_us"
     }
 }
 

@@ -44,4 +44,13 @@ public protocol GadgetLinking: AnyObject {
     /// Sends one line and waits for its reply. Calls are serialized: the
     /// firmware takes one line at a time. Throws `ConsoleError`.
     func send(_ command: ConsoleCommand) async throws -> ConsoleReply
+    /// Keep a standing connection: reconnect whenever the gadget is in range, with
+    /// no timeout, even while Mercury is suspended. Set for every saved gadget, so
+    /// the gadget can count on a connected phone for its relay.
+    var staysConnected: Bool { get set }
+    /// The gadget's relay characteristic changed or was read. Carries the channel's PSM and
+    /// whether "relay wanted" is up. The device lowers it once the channel opens or it gives up.
+    var onRelayWanted: ((UInt16, Bool) -> Void)? { get set }
+    /// Opens the gadget's L2CAP relay channel. Throws `ConsoleError`.
+    func openRelayChannel(psm: UInt16) async throws -> any RelayChannel
 }

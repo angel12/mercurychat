@@ -83,7 +83,9 @@ Push notifications are off until you turn them on in **Notifications**. When the
 
 ## Hermes Gadgets (Bluetooth, optional)
 
-If you add a gadget, Mercury Chat talks to it over Bluetooth only. Wi-Fi network names and passwords, and the Hermes address you enter, go to the gadget and nowhere else; Mercury Chat doesn't keep the passwords. It remembers each gadget's name and ID on this device.
+If you add a gadget, Mercury Chat talks to it over Bluetooth only. Wi-Fi network names and passwords go to the gadget and nowhere else, and Mercury Chat doesn't keep the passwords. The Hermes address you enter is sent to the gadget, and Mercury Chat uses it only to carry that gadget's connection, as described below. It remembers each gadget's name and ID on this device.
+
+When a gadget can't reach Hermes over its own Wi-Fi, Mercury Chat can carry its connection: it connects to the Hermes address the gadget is set up with, and nowhere else, and passes the gadget's messages through, including microphone audio, without keeping them.
 
 ## Network and transport
 

@@ -24,6 +24,7 @@ let package = Package(
         // Hermes Gadget over Bluetooth: console wire format, status models and
         // the central/link protocols. Foundation only, so it tests on any host.
         .target(name: "GadgetCore"),
-        .testTarget(name: "GadgetCoreTests", dependencies: ["GadgetCore"]),
+        // Fixtures/relay-vectors.json is a copy of the SDK's docs/relay-vectors.json.
+        .testTarget(name: "GadgetCoreTests", dependencies: ["GadgetCore"], resources: [.copy("Fixtures")]),
     ]
 )
