@@ -222,7 +222,7 @@ struct ReplayLosslessTests {
         harness.fetchesBeforeDrop = historyFetches.count
         try #require(harness.fetchesBeforeDrop == 1)
         harness.deliverTurn("before the drop", from: 7)
-        try #require(await eventually(within: 2) { harness.replies() == ["before the drop"] })
+        try #require(await eventually { harness.replies() == ["before the drop"] })
         return harness
     }
 
@@ -239,7 +239,7 @@ struct ReplayLosslessTests {
         // The same runtime came back with (possibly) fresh numbering: the old
         // watermark must not swallow its low seqs.
         harness.deliverTurn("after the fallback", from: 1)
-        let landed = await eventually(within: 2) {
+        let landed = await eventually {
             harness.replies().contains("after the fallback")
         }
         #expect(landed, "a low-seq event after fallback was dropped: \(harness.replies())")
@@ -260,7 +260,7 @@ struct ReplayLosslessTests {
 
         #expect(harness.resumes == 2)
         #expect(!harness.refetchedHistory)
-        let landed = await eventually(within: 2) {
+        let landed = await eventually {
             harness.replies() == ["before the drop", "while away"]
         }
         #expect(landed, "replayed turn missing: \(harness.replies())")
@@ -331,7 +331,7 @@ struct ReplayLosslessTests {
         #expect(!harness.replies().contains("while away"), "replayed across a gateway restart")
 
         harness.deliverTurn("after the restart", from: 1)
-        let landed = await eventually(within: 2) {
+        let landed = await eventually {
             harness.replies().contains("after the restart")
         }
         #expect(landed, "a low-seq event after the restart was dropped: \(harness.replies())")
@@ -412,7 +412,7 @@ struct ReplayLosslessTests {
         #expect(asked.first?.params["replay_epoch"] == "S1")
         #expect(harness.resumes == 2, "expected only the replay's rebind")
         #expect(!harness.refetchedHistory, "a new process epoch voided the canonical watermark")
-        let landed = await eventually(within: 2) {
+        let landed = await eventually {
             harness.replies() == ["before the drop", "while away"]
         }
         #expect(landed, "the canonical replay was not used: \(harness.replies())")

@@ -499,9 +499,16 @@ private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
 /// Poll until `condition` holds. Socket callbacks land on background queues
 /// and the update pump hops back to the MainActor, so state a test is waiting
 /// on becomes true a few hops after the call that caused it.
+///
+/// The deadline only bounds how long a broken test takes to fail: a passing
+/// wait returns as soon as its condition holds. Swift Testing starts the
+/// whole target at once, and nearly every suite shares the one MainActor, so
+/// on a 3-core CI runner an ordinary wait can sit 10 s or more behind other
+/// tests' work. Keep it well past that and inside the suites' 1-minute
+/// `timeLimit`, and don't pass a shorter one for a wait that must succeed.
 @MainActor
 func eventually(
-    within seconds: TimeInterval = 10, _ condition: @MainActor () -> Bool
+    within seconds: TimeInterval = 30, _ condition: @MainActor () -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while Date() < deadline {

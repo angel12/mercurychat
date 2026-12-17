@@ -158,7 +158,7 @@ struct MultiWindowChatTests {
 
         // Closing one window's chat must not unregister (or close) the other.
         model.closeChat(a)
-        #expect(await eventually(within: 3) { closes(server, "rt-a") == 1 })
+        #expect(await eventually { closes(server, "rt-a") == 1 })
         pushTitle(server, "rt-b", "B2")
         #expect(await eventually { b.store.title == "B2" }, "closing A cleared B's recipient")
         #expect(closes(server, "rt-b") == 0)
@@ -221,7 +221,7 @@ struct MultiWindowChatTests {
         #expect(await eventually { b.store.title == "still live" })
 
         model.closeChat(b)
-        #expect(await eventually(within: 3) { closes(server, "rt-a") == 1 })
+        #expect(await eventually { closes(server, "rt-a") == 1 })
         try await Task.sleep(for: .milliseconds(300))
         #expect(closes(server, "rt-a") == 1)
     }
@@ -323,7 +323,7 @@ struct MultiWindowChatTests {
         server.dropSockets()
         // No seq watermark, so each chat takes the full re-resume path.
         #expect(
-            await eventually(within: 10) {
+            await eventually {
                 script.resumeCount("stored-a") >= 2 && script.resumeCount("stored-b") >= 2
             }, "a window's chat never re-bound after the reconnect")
     }
