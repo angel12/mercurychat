@@ -243,7 +243,7 @@ struct BotRefreshCoalescingTests {
         await model.loadBots()
         #expect(listCount(server) == baseline)  // still throttled
 
-        #expect(await eventually(within: 8) { model.bots.first?.metaTitle == "Remote" })
+        #expect(await eventually { model.bots.first?.metaTitle == "Remote" })
         try? await Task.sleep(for: .milliseconds(300))
         #expect(listCount(server) == baseline + 1)
     }
