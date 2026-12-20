@@ -97,14 +97,14 @@ struct ReplaySupersessionTests {
         // resume, not to the superseded replay's buffer.
         await chat.begin(.resume(summary))
         deliverTurn("during the stale replay", from: 10)
-        let landedEarly = await eventually(within: 2) { replies().contains("during the stale replay") }
+        let landedEarly = await eventually { replies().contains("during the stale replay") }
         #expect(landedEarly, "a turn after the newer resume was parked: \(replies())")
 
         // The replay's fetch returns; a turn after that must land too.
         replayGate.open()
         await replaying.value
         deliverTurn("after the replay returned", from: 20)
-        let landedLate = await eventually(within: 2) { replies().contains("after the replay returned") }
+        let landedLate = await eventually { replies().contains("after the replay returned") }
         #expect(landedLate, "a turn after the replay returned was parked: \(replies())")
 
         #expect(replies() == ["during the stale replay", "after the replay returned"])

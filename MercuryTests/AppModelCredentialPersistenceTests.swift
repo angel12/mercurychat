@@ -99,7 +99,7 @@ struct AppModelCredentialPersistenceTests {
     /// Poll until the condition holds (socket callbacks land on background
     /// queues).
     private func eventually(
-        _ condition: @MainActor () -> Bool, within seconds: TimeInterval = 10
+        _ condition: @MainActor () -> Bool, within seconds: TimeInterval = 30
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {

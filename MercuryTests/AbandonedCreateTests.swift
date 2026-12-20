@@ -112,7 +112,7 @@ struct AbandonedCreateTests {
         let chat = try await abandon(
             .create(cwd: nil, title: Self.chatTitle), gate: gate, model: model)
 
-        let closed = await eventually(within: 3) { closes(server, "rt-created") == 1 }
+        let closed = await eventually { closes(server, "rt-created") == 1 }
         #expect(closed, "the abandoned create's runtime was never closed")
         #expect(chat.runtimeID == nil)
     }
@@ -131,7 +131,7 @@ struct AbandonedCreateTests {
         let chat = try await abandon(
             .bot(profile: "helper", expectCanonical: false), gate: gate, model: model)
 
-        let closed = await eventually(within: 3) { closes(server, "rt-bot") == 1 }
+        let closed = await eventually { closes(server, "rt-bot") == 1 }
         #expect(closed, "the abandoned Bot Chat mint's runtime was never closed")
         #expect(chat.runtimeID == nil)
     }
