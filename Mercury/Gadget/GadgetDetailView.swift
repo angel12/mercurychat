@@ -60,8 +60,10 @@
             }
         }
 
+        private var localOnly: Set<String> { gadgets.entry(id)?.localOnly ?? [] }
+
         private var settingsSection: some View {
-            Section("Settings") {
+            Section {
                 TextField("Name", text: binding("name")).onSubmit {
                     // An empty name would erase the key and reset it to the default.
                     guard !(settings["name"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty else { return }
@@ -86,20 +88,42 @@
                     ForEach(["auto", "en", "es", "de"], id: \.self) { Text($0).tag($0) }
                 }
                 if gadgets.entry(id)?.status?.relay != nil {
-                    Picker("Reach Hermes", selection: binding("link", saving: true)) {
-                        Text("Wi-Fi, or this iPhone").tag("auto")
-                        Text("Wi-Fi only").tag("wifi")
-                        Text("This iPhone only").tag("phone")
+                    if localOnly.contains("link") {
+                        LabeledContent("Reach Hermes", value: Self.linkLabels[settings["link"] ?? ""] ?? settings["link"] ?? "")
+                    } else {
+                        Picker("Reach Hermes", selection: binding("link", saving: true)) {
+                            ForEach(["auto", "wifi", "phone"], id: \.self) { Text(Self.linkLabels[$0]!).tag($0) }
+                        }
                     }
                 }
-                TextField("Hermes address", text: binding("server"))
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    .onSubmit { provision { (try await gadgets.setServer(settings["server"] ?? "", on: id), nil) } }
+                if localOnly.contains("server") {
+                    LabeledContent("Hermes address", value: settings["server"] ?? "").textSelection(.enabled)
+                } else {
+                    TextField("Hermes address", text: binding("server"))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        .onSubmit { provision { (try await gadgets.setServer(settings["server"] ?? "", on: id), nil) } }
+                }
+            } header: {
+                Text("Settings")
+            } footer: {
+                if let note = Self.usbNote(localOnly) { Text(note) }
             }
         }
 
+        private static let linkLabels = ["auto": "Wi-Fi, or this iPhone", "wifi": "Wi-Fi only", "phone": "This iPhone only"]
+
+        /// Where to change what this gadget won't take from a phone.
+        static func usbNote(_ localOnly: Set<String>) -> String? {
+            var commands: [String] = []
+            if localOnly.contains("server") { commands.append("`set server <address>`") }
+            if localOnly.contains("link") { commands.append("`set link auto`, `wifi` or `phone`") }
+            guard !commands.isEmpty else { return nil }
+            return "This gadget changes these only over its USB console: \(commands.joined(separator: "; "))."
+        }
+
         private var wifiSection: some View {
-            Section("Wi-Fi") {
+            let readOnly = localOnly.contains("wifi")
+            return Section {
                 ForEach(wifi?.networks ?? []) { net in
                     HStack {
                         Text(net.ssid)
@@ -107,22 +131,30 @@
                         if net.ssid == wifi?.current { Image(systemName: "checkmark") }
                     }
                     .swipeActions {
-                        Button("Forget", role: .destructive) { act { try await gadgets.forgetWifi(net.ssid, on: id) } }
-                        Button("Join") { act { _ = try await gadgets.send(.wifiJoin(ssid: net.ssid), to: id).requireOK() } }
+                        if !readOnly {
+                            Button("Forget", role: .destructive) { act { try await gadgets.forgetWifi(net.ssid, on: id) } }
+                            Button("Join") { act { try await gadgets.joinSavedWifi(net.ssid, on: id) } }
+                        }
                     }
                 }
-                TextField("Add network", text: $newSSID).textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("Password", text: $newPassword)
-                Button("Add and join") {
-                    let ssid = newSSID
-                    provision {
-                        let outcome = try await gadgets.joinWifi(ssid: ssid, password: newPassword, on: id)
-                        newSSID = ""
-                        newPassword = ""
-                        return (outcome, ssid)
+                if !readOnly {
+                    TextField("Add network", text: $newSSID).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    SecureField("Password", text: $newPassword)
+                    Button("Add and join") {
+                        let ssid = newSSID
+                        provision {
+                            let outcome = try await gadgets.joinWifi(ssid: ssid, password: newPassword, on: id)
+                            newSSID = ""
+                            newPassword = ""
+                            return (outcome, ssid)
+                        }
                     }
+                    .disabled(newSSID.isEmpty)
                 }
-                .disabled(newSSID.isEmpty)
+            } header: {
+                Text("Wi-Fi")
+            } footer: {
+                if readOnly { Text(GadgetText.wifiOnGadget) }
             }
         }
 
@@ -142,7 +174,18 @@
         }
 
         private func save(_ key: String) {
-            act { try await gadgets.apply(key, settings[key] ?? "", on: id) }
+            Task {
+                error = nil
+                do { try await gadgets.apply(key, settings[key] ?? "", on: id) } catch {
+                    self.error = GadgetText.error(error)
+                    await reread(key)
+                }
+            }
+        }
+
+        /// Shows the gadget's own value again after it refused a change.
+        private func reread(_ key: String) async {
+            if let value = try? await gadgets.setting(key, on: id) { settings[key] = value }
         }
 
         /// Runs a Wi-Fi or server change, which can take up to 45 s, with a
@@ -166,6 +209,7 @@
                     await load()
                 } catch {
                     self.error = GadgetText.error(error)
+                    await reread("server")
                 }
             }
         }

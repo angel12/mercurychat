@@ -35,9 +35,18 @@ public enum ConsoleReply: Equatable, Sendable {
     /// The firmware's answer when it couldn't take the line within 3 s.
     public var isBusy: Bool { self == .error("device busy") }
 
+    /// Firmware that keeps a command to its own controls and USB console
+    /// refuses it over Bluetooth with `@error … requires USB` or
+    /// `@error … requires the watch or USB`.
+    public var isLocalOnlyRefusal: Bool {
+        guard case .error(let message) = self else { return false }
+        return message.hasSuffix("requires USB") || message.hasSuffix("requires the watch or USB")
+    }
+
     public func requireOK() throws {
         switch self {
         case .ok: return
+        case .error(let message) where isLocalOnlyRefusal: throw ConsoleError.localOnly(message)
         case .error(let message): throw ConsoleError.device(message)
         default: throw ConsoleError.unexpectedReply(self)
         }
@@ -54,6 +63,9 @@ public enum ConsoleError: Error, Equatable, Sendable {
     case authenticationRequired
     case disconnected
     case device(String)
+    /// The gadget takes this command only from its own controls or its USB
+    /// console, not from a phone: the firmware's message.
+    case localOnly(String)
     case unexpectedReply(ConsoleReply)
 }
 

@@ -28,6 +28,23 @@ struct ConsoleTests {
         #expect(throws: ConsoleError.unexpectedReply(.text("?"))) { try ConsoleReply.text("?").requireOK() }
     }
 
+    @Test func localOnlyRefusals() {
+        // The firmware's refusals of phone commands (app.cpp, Bluetooth console).
+        for message in [
+            "gateway configuration requires USB", "Wi-Fi configuration requires USB", "reset requires USB",
+            "Wi-Fi setup requires the watch or USB",
+        ] {
+            #expect(ConsoleReply.error(message).isLocalOnlyRefusal)
+            #expect(throws: ConsoleError.localOnly(message)) { try ConsoleReply.error(message).requireOK() }
+        }
+        // Retry hints and other errors stay device errors.
+        for message in ["phone forget: bond removal unconfirmed; restart and retry over USB", "unknown key", "device busy"] {
+            #expect(!ConsoleReply.error(message).isLocalOnlyRefusal)
+            #expect(throws: ConsoleError.device(message)) { try ConsoleReply.error(message).requireOK() }
+        }
+        #expect(!ConsoleReply.ok("requires USB").isLocalOnlyRefusal)
+    }
+
     @Test func quotesLikeTheFirmware() {
         #expect(ConsoleCommand.quote("My Wifi") == "\"My Wifi\"")
         #expect(ConsoleCommand.quote("a\"b\\c") == "\"a\\\"b\\\\c\"")

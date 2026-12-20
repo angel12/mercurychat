@@ -45,6 +45,33 @@ struct GadgetProvisioningTests {
         #expect(try await manager.setServer("wss://h.ts.net/gadget", on: id) == .online)
     }
 
+    @Test func wifiRefusedAsLocalOnlyIsNoted() async throws {
+        link.queue(#"wifi add "Home""#, .error("Wi-Fi configuration requires USB"))
+        await #expect(throws: ConsoleError.localOnly("Wi-Fi configuration requires USB")) {
+            try await manager.joinWifi(ssid: "Home", password: nil, on: id)
+        }
+        #expect(manager.entry(id)?.localOnly == ["wifi"])
+        #expect(!link.sent.contains(#"wifi join "Home""#))
+    }
+
+    @Test func serverAndLinkRefusedAsLocalOnlyAreNoted() async throws {
+        link.queue("set server ws://10.0.0.2:8765/gadget", .error("gateway configuration requires USB"))
+        link.queue("set link phone", .error("gateway configuration requires USB"))
+        await #expect(throws: ConsoleError.localOnly("gateway configuration requires USB")) {
+            _ = try await manager.setServer("ws://10.0.0.2:8765/gadget", on: id)
+        }
+        await #expect(throws: ConsoleError.localOnly("gateway configuration requires USB")) {
+            try await manager.apply("link", "phone", on: id)
+        }
+        #expect(manager.entry(id)?.localOnly == ["server", "link"])
+    }
+
+    @Test func otherRefusalsAreNotLocalOnly() async throws {
+        link.queue("set link phone", .error("unknown key"))
+        await #expect(throws: ConsoleError.device("unknown key")) { try await manager.apply("link", "phone", on: id) }
+        #expect(manager.entry(id)?.localOnly.isEmpty == true)
+    }
+
     @Test func failureCarriesFirmwareError() async throws {
         link.queue(#"wifi add "Home""#, .ok("wifi add"))
         link.queue(#"wifi join "Home""#, .ok("wifi join"))

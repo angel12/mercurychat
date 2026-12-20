@@ -50,7 +50,26 @@
             }
         }
 
-        private var wifiStep: some View {
+        private var localOnly: Set<String> { id.flatMap { gadgets.entry($0)?.localOnly } ?? [] }
+
+        @ViewBuilder private var wifiStep: some View {
+            if localOnly.contains("wifi") {
+                Section("Wi-Fi (2.4 GHz)") { Text(GadgetText.wifiOnGadget) }
+                Section {
+                    Button("Check again") {
+                        run {
+                            if try await gadgets.refreshStatus(id!).network { step = .server }
+                            else { error = "The gadget isn't on Wi-Fi yet." }
+                        }
+                    }
+                    Button("Skip: it already has Wi-Fi") { step = .server }
+                }
+            } else {
+                wifiForm
+            }
+        }
+
+        private var wifiForm: some View {
             Group {
                 Section("Wi-Fi (2.4 GHz)") {
                     TextField("Network name", text: $ssid).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -67,7 +86,25 @@
             }
         }
 
-        private var serverStep: some View {
+        @ViewBuilder private var serverStep: some View {
+            if localOnly.contains("server") {
+                Section {
+                    Text("This gadget takes its Hermes address only over USB. Connect it to a computer, open its console (`hermes-gadget console`), and run:")
+                    Text("set server \(server.isEmpty ? "<address>" : server)").font(.body.monospaced()).textSelection(.enabled)
+                    Button("Check again") {
+                        run { finish(try await gadgets.waitForHermes(id!, timeout: GadgetManager.provisionTimeout), next: nil) }
+                    }
+                } header: {
+                    Text("Hermes address")
+                } footer: {
+                    Text("Run `hermes gadget info` on the Hermes computer for this address.")
+                }
+            } else {
+                serverForm
+            }
+        }
+
+        private var serverForm: some View {
             Section {
                 TextField("ws://192.168.1.20:8765/gadget", text: $server)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

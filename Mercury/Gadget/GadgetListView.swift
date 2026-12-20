@@ -81,6 +81,10 @@
             }
         }
 
+        /// For a gadget that won't take Wi-Fi changes from a phone.
+        static let wifiOnGadget =
+            "This gadget joins Wi-Fi only from its own settings: on the gadget, open Settings › Wi-Fi setup and follow the screen. Or use its USB console: `wifi add \"name\" \"password\"`, then `wifi join \"name\"`."
+
         static func error(_ error: Error) -> String {
             if let console = error as? ConsoleError {
                 switch console {
@@ -89,6 +93,7 @@
                 case .timeout: return "The gadget didn't answer."
                 case .notConnected, .disconnected: return "The gadget isn't connected."
                 case .device(let message): return message
+                case .localOnly: return "The gadget takes that only from its own settings or its USB console, not from a phone."
                 case .lineTooLong: return "That line is longer than 256 bytes."
                 case .containsNewline: return "Send one line at a time."
                 case .unexpectedReply(let reply): return "Unexpected reply: \(reply)"
