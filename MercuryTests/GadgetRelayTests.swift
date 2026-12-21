@@ -238,6 +238,19 @@ struct GadgetRelayTests {
         #expect(awake.last == false)
     }
 
+    /// About to be suspended: a suspended app never answers the gadget, and L2CAP data
+    /// doesn't wake it, so the channel is closed while it still can be.
+    @Test func runningOutOfBackgroundTimeClosesTheChannel() async throws {
+        link.queue("status", GadgetFixtures.status())
+        await startRelay()
+        try #require(sockets.made.last).onOpen?()
+        manager.backgroundTimeRanOut()
+        #expect(link.relayChannel.frames.last?.type == .closed)
+        #expect(link.relayChannel.closed)
+        #expect(manager.entry(id)?.relayState == .idle)
+        #expect(awake.last == false)
+    }
+
     @Test func theLinkSettingIsChecked() async throws {
         await #expect(throws: GadgetInputError.notAChoice("link")) { try await manager.apply("link", "bogus", on: id) }
         link.queue("set link phone", .ok("link"))

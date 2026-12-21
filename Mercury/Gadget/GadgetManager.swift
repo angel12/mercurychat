@@ -24,6 +24,10 @@ final class GadgetManager {
         var relayState: RelaySession.State = .idle
         /// How the phone's last relay session ended.
         var relayError: String?
+        /// What this gadget refused from the phone as local-only (its own
+        /// controls or USB console): `"wifi"`, `"server"` or `"link"`. Learned
+        /// from the refusal, since older firmware takes all three.
+        var localOnly: Set<String> = []
         var id: UUID { known.peripheralID }
     }
 
@@ -280,6 +284,7 @@ final class GadgetManager {
             self?.noteRelayActivity()
         }
         session.onEnded = { [weak self, weak session] in
+            RelayLog.note("relay session ended: \(session?.lastError ?? "-")")
             guard let self else { return }
             if let session, self.relays[id] === session { self.relays[id] = nil }
             self.update(id) {
@@ -306,6 +311,14 @@ final class GadgetManager {
         for session in relays.values { session.tick(now: now) }
         noteRelayActivity()
         if !pendingRelays.isEmpty, relayRetryAt.map({ now >= $0 }) ?? true { serveRelayRequests() }
+    }
+
+    /// Mercury's background time is up and iOS is about to suspend it. A suspended app
+    /// never answers the gadget, and L2CAP data doesn't wake it (only GATT events do), so
+    /// the channel would sit open but dead. Closing it now lets the gadget raise its relay
+    /// flag again, which wakes Mercury, the next time it needs Hermes.
+    func backgroundTimeRanOut() {
+        for session in relays.values { session.closeChannel(detail: "phone app suspended") }
     }
 
     private func noteRelayActivity() {
@@ -397,14 +410,16 @@ extension GadgetManager {
 
     func joinWifi(ssid: String, password: String?, on id: UUID) async throws -> ProvisionOutcome {
         guard !ssid.trimmingCharacters(in: .whitespaces).isEmpty else { throw GadgetInputError.emptySSID }
-        try await send(.wifiAdd(ssid: ssid, password: password), to: id).requireOK()
-        try await send(.wifiJoin(ssid: ssid), to: id).requireOK()
+        try await localOnly("wifi", on: id) {
+            try await send(.wifiAdd(ssid: ssid, password: password), to: id).requireOK()
+            try await send(.wifiJoin(ssid: ssid), to: id).requireOK()
+        }
         return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true, untilNetwork: true)
     }
 
     func setServer(_ url: String, on id: UUID) async throws -> ProvisionOutcome {
         try Self.validateServer(url)
-        try await send(.set("server", url), to: id).requireOK()
+        try await localOnly("server", on: id) { try await send(.set("server", url), to: id).requireOK() }
         return try await waitForHermes(id, timeout: Self.provisionTimeout, settleFirst: true)
     }
 
@@ -477,7 +492,7 @@ extension GadgetManager {
             guard let n = Int(value), range.contains(n) else { throw GadgetInputError.outOfRange(key) }
         }
         if let allowed = Self.choices[key], !allowed.contains(value) { throw GadgetInputError.notAChoice(key) }
-        try await send(.set(key, value), to: id).requireOK()
+        try await localOnly(key, on: id) { try await send(.set(key, value), to: id).requireOK() }
     }
 
     func setting(_ key: String, on id: UUID) async throws -> String {
@@ -489,7 +504,23 @@ extension GadgetManager {
     }
 
     func forgetWifi(_ ssid: String, on id: UUID) async throws {
-        try await send(.wifiForget(ssid: ssid), to: id).requireOK()
+        try await localOnly("wifi", on: id) { try await send(.wifiForget(ssid: ssid), to: id).requireOK() }
+    }
+
+    /// Joins a network the gadget already knows.
+    func joinSavedWifi(_ ssid: String, on id: UUID) async throws {
+        try await localOnly("wifi", on: id) { try await send(.wifiJoin(ssid: ssid), to: id).requireOK() }
+    }
+
+    /// Runs `work`; if the gadget refuses it as local-only, notes `what` on
+    /// the entry so the screens stop offering it, and rethrows.
+    private func localOnly(_ what: String, on id: UUID, _ work: () async throws -> Void) async throws {
+        do {
+            try await work()
+        } catch ConsoleError.localOnly(let message) {
+            update(id) { $0.localOnly.insert(what) }
+            throw ConsoleError.localOnly(message)
+        }
     }
 
     /// One line for Gadget details: the phone's side wins, since it's live; the
