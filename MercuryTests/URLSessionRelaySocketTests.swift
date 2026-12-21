@@ -88,7 +88,10 @@ final class EventLog {
 
     func add(_ item: String) { items.append(item) }
 
-    func wait(for prefix: String, timeout: Duration = .seconds(5)) async throws {
+    /// 30 s like `eventually`: the whole target shares the main actor, and
+    /// `EchoServer` runs on the main queue too, so on a loaded CI runner an
+    /// event can wait well past 5 s behind other suites. A hit returns at once.
+    func wait(for prefix: String, timeout: Duration = .seconds(30)) async throws {
         let deadline = ContinuousClock.now + timeout
         while !items.contains(where: { $0.hasPrefix(prefix) }) {
             guard ContinuousClock.now < deadline else { throw CancellationError() }
