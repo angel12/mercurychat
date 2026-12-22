@@ -31,7 +31,7 @@ transmitted to the developer or to any third party.
 | The most recently used server | App preferences | To reconnect automatically when you reopen the app |
 | Servers you explicitly allowed over plaintext HTTP | App preferences | So Mercury Chat does not re-prompt for a warning you already accepted |
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
-| Push notification choices: which servers and profiles have notifications on, and which kinds | App preferences (`pushSettings`) | To remember your notification settings |
+| Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
 | The push installation ID and secret, and a pairing record for each paired profile | Device Keychain | To authenticate to the Mercury Push relay and manage pairings with your server |
 
 Keychain items are written with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: they are
@@ -44,8 +44,8 @@ your conversations.
 
 Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences. Deleting the app removes its app preferences, but Keychain items
-(saved credentials and push pairing records) can remain on the device afterward. To remove them, forget
-each server and turn notifications off (which also revokes the pairings) before deleting the app.
+(saved credentials and push pairing records) can remain on the device afterward. To remove them, turn notifications off,
+wait for any pending removals to finish, then forget each server before deleting the app.
 
 ## Information sent to your Hermes Agent server
 
@@ -79,7 +79,7 @@ Push notifications are off until you turn them on in **Notifications**. When the
 - The relay sees the IP addresses of your device and of your Hermes server when they connect to it, and uses them for rate limiting.
 - Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. Your conversations never go to the relay or to Apple.
 - The installation ID, its secret, and the pairing records are stored in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synchronized).
-- Turning notifications off revokes the pairings. The relay deletes installations that have no pairings, and ones idle for 90 days.
+- Turning notifications off requests removal of each pairing. If the server cannot confirm removal, notifications may still arrive. Mercury shows pending removals in notification settings and retries when it reconnects. You can also retry there manually. The relay deletes installations that have no pairings, and ones idle for 90 days.
 
 ## Hermes Gadgets (Bluetooth, optional)
 

@@ -9,13 +9,14 @@ struct InboxView: View {
     @Environment(WindowNavigation.self) private var navigation
 
     var body: some View {
+        let generation = model.inboxGeneration
         let items = model.inbox?.items ?? []
         List {
             ForEach(items) { item in
-                Button { open(item) } label: { row(item) }
+                Button { open(item, generation: generation) } label: { row(item) }
                     .buttonStyle(.plain)
-                    .swipeActions(edge: .leading) { readToggle(item) }
-                    .contextMenu { readToggle(item) }
+                    .swipeActions(edge: .leading) { readToggle(item, generation: generation) }
+                    .contextMenu { readToggle(item, generation: generation) }
             }
         }
         .overlay {
@@ -64,9 +65,9 @@ struct InboxView: View {
         .accessibilityValue(item.unread ? "Unread" : "")
     }
 
-    private func readToggle(_ item: InboxItem) -> some View {
+    private func readToggle(_ item: InboxItem, generation: Int) -> some View {
         Button {
-            Task { await model.setInboxRead(item, read: item.unread) }
+            Task { await model.setInboxRead(item, read: item.unread, generation: generation) }
         } label: {
             Label(
                 item.unread ? "Mark as Read" : "Mark as Unread",
@@ -76,7 +77,8 @@ struct InboxView: View {
 
     /// Cron-run sessions are excluded from the sessions list, so build the
     /// summary from the id, as a push-tap route does.
-    private func open(_ item: InboxItem) {
+    private func open(_ item: InboxItem, generation: Int) {
+        guard generation == model.inboxGeneration else { return }
         guard
             let session = SessionSummary(
                 json: .object([
@@ -86,6 +88,6 @@ struct InboxView: View {
                 ]))
         else { return }
         navigation.route = .session(session)
-        if item.unread { Task { await model.setInboxRead(item, read: true) } }
+        if item.unread { Task { await model.setInboxRead(item, read: true, generation: generation) } }
     }
 }
