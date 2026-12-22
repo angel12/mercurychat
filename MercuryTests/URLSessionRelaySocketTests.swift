@@ -6,14 +6,19 @@ import Testing
 /// A local WebSocket server: accepts one subprotocol, echoes each message, and closes on "bye".
 final class EchoServer: @unchecked Sendable {
     private let listener: NWListener
-    private let refused = Locked(false)
 
     init(subprotocol: String) throws {
         let ws = NWProtocolWebSocket.Options()
-        let refused = refused
+        let current = Locked<NWConnection?>(nil)
         ws.setClientRequestHandler(.main) { offered, _ in
             guard offered.contains(subprotocol) else {
-                refused.set(true)
+                // Network.framework answers a refused handshake with a 400 but leaves the
+                // socket open, which keeps URLSession waiting for the end of the response.
+                // Timed from the refusal: on a loaded runner the handshake can arrive
+                // long after the connection does.
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                    current.value?.cancel()
+                }
                 return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil)
             }
             return NWProtocolWebSocket.Response(status: .accept, subprotocol: subprotocol)
@@ -22,13 +27,9 @@ final class EchoServer: @unchecked Sendable {
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         listener = try NWListener(using: params, on: .any)
         listener.newConnectionHandler = { connection in
+            current.set(connection)
             connection.start(queue: .main)
             Self.echo(connection)
-            // Network.framework answers a refused handshake with a 400 but leaves the
-            // socket open, which keeps URLSession waiting for the end of the response.
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
-                if refused.value { connection.cancel() }
-            }
         }
     }
 
