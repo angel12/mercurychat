@@ -263,10 +263,11 @@ final class PushCoordinator {
     }
 
     func setPreferences(_ preferences: PushPreferences, server: HermesRESTClient) async {
-        await serialized { await self.performSetPreferences(preferences, server: server) }
+        let gen = generation
+        await serialized { await self.performSetPreferences(preferences, server: server, gen: gen) }
     }
 
-    private func performSetPreferences(_ preferences: PushPreferences, server: HermesRESTClient) async {
+    private func performSetPreferences(_ preferences: PushPreferences, server: HermesRESTClient, gen: Int) async {
         let key = server.endpoint.key
         update(key) { $0.preferences = preferences }
         for record in await pairing.pairings() where record.server == key {
@@ -274,23 +275,29 @@ final class PushCoordinator {
                 _ = try await server.updatePushPreferences(
                     profile: record.profile, deviceID: record.deviceID, preferences)
             } catch {
-                profileStatus[record.profile] = .error(Self.message(for: error))
+                // A confirmed pairing would otherwise bypass the next sync.
+                guard gen == generation else { continue }
+                confirmedThisConnection.remove(record.profile)
+                setStatus(record.profile, .error(Self.message(for: error)), gen)
             }
         }
     }
 
     func setSessionScope(_ scope: PushSessionScope, server: HermesRESTClient) async {
-        await serialized { await self.performSetSessionScope(scope, server: server) }
+        let gen = generation
+        await serialized { await self.performSetSessionScope(scope, server: server, gen: gen) }
     }
 
-    private func performSetSessionScope(_ scope: PushSessionScope, server: HermesRESTClient) async {
+    private func performSetSessionScope(_ scope: PushSessionScope, server: HermesRESTClient, gen: Int) async {
         let key = server.endpoint.key
         update(key) { $0.sessionScope = scope }
         for record in await pairing.pairings() where record.server == key {
             do {
                 _ = try await server.updatePushSessionScope(profile: record.profile, deviceID: record.deviceID, scope)
             } catch {
-                profileStatus[record.profile] = .error(Self.message(for: error))
+                guard gen == generation else { continue }
+                confirmedThisConnection.remove(record.profile)
+                setStatus(record.profile, .error(Self.message(for: error)), gen)
             }
         }
     }
@@ -323,9 +330,12 @@ final class PushCoordinator {
     }
 
     /// Bring the connected server's pairings in line with the user's choices.
-    func sync(server: HermesRESTClient, profiles: [String]) async {
+    func sync(server: HermesRESTClient, profiles: [String], reconnected: Bool = false) async {
         let gen = generation
-        await serialized { await self.performSync(server: server, profiles: profiles, gen: gen) }
+        await serialized {
+            if reconnected, gen == self.generation { self.confirmedThisConnection.removeAll() }
+            await self.performSync(server: server, profiles: profiles, gen: gen)
+        }
     }
 
     private func performSync(server: HermesRESTClient, profiles: [String], gen: Int) async {
@@ -351,7 +361,18 @@ final class PushCoordinator {
                     }
                     switch try await pairing.syncPairing(server: server, profile: profile) {
                     case .paired(let device):
-                        try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+                        // A failed PATCH must not prevent the other setting from converging.
+                        var scopeError: Error?
+                        do {
+                            try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+                        } catch {
+                            scopeError = error
+                        }
+                        if device.preferences != choice.preferences {
+                            _ = try await server.updatePushPreferences(
+                                profile: profile, deviceID: device.deviceID, choice.preferences)
+                        }
+                        if let scopeError { throw scopeError }
                         setStatus(profile, .paired, gen)
                         confirm(profile, gen)
                     case .notPaired:

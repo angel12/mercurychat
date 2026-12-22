@@ -116,6 +116,25 @@ struct GadgetRelayTests {
         #expect(link.relayPSMs.count == 1)
     }
 
+    @Test func failedOpenImmediatelyYieldsToWaitingGadget() async throws {
+        let ids = [id, other].sorted { $0.uuidString < $1.uuidString }
+        let failing = central.fakeLink(ids[0])
+        let waiting = central.fakeLink(ids[1])
+        failing.relayOpenError = .timeout
+        failing.onRelayWanted?(0x0081, true)
+        waiting.onRelayWanted?(0x0082, true)
+        try #require(await eventually { waiting.relayPSMs == [0x0082] })
+        #expect(failing.relayPSMs == [0x0081])
+
+        waiting.onDisconnect?(nil)
+        manager.tickRelays(now: .now)
+        await settle()
+        #expect(failing.relayPSMs.count == 1)
+        failing.relayOpenError = nil
+        manager.tickRelays(now: .now + .seconds(6))
+        #expect(await eventually { failing.relayPSMs.count == 2 })
+    }
+
     @Test func aFailedOpenCanBeRetried() async {
         link.relayOpenError = .timeout
         link.onRelayWanted?(0x0081, true)

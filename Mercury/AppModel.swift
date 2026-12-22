@@ -1349,8 +1349,8 @@ final class AppModel {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
                 }
-                if let key = endpoint?.key, !push.settings(for: key).pendingRevocations.isEmpty {
-                    Task { await self.syncPush() }
+                if let key = endpoint?.key, isReconnect || !push.settings(for: key).pendingRevocations.isEmpty {
+                    Task { await self.syncPush(reconnected: isReconnect) }
                 }
                 self.startInboxPolling(isReconnect: isReconnect)
                 // Every open chat re-binds (#112) — concurrently, so
@@ -2021,11 +2021,11 @@ final class AppModel {
     private(set) var pendingPushSwitch: PendingPushSwitch?
 
     /// A disabled server may still owe confirmation of a device removal.
-    func syncPush() async {
+    func syncPush(reconnected: Bool = false) async {
         guard let connection, let endpoint else { return }
         let choice = push.settings(for: endpoint.key)
         guard !choice.pendingRevocations.isEmpty || (choice.enabled && !profiles.isEmpty) else { return }
-        await push.sync(server: connection.rest, profiles: profiles.map(\.name))
+        await push.sync(server: connection.rest, profiles: profiles.map(\.name), reconnected: reconnected)
     }
 
     /// A running turn or an unsent draft in any open chat.

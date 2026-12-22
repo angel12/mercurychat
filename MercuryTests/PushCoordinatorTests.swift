@@ -172,6 +172,45 @@ struct PushCoordinatorTests {
         #expect(h.coordinator.profileStatus["coder"] == .paired)
     }
 
+    @Test func syncRepairsOnlyFailedPreferenceUpdates() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        let profiles = ["default", "coder"]
+        await h.coordinator.enable(server: h.rest, profiles: profiles)
+        await h.coordinator.setSessionScope(.owned, server: h.rest)
+        let coder = try #require(h.backend.deviceIDs(profile: "coder").first)
+        h.backend.setScope("all", of: coder)
+        let choice = PushPreferences(responseReady: false, cron: false)
+        h.backend.failPreferencesFor = "coder"
+        await h.coordinator.setPreferences(choice, server: h.rest)
+        await h.coordinator.sync(server: h.rest, profiles: profiles)
+        #expect(h.backend.scope(of: coder) == "owned")
+        if case .error = h.coordinator.profileStatus["coder"] {} else {
+            Issue.record("Sync must keep a failed preference update visible")
+        }
+
+        h.backend.failPreferencesFor = nil
+        await h.coordinator.sync(server: h.rest, profiles: profiles)
+        let devices = try await h.rest.pushDevices(profile: "coder")
+        #expect(devices.first?.preferences == choice)
+        #expect(h.coordinator.profileStatus["coder"] == .paired)
+        h.coordinator.resetConnection()
+        await h.coordinator.sync(server: h.rest, profiles: profiles)
+        let patches = h.backend.log.filter { $0.hasPrefix("PATCH") }
+        #expect(patches.filter { $0.hasSuffix("profile=default") }.count == 2)
+    }
+
+    @Test func newConnectionRestoresDriftedPreferencesOnOlderPlugins() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.supportsSessionScope = false
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let id = try #require(h.backend.deviceIDs(profile: "default").first)
+        _ = try await h.rest.updatePushPreferences(
+            profile: "default", deviceID: id, PushPreferences(approval: false))
+        await h.coordinator.sync(server: h.rest, profiles: ["default"], reconnected: true)
+        let devices = try await h.rest.pushDevices(profile: "default")
+        #expect(devices.first?.preferences == PushPreferences())
+    }
+
     @Test func preferencesArePatchedForEveryPairedProfile() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default", "coder"])
@@ -367,15 +406,16 @@ struct PushCoordinatorTests {
         #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server to use this"))
     }
 
-    @Test func syncRestoresADriftedScope() async throws {
+    @Test func syncRetriesAFailedScopeChange() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.setSessionScope(.owned, server: h.rest)
         await h.coordinator.enable(server: h.rest, profiles: ["default"])
         let device = try #require(h.backend.deviceIDs(profile: "default").first)
-        h.backend.setScope("all", of: device)  // e.g. changed from another client
-        h.coordinator.resetConnection()  // a reconnect re-confirms each pairing
+        h.backend.pluginOverride = (503, "{}")
+        await h.coordinator.setSessionScope(.all, server: h.rest)
+        h.backend.pluginOverride = nil
         await h.coordinator.sync(server: h.rest, profiles: ["default"])
-        #expect(h.backend.scope(of: device) == "owned")
+        #expect(h.backend.scope(of: device) == "all")
         #expect(h.coordinator.supportsSessionScope)
     }
 
