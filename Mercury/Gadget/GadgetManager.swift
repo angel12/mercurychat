@@ -213,8 +213,10 @@ final class GadgetManager {
         do {
             let reply = try await link.send(command)
             guard reply.isBusy, retryOnBusy ?? command.isReadOnly else { return reply }
+            try Task.checkCancellation()
             return try await link.send(command)
         } catch let error as ConsoleError {
+            if command == .status { try Task.checkCancellation() }
             mark(id, error)
             throw error
         }
@@ -222,7 +224,16 @@ final class GadgetManager {
 
     @discardableResult
     func refreshStatus(_ id: UUID) async throws -> GadgetStatus {
-        let status = try await send(.status, to: id).decode(GadgetStatus.self, tag: "status")
+        let status = try await readStatus(id)
+        recordStatus(status, for: id)
+        return status
+    }
+
+    private func readStatus(_ id: UUID) async throws -> GadgetStatus {
+        try await send(.status, to: id).decode(GadgetStatus.self, tag: "status")
+    }
+
+    private func recordStatus(_ status: GadgetStatus, for id: UUID) {
         servers[id] = status.server
         let renamed = !status.name.isEmpty && entry(id)?.known.name != status.name
         update(id) {
@@ -232,7 +243,6 @@ final class GadgetManager {
         }
         // Polled every 2 s while provisioning: save only what changed.
         if renamed { persist() }
-        return status
     }
 
     // MARK: Relay
@@ -439,46 +449,76 @@ extension GadgetManager {
     func waitForHermes(
         _ id: UUID, timeout: Duration, settleFirst: Bool = false, untilNetwork: Bool = false
     ) async throws -> ProvisionOutcome {
+        try await pollStatus(id, timeout: timeout, settleFirst: settleFirst) { status in
+            if let code = status.pairingCode { return .needsHermesApproval(code: code) }
+            if untilNetwork && status.network { return .networkUp }
+            return nil
+        }
+    }
+
+    /// Two consecutive status replies without a code mean approval ended.
+    func waitForApproval(_ id: UUID, timeout: Duration = GadgetManager.approvalTimeout) async throws -> ProvisionOutcome {
+        var codeGone = 0
+        return try await pollStatus(id, timeout: timeout, settleFirst: true) { status in
+            codeGone = status.pairingCode == nil ? codeGone + 1 : 0
+            return codeGone >= 2 ? Self.failure(status) : nil
+        }
+    }
+
+    private func pollStatus(
+        _ id: UUID, timeout: Duration, settleFirst: Bool, evaluate: (GadgetStatus) -> ProvisionOutcome?
+    ) async throws -> ProvisionOutcome {
+        try Task.checkCancellation()
+        guard timeout > .zero else { return Self.failure(nil) }
+        let deadline = ContinuousClock.now + timeout
         let polls = Int((timeout / Self.pollInterval).rounded(.up))
         var last: GadgetStatus?
         for poll in 0..<polls {
-            if poll > 0 || settleFirst { try await sleep(Self.pollInterval) }
-            let status: GadgetStatus
+            if poll > 0 || settleFirst {
+                let remaining = deadline - .now
+                guard remaining > .zero else { break }
+                try await sleep(min(Self.pollInterval, remaining))
+            }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { break }
             do {
-                status = try await refreshStatus(id)
+                guard let status = try await pollReply(id, until: deadline) else { break }
+                recordStatus(status, for: id)
+                last = status
+                if status.phase == .online && status.paired { return .online }
+                if let outcome = evaluate(status) { return outcome }
             } catch let error as ConsoleError where Self.isTransient(error) {
                 continue
             }
-            last = status
-            if status.phase == .online && status.paired { return .online }
-            if let code = status.pairingCode { return .needsHermesApproval(code: code) }
-            if untilNetwork && status.network { return .networkUp }
         }
         return Self.failure(last)
     }
 
-    /// Waits for Hermes approval of a gadget that shows a pairing code: polls
-    /// until it is online and paired. Fails if the code disappears without
-    /// that (two polls in a row) or on `timeout`. Transient poll errors count
-    /// as missed polls, as in `waitForHermes`.
-    func waitForApproval(_ id: UUID, timeout: Duration = GadgetManager.approvalTimeout) async throws -> ProvisionOutcome {
-        let polls = Int((timeout / Self.pollInterval).rounded(.up))
-        var last: GadgetStatus?
-        var codeGone = 0
-        for _ in 0..<polls {
-            try await sleep(Self.pollInterval)
-            let status: GadgetStatus
+    /// A Bluetooth write can outlive cancellation. Let the link finish it in
+    /// order without making the setup screen wait for its separate timeout.
+    private func pollReply(_ id: UUID, until deadline: ContinuousClock.Instant) async throws -> GadgetStatus? {
+        let (stream, continuation) = AsyncThrowingStream<GadgetStatus, Error>.makeStream()
+        let read = Task {
             do {
-                status = try await refreshStatus(id)
-            } catch let error as ConsoleError where Self.isTransient(error) {
-                continue
+                try Task.checkCancellation()
+                continuation.yield(try await readStatus(id))
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
             }
-            last = status
-            if status.phase == .online && status.paired { return .online }
-            codeGone = status.pairingCode == nil ? codeGone + 1 : 0
-            if codeGone >= 2 { break }
         }
-        return Self.failure(last)
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            continuation.finish()
+        }
+        defer {
+            read.cancel()
+            timer.cancel()
+        }
+        var iterator = stream.makeAsyncIterator()
+        let status = try await iterator.next()
+        try Task.checkCancellation()
+        return ContinuousClock.now < deadline ? status : nil
     }
 
     /// Hermes's reason if it gave one, else the firmware's own error.

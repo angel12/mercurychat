@@ -548,8 +548,8 @@ struct R23ReplayOrderingTests {
         #expect(controller.clarify == nil)
     }
 
-    @Test("a live event newer than the prompt read still wins after the drain")
-    func newerLiveEventStillAppliesAfterTheDrain() async throws {
+    @Test("a pending question survives a successful or unavailable recheck", arguments: [true, false])
+    func newerLiveEventStillAppliesAfterTheDrain(recheck: Bool) async throws {
         let service = ScriptedSessionService()
         let controller = try await openedController(service: service)
 
@@ -562,6 +562,10 @@ struct R23ReplayOrderingTests {
         enqueuePromptRead(
             service, pendingClarify: Fixtures.clarifyPayload(requestID: "q1", question: "Old?"))
 
+        if recheck {
+            enqueuePromptRead(
+                service, pendingClarify: Fixtures.clarifyPayload(requestID: "q2", question: "New?"))
+        }
         let gate = CallGate()
         service.resumeGate = gate
         let ready = Task { await controller.connectionBecameReady(isReconnect: true) }
@@ -576,51 +580,57 @@ struct R23ReplayOrderingTests {
         #expect(controller.clarify?.requestID == "q2")
     }
 
-    // MARK: Known failure — the silent-resolution defect, tracked separately
-
-    /// A prompt whose frame is emitted after the batch was fetched and
-    /// resolved by another client before the prompt read: the read correctly
-    /// omits it, and the held frame then resurrects it on the drain.
-    ///
-    /// No read order fixes this. The request frame is the only carrier and it
-    /// only ever says "asked" — resolving an approval or answering a clarify
-    /// emits nothing at all — so the client has no fact that can retire the
-    /// frame. It is also **not reconnect-specific**: a continuously connected
-    /// client fed the same server history receives the same request frame,
-    /// never receives a resolution, and shows the same dead sheet. The fix is
-    /// `approval.resolved` / `clarify.resolved` on the gateway plus a
-    /// tombstone here, which is a protocol change tracked on its own issue.
-    ///
-    /// Recorded as a known issue rather than asserted, so that it fails
-    /// loudly on the day the resolution frames land.
-    @Test("a prompt resolved between the batch and the read is resurrected (known)")
-    func promptResolvedInsideTheReadWindowIsResurrected() async throws {
+    @Test("a legacy prompt answered during the read stays closed", arguments: [false, true])
+    func resolvedPromptStaysClosed(approval: Bool) async throws {
         let service = ScriptedSessionService()
         let controller = try await openedController(service: service)
-
         enqueueReconnectResume(service)
-        service.enqueueBatch(
-            Fixtures.replayBatch([
-                Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11)
-            ]))
-        // Read taken after the answer: the registry is empty and correct.
+        service.enqueueBatch(Fixtures.replayBatch([
+            Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11)
+        ]))
         enqueuePromptRead(service)
-
+        enqueuePromptRead(service)
         let gate = CallGate()
         service.activateReturnGate = gate
         let ready = Task { await controller.connectionBecameReady(isReconnect: true) }
         await gate.waitUntilEntered()
-        // The frame for a question that has already been answered elsewhere.
-        controller.handle(
-            event: Fixtures.event(
-                Fixtures.clarifyRequest(
-                    sessionID: Self.runtimeID, seq: 12, requestID: "q-dead",
-                    question: "Already answered?")))
+        let ask = approval
+            ? Fixtures.approvalRequest(sessionID: Self.runtimeID, seq: 12, command: "make", requestID: "a1")
+            : Fixtures.clarifyRequest(sessionID: Self.runtimeID, seq: 12, requestID: "q1", question: "Answered?")
+        controller.handle(event: Fixtures.event(ask))
         await gate.release()
         await ready.value
 
-        withKnownIssue("silent-resolution defect: no frame retires an answered prompt") {
-            #expect(controller.clarify == nil)
-        }
+        #expect(service.activatedIDs == [Self.runtimeID, Self.runtimeID])
+        controller.handle(event: Fixtures.event(ask))  // duplicate still fails the seq gate
+        #expect(controller.clarify == nil)
+        #expect(controller.approval == nil)
+    }
+
+    @Test("a question arriving during the recheck survives its empty snapshot")
+    func questionDuringRecheckSurvives() async throws {
+        let service = ScriptedSessionService()
+        let controller = try await openedController(service: service)
+        enqueueReconnectResume(service)
+        service.enqueueBatch(Fixtures.replayBatch([
+            Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11)
+        ]))
+        enqueuePromptRead(service)
+        enqueuePromptRead(service)
+        let first = CallGate()
+        let second = CallGate()
+        service.activateReturnGate = first
+        let ready = Task { await controller.connectionBecameReady(isReconnect: true) }
+        await first.waitUntilEntered()
+        controller.handle(event: Fixtures.event(Fixtures.clarifyRequest(
+            sessionID: Self.runtimeID, seq: 12, requestID: "old", question: "Old?")))
+        service.activateReturnGate = second
+        await first.release()
+        await second.waitUntilEntered()
+        controller.handle(event: Fixtures.event(Fixtures.clarifyRequest(
+            sessionID: Self.runtimeID, seq: 13, requestID: "new", question: "New?")))
+        await second.release()
+        await ready.value
+        #expect(controller.clarify?.requestID == "new")
     }
 }

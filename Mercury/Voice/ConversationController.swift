@@ -1128,19 +1128,24 @@ final class ConversationController {
         apply(event)
     }
 
-    private func drainHeldEvents() {
+    private static func isLegacyAsk(_ event: GatewayEvent) -> Bool {
+        event.type == GatewayEvent.Kind.clarifyRequest || event.type == GatewayEvent.Kind.approvalRequest
+    }
+
+    private func drainHeldEvents(coveredAsks: Int) {
         holdingEvents = false
         let held = heldEvents
         let cancelled = replayCancelledRequestIDs
         heldEvents = []
         replayCancelledRequestIDs = []
-        for event in held {
+        for (index, event) in held.enumerated() {
             if event.type == GatewayEvent.Kind.serverRequest,
                 let id = event.payload["id"]?.stringValue, cancelled.contains(id)
             {
                 continue
             }
-            apply(event)
+            // Advance the seq even for an ask already decided by the registry.
+            apply(event, skippingPromptFamilies: index < coveredAsks && Self.isLegacyAsk(event))
         }
     }
 
@@ -1826,14 +1831,9 @@ final class ConversationController {
     /// no seq and its held cancel would be gated out as already seen; a
     /// cancel that is itself still held clears the sheet as it drains.
     ///
-    /// **Known residual (contract 6 only).** A legacy `approval.request` /
-    /// `clarify.request` frame emitted before the read and resolved by
-    /// another client before the read still resurrects: the frame is held,
-    /// drains after the sheets are adopted, and no resolution frame exists
-    /// to clear it. That is the silent-resolution defect, and it reproduces
-    /// with no reconnect at all — a continuously connected client shows the
-    /// same dead sheet from the same server history. No read order can
-    /// substitute for a resolution frame.
+    /// Legacy requests can resolve silently. If an ask overlaps the read,
+    /// recheck the registry once after receiving it. Only the buffered prefix
+    /// before that check is covered. Later events still drain normally.
     func connectionBecameReady(isReconnect: Bool) async {
         guard !isTornDown else { return }
         connectionHealthy = true
@@ -1884,13 +1884,14 @@ final class ConversationController {
         let previousEpoch = replayEpoch
         let watermark = lastSeenSeq
         holdingEvents = true
+        var coveredAsks = 0
         defer {
             if isTornDown {
                 holdingEvents = false
                 heldEvents.removeAll()
                 replayCancelledRequestIDs.removeAll()
             } else {
-                drainHeldEvents()
+                drainHeldEvents(coveredAsks: coveredAsks)
             }
         }
         do {
@@ -1945,13 +1946,37 @@ final class ConversationController {
                 await closeSessionIfOpen()
                 return false
             }
-            let prompts =
+            var prompts =
                 batch == nil
                 ? nil
                 : await readPromptState(handle: handle, previousEpoch: previousEpoch)
             guard !isTornDown else {
                 await closeSessionIfOpen()
                 return false
+            }
+
+            if !authority, prompts != nil, let batch {
+                let through = batch.last?.seq ?? watermark
+                let needsCheck = heldEvents.contains { event in
+                    guard Self.isLegacyAsk(event) else { return false }
+                    if event.sessionID == handle.runtimeID, let seq = event.seq, let through {
+                        return seq > through
+                    }
+                    return true
+                }
+                if needsCheck {
+                    let count = heldEvents.count
+                    if let checked = await readPromptState(handle: handle, previousEpoch: previousEpoch) {
+                        prompts = checked
+                        coveredAsks = count
+                    } else if await sessionService.replayEpoch != previousEpoch {
+                        prompts = nil
+                    }
+                    guard !isTornDown else {
+                        await closeSessionIfOpen()
+                        return false
+                    }
+                }
             }
 
             if let batch, let prompts {
