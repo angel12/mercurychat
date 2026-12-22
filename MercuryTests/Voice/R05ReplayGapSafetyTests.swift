@@ -405,6 +405,6 @@ struct R05ReplayGapSafetyTests {
         #expect(controller.devMessages.contains { $0.text == "batched" })
         #expect(service.activatedIDs == [Self.runtimeID])
         #expect(controller.approval == nil)
-        #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark])
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark, 11])
     }
 }

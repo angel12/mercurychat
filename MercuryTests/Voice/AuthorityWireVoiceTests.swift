@@ -537,6 +537,7 @@ struct AuthorityWireVoiceTests {
     /// passed, so the replayed reply is ours.
     @Test func reconnectMidClaimWhoseTurnFinishedDuringTheOutage() async throws {
         let service = ScriptedSessionService()
+        service.setAuthority(true)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         service.enqueueResume(
             Fixtures.livePayload(
