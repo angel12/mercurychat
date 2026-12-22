@@ -123,6 +123,55 @@ struct PushCoordinatorTests {
         #expect(h.coordinator.profileStatus == ["default": .off, "coder": .off])
     }
 
+    @Test func failedDisableRetriesAfterRestartWithoutProfiles() async throws {
+        let defaults = try #require(UserDefaults(suiteName: "push-\(UUID())"))
+        let h = try await Self.harness(defaults: defaults); defer { h.server.stop() }
+        let key = h.rest.endpoint.key
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let device = try #require(h.backend.deviceIDs(profile: "default").first)
+        h.backend.pluginOverride = (503, "{}")
+        await h.coordinator.disable(server: h.rest, profiles: ["default"])
+        #expect(!h.coordinator.settings(for: key).enabled)
+        #expect(h.coordinator.settings(for: key).pendingRevocations == ["default": device])
+        #expect(h.backend.deviceIDs(profile: "default") == [device])
+
+        // Fresh coordinator and empty Keychain, talking to the original server.
+        let next = try await Self.harness(defaults: defaults); defer { next.server.stop() }
+        await next.coordinator.sync(server: next.rest, profiles: [])
+        #expect(next.backend.log.isEmpty)
+        h.backend.pluginOverride = nil
+        await next.coordinator.sync(server: h.rest, profiles: [])
+        #expect(h.backend.deviceIDs(profile: "default").isEmpty)
+        #expect(next.coordinator.settings(for: key).pendingRevocations.isEmpty)
+        #expect(PushSettingsStore(defaults: defaults).load()[key]?.pendingRevocations.isEmpty == true)
+    }
+
+    @Test func deletedProfileClearsPendingRemovalOnRetry() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        await h.coordinator.enable(server: h.rest, profiles: ["coder"])
+        h.backend.pluginOverride = (404, #"{"error":"profile_not_found"}"#)
+        await h.coordinator.disable(server: h.rest, profiles: ["coder"])
+        await h.coordinator.sync(server: h.rest, profiles: [])
+        #expect(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations.isEmpty)
+    }
+
+    @Test func failedProfileRemovalFinishesBeforeRePairing() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        let names = ["default", "coder"]
+        await h.coordinator.enable(server: h.rest, profiles: names)
+        let original = h.backend.deviceIDs(profile: "coder")
+        let unaffected = h.backend.deviceIDs(profile: "default")
+        h.backend.pluginOverride = (503, "{}")
+        await h.coordinator.setProfile("coder", enabled: false, server: h.rest, profiles: names)
+        #expect(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations["coder"] != nil)
+        h.backend.pluginOverride = nil
+        await h.coordinator.setProfile("coder", enabled: true, server: h.rest, profiles: names)
+        #expect(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations.isEmpty)
+        #expect(h.backend.deviceIDs(profile: "coder") != original)
+        #expect(h.backend.deviceIDs(profile: "default") == unaffected)
+        #expect(h.coordinator.profileStatus["coder"] == .paired)
+    }
+
     @Test func preferencesArePatchedForEveryPairedProfile() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default", "coder"])

@@ -9,6 +9,9 @@ import Testing
 struct AppModelInboxTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
+        private var failList = false
+        func failLists() { lock.withLock { failList = true } }
+        var listFails: Bool { lock.withLock { failList } }
         private var failRead = false
         func failMarkRead() { lock.withLock { failRead = true } }
         var readFails: Bool { lock.withLock { failRead } }
@@ -42,6 +45,7 @@ struct AppModelInboxTests {
                 }
             },
             rpcError: { method, _ in
+                if method == "inbox.list" && script.listFails { return (-32000, "offline") }
                 if method == "inbox.list" && inboxMissing { return (-32601, "method not found") }
                 if method == "inbox.read" && script.readFails { return (-32601, "method not found") }
                 return nil
@@ -73,6 +77,30 @@ struct AppModelInboxTests {
         #expect(model.inbox?.unreadCount == 1)
     }
 
+    @Test func failedProfileLoadClearsPreviousInbox() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connected(authority: true, script: script)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        script.failLists()
+        await model.selectProfile("other")
+        await model.refreshInbox()
+        #expect(model.inbox == nil)
+    }
+
+    @Test func staleActionCannotMarkMatchingSessionInAnotherProfile() async throws {
+        let (model, server, cleanup) = try await connected(authority: true)
+        defer { cleanup() }
+        try #require(await eventually { model.inboxAvailable })
+        let generation = model.inboxGeneration
+        let item = try #require(model.inbox?.items.first)
+        await model.selectProfile("other")
+        try #require(await eventually { model.inbox?.items.first?.id == item.id })
+        await model.setInboxRead(item, read: true, generation: generation)
+        #expect(model.inbox?.items.first?.unread == true)
+        #expect(!server.rpcRequests.contains { $0.method == "inbox.read" })
+    }
+
     @Test func legacySocketHasNoInbox() async throws {
         let (model, _, cleanup) = try await connected(authority: false)
         defer { cleanup() }
@@ -86,7 +114,7 @@ struct AppModelInboxTests {
         defer { cleanup() }
         try #require(await eventually { model.inboxAvailable })
         let item = try #require(model.inbox?.items.first)
-        await model.setInboxRead(item, read: true)
+        await model.setInboxRead(item, read: true, generation: model.inboxGeneration)
         #expect(model.inbox?.items.first?.unread == false)
         #expect(model.inbox?.unreadCount == 0)
         let call = try #require(server.rpcRequests.last { $0.method == "inbox.read" })
@@ -101,7 +129,7 @@ struct AppModelInboxTests {
         try #require(await eventually { model.inboxAvailable })
         script.failMarkRead()
         let item = try #require(model.inbox?.items.first)
-        await model.setInboxRead(item, read: true)
+        await model.setInboxRead(item, read: true, generation: model.inboxGeneration)
         #expect(model.inbox?.items.first?.unread == true)
         #expect(model.inbox?.unreadCount == 1)
     }
@@ -113,7 +141,7 @@ struct AppModelInboxTests {
         defer { cleanup() }
         try #require(await eventually { model.inboxAvailable })
         let item = try #require(model.inbox?.items.first)
-        let write = Task { await model.setInboxRead(item, read: true) }
+        let write = Task { await model.setInboxRead(item, read: true, generation: model.inboxGeneration) }
         try #require(await eventually { model.inbox?.items.first?.unread == false })
         await model.refreshInbox()  // server still says unread
         #expect(model.inbox?.items.first?.unread == false)

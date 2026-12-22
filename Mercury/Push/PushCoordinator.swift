@@ -199,18 +199,57 @@ final class PushCoordinator {
     }
 
     func disable(server: HermesRESTClient, profiles: [String]) async {
-        await serialized { await self.performDisable(server: server, profiles: profiles) }
+        let gen = generation
+        await serialized {
+            // Persist the switch and outstanding devices together. A relaunch
+            // between saves would otherwise skip a disabled server entirely.
+            let key = server.endpoint.key
+            let records = await self.pairing.pairings().filter { $0.server == key }
+            self.update(key) { choice in
+                choice.enabled = false
+                for record in records { choice.pendingRevocations[record.profile] = record.deviceID }
+            }
+            await self.performSync(server: server, profiles: profiles, gen: gen)
+        }
     }
 
-    private func performDisable(server: HermesRESTClient, profiles: [String]) async {
+    /// Journal every device before the first DELETE. A local-only unpair removes
+    /// the Keychain record, so subsequent attempts must address that device directly.
+    private func revokeDevices(
+        server: HermesRESTClient, records: [PushPairingRecord], profiles: [String], gen: Int
+    ) async {
         let key = server.endpoint.key
-        update(key) { $0.enabled = false }
-        for record in await pairing.pairings() where record.server == key {
-            _ = try? await pairing.unpair(server: server, profile: record.profile)
+        let choice = settings(for: key)
+        var pending = choice.pendingRevocations
+        for record in records where !choice.enabled || choice.disabledProfiles.contains(record.profile)
+            || (!profiles.isEmpty && !profiles.contains(record.profile)) {
+            pending[record.profile] = record.deviceID
         }
-        for profile in profiles { profileStatus[profile] = .off }
-        confirmedThisConnection = []
-        scopeSupportedProfiles = []
+        guard !pending.isEmpty else { return }
+        update(key) { $0.pendingRevocations = pending }
+        for (profile, deviceID) in pending {
+            if gen == generation {
+                confirmedThisConnection.remove(profile)
+                scopeSupportedProfiles.remove(profile)
+            }
+            do {
+                if records.contains(where: { $0.profile == profile && $0.deviceID == deviceID }) {
+                    let result = try await pairing.unpair(server: server, profile: profile)
+                    if result == .unpairedLocallyOnly { continue }
+                    if result == .wasNotPaired {
+                        try await server.unpairPushDevice(profile: profile, deviceID: deviceID)
+                    }
+                } else {
+                    try await server.unpairPushDevice(profile: profile, deviceID: deviceID)
+                }
+            } catch PushDevicesError.deviceNotFound, PushDevicesError.profileNotFound {
+                // A previous DELETE may have succeeded before its response was lost.
+            } catch {
+                continue
+            }
+            update(key) { $0.pendingRevocations[profile] = nil }
+            setStatus(profile, .off, gen)
+        }
     }
 
     func setProfile(_ profile: String, enabled: Bool, server: HermesRESTClient, profiles: [String]) async {
@@ -291,20 +330,21 @@ final class PushCoordinator {
 
     private func performSync(server: HermesRESTClient, profiles: [String], gen: Int) async {
         let key = server.endpoint.key
+        let before = await pairing.pairings().filter { $0.server == key }
+        await revokeDevices(server: server, records: before, profiles: profiles, gen: gen)
         let choice = settings(for: key)
         let records = await pairing.pairings().filter { $0.server == key }
         for profile in profiles {
-            let wanted = choice.enabled && !choice.disabledProfiles.contains(profile)
-            let isPaired = records.contains { $0.profile == profile }
+            if choice.pendingRevocations[profile] != nil {
+                setStatus(profile, .error("Removal pending. Notifications may still arrive."), gen)
+                continue
+            }
+            guard choice.enabled, !choice.disabledProfiles.contains(profile) else {
+                setStatus(profile, .off, gen)
+                continue
+            }
             do {
-                switch (wanted, isPaired) {
-                case (true, false):
-                    try await pairProfile(profile, server: server, choice: choice, gen: gen)
-                case (false, true):
-                    _ = try await pairing.unpair(server: server, profile: profile)
-                    setStatus(profile, .off, gen)
-                    if gen == generation { scopeSupportedProfiles.remove(profile) }
-                case (true, true):
+                if records.contains(where: { $0.profile == profile }) {
                     if confirmedThisConnection.contains(profile) {
                         setStatus(profile, .paired, gen)
                         continue
@@ -317,17 +357,12 @@ final class PushCoordinator {
                     case .notPaired:
                         try await pairProfile(profile, server: server, choice: choice, gen: gen)
                     }
-                case (false, false):
-                    setStatus(profile, .off, gen)
+                } else {
+                    try await pairProfile(profile, server: server, choice: choice, gen: gen)
                 }
             } catch {
                 setStatus(profile, .error(Self.message(for: error)), gen)
             }
-        }
-        // An empty list is no evidence the server dropped every profile: unpair nothing.
-        guard !profiles.isEmpty else { return }
-        for stale in records where !profiles.contains(stale.profile) {
-            _ = try? await pairing.unpair(server: server, profile: stale.profile)
         }
     }
 

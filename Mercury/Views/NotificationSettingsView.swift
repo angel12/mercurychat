@@ -25,6 +25,13 @@
                                 set: { on in run { on
                                     ? await model.push.enable(server: rest, profiles: profileNames)
                                     : await model.push.disable(server: rest, profiles: profileNames) } }))
+                            if !choice.pendingRevocations.isEmpty {
+                                Text("Removal pending for \(choice.pendingRevocations.keys.sorted().joined(separator: ", ")). Notifications may still arrive until the server confirms.")
+                                    .font(.callout).foregroundStyle(.orange)
+                                Button("Retry removal") {
+                                    run { await model.push.sync(server: rest, profiles: profileNames) }
+                                }
+                            }
                             let denied = model.push.authorization == .denied
                             if denied {
                                 Text(PushCoordinator.deniedMessage).font(.callout).foregroundStyle(.orange)

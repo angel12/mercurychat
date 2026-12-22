@@ -7,6 +7,8 @@ struct ServerPushSettings: Codable, Equatable, Sendable {
     var enabled = false
     /// Profiles the user switched off (every other profile the server lists is on).
     var disabledProfiles: Set<String> = []
+    /// Profile to device ID. MercuryKit drops its local record even if DELETE fails.
+    var pendingRevocations: [String: String] = [:]
     var preferences = PushPreferences()
     /// Which sessions notify this device: every session, or only ones it started or messaged.
     var sessionScope = PushSessionScope.all
@@ -21,6 +23,7 @@ extension ServerPushSettings {
         self.init(
             enabled: try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false,
             disabledProfiles: try container.decodeIfPresent(Set<String>.self, forKey: .disabledProfiles) ?? [],
+            pendingRevocations: try container.decodeIfPresent([String: String].self, forKey: .pendingRevocations) ?? [:],
             preferences: try container.decodeIfPresent(PushPreferences.self, forKey: .preferences)
                 ?? PushPreferences(),
             sessionScope: try container.decodeIfPresent(PushSessionScope.self, forKey: .sessionScope) ?? .all)
