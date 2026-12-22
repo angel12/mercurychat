@@ -15,6 +15,7 @@ final class FakeLink: GadgetLinking {
     var relayChannel = FakeRelayChannel()
     var relayOpenError: ConsoleError?
     private(set) var relayPSMs: [UInt16] = []
+    var sendGate: CallGate?
     var connectError: ConsoleError?
     /// Replies queued per command line, consumed in order. A line with no
     /// queued reply times out, as an unanswered line would.
@@ -43,6 +44,7 @@ final class FakeLink: GadgetLinking {
 
     func send(_ command: ConsoleCommand) async throws -> ConsoleReply {
         sent.append(command.line)
+        if let sendGate { await sendGate.arrive() }
         guard var queue = replies[command.line], !queue.isEmpty else { throw ConsoleError.timeout }
         let next = queue.removeFirst()
         replies[command.line] = queue

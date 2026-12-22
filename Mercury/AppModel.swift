@@ -66,7 +66,11 @@ final class AppModel {
 
     private(set) var profiles: [ProfileInfo] = []
     private(set) var profilesLoading = false
-    var selectedProfile: String?
+    var selectedProfile: String? {
+        didSet {
+            if oldValue != selectedProfile { resetInbox() }
+        }
+    }
 
     /// The picker's label for `name` — its display name when the profile
     /// list has it.
@@ -133,6 +137,8 @@ final class AppModel {
     /// The active profile's Inbox of scheduled-job results. nil = unavailable
     /// (legacy socket / not loaded yet), which hides the sidebar row.
     private(set) var inbox: InboxPage?
+    /// Captured by rows and requests. Session IDs can repeat across profiles.
+    private(set) var inboxGeneration = 0
     var inboxAvailable: Bool { inbox != nil }
     /// Optimistic read flips awaiting the server, id -> the `unread` we showed.
     private var inboxPendingUnread: [String: Bool] = [:]
@@ -967,8 +973,7 @@ final class AppModel {
         browseLoading = false
         selectedProfile = nil
         stopInboxPolling()
-        inbox = nil
-        inboxPendingUnread = [:]
+        resetInbox()
         push.resetConnection()
         contractNotice = nil
         contractChecked = false
@@ -1344,6 +1349,9 @@ final class AppModel {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
                 }
+                if let key = endpoint?.key, isReconnect || !push.settings(for: key).pendingRevocations.isEmpty {
+                    Task { await self.syncPush(reconnected: isReconnect) }
+                }
                 self.startInboxPolling(isReconnect: isReconnect)
                 // Every open chat re-binds (#112) — concurrently, so
                 // one window's resume + replay doesn't queue the
@@ -1466,7 +1474,10 @@ final class AppModel {
                     // The first refresh went out before the list landed
                     // (unscoped: every profile's sessions) — re-fetch for the
                     // profile the picker now shows (#95).
-                    if selectedProfile != nil { await refreshProjects() }
+                    if selectedProfile != nil {
+                        Task { await refreshInbox() }
+                        await refreshProjects()
+                    }
                 }
                 // A waiting tap opens first: navigation never waits on the push
                 // sync (one pairing check per profile, queued behind any other
@@ -1573,20 +1584,23 @@ final class AppModel {
         // the sessions page shows its loading state, then refresh everything.
         recentSessions = []
         projectTree = nil
-        inboxPendingUnread = [:]
-        // Keep the old page until the new profile's list answers (a nil
-        // answer clears it); refreshInbox drops reads for a stale profile.
         Task { await refreshInbox() }
         await refreshProjects()
     }
 
     // MARK: Inbox
 
+    private func resetInbox() {
+        inboxGeneration += 1
+        inbox = nil
+        inboxPendingUnread = [:]
+    }
+
     /// Reload the active profile's inbox. A failure keeps the old value; a
     /// nil page (server without the method) hides the Inbox.
     func refreshInbox() async {
         guard let connection else { return }
-        let generation = connectGeneration
+        let generation = inboxGeneration
         let profile = selectedProfile
         let page: InboxPage?
         do {
@@ -1595,7 +1609,7 @@ final class AppModel {
             return  // transient failure: keep what we have
         }
         // Dropped if the server or profile changed while the read was out.
-        guard generation == connectGeneration, profile == selectedProfile else { return }
+        guard generation == inboxGeneration else { return }
         inbox = page.map(applyingPendingInbox)
     }
 
@@ -1648,8 +1662,8 @@ final class AppModel {
 
     /// Optimistically flip an item's read state, then tell the server; roll
     /// back if the call fails (including a server without `inbox.mark_read`).
-    func setInboxRead(_ item: InboxItem, read: Bool) async {
-        guard let connection, var page = inbox,
+    func setInboxRead(_ item: InboxItem, read: Bool, generation: Int) async {
+        guard generation == inboxGeneration, let connection, var page = inbox,
             let index = page.items.firstIndex(where: { $0.id == item.id }),
             page.items[index].unread == read
         else { return }
@@ -1659,7 +1673,6 @@ final class AppModel {
         page.unreadCount = page.items.filter(\.unread).count
         inbox = page
         inboxPendingUnread[id] = !read
-        let generation = connectGeneration
         let profile = selectedProfile
         let settled: Bool
         do {
@@ -1668,7 +1681,7 @@ final class AppModel {
         } catch {
             settled = before  // roll back this item only
         }
-        guard generation == connectGeneration, profile == selectedProfile else { return }
+        guard generation == inboxGeneration else { return }
         inboxPendingUnread[id] = nil
         guard var current = inbox, let i = current.items.firstIndex(where: { $0.id == id })
         else { return }
@@ -2007,11 +2020,12 @@ final class AppModel {
     }
     private(set) var pendingPushSwitch: PendingPushSwitch?
 
-    /// Sync the connected server's pairings, only when the user turned push on for it.
-    func syncPush() async {
-        guard let connection, let endpoint, push.settings(for: endpoint.key).enabled, !profiles.isEmpty
-        else { return }
-        await push.sync(server: connection.rest, profiles: profiles.map(\.name))
+    /// A disabled server may still owe confirmation of a device removal.
+    func syncPush(reconnected: Bool = false) async {
+        guard let connection, let endpoint else { return }
+        let choice = push.settings(for: endpoint.key)
+        guard !choice.pendingRevocations.isEmpty || (choice.enabled && !profiles.isEmpty) else { return }
+        await push.sync(server: connection.rest, profiles: profiles.map(\.name), reconnected: reconnected)
     }
 
     /// A running turn or an unsent draft in any open chat.

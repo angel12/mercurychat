@@ -97,6 +97,30 @@ struct GadgetProvisioningTests {
         #expect(link.sent.filter { $0 == "status" }.count == 1 + 23)  // pair's status + 45 s / 2 s, rounded up
     }
 
+    @Test(arguments: [false, true])
+    func deadlineEndsAnOutstandingStatusRead(approval: Bool) async throws {
+        let gate = CallGate()
+        link.sendGate = gate
+        link.queue("status", GadgetFixtures.status())
+        let outcome = try await (approval
+            ? manager.waitForApproval(id, timeout: .milliseconds(100))
+            : manager.waitForHermes(id, timeout: .milliseconds(100)))
+        #expect(outcome == .failed(phase: .boot, reason: nil))
+        await gate.release()
+        await settle()
+        #expect(manager.entry(id)?.status?.phase == .noNetwork)
+    }
+
+    @Test func cancellationDoesNotWaitForBluetooth() async throws {
+        let gate = CallGate()
+        link.sendGate = gate
+        let wait = Task { try await manager.waitForHermes(id, timeout: .seconds(45)) }
+        await gate.waitUntilEntered()
+        wait.cancel()
+        await #expect(throws: CancellationError.self) { try await wait.value }
+        await gate.release()
+    }
+
     @Test func approvalWaitAdvancesToOnline() async throws {
         for _ in 0..<3 { link.queue("status", GadgetFixtures.status(phase: "handshake", paired: false, pairingCode: "ABCD2345")) }
         link.queue("status", GadgetFixtures.status(phase: "online", paired: true))

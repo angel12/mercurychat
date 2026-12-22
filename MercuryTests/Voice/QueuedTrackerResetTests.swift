@@ -318,7 +318,7 @@ struct QueuedTrackerResetTests {
                 await reconnect.value
             }
             if !sessionOpen { #expect(controller.notice == "Reconnected.") }
-            #expect(service.eventsSinceCalls.map(\.lastSeen) == (sessionOpen ? [] : [11]))
+            #expect(service.eventsSinceCalls.map(\.lastSeen) == (sessionOpen ? [] : (replay ? [11, 11] : [11])))
             #expect(service.activatedIDs == (replay ? ["rt1"] : []))
 
             gate.release()
