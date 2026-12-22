@@ -3,14 +3,16 @@ import GadgetCore
 import Network
 import Testing
 
-/// A local WebSocket server: answers with one subprotocol, echoes each message, and closes on "bye".
+/// A local WebSocket server: accepts one subprotocol, echoes each message, and closes on "bye".
 final class EchoServer: @unchecked Sendable {
     private let listener: NWListener
 
     init(subprotocol: String) throws {
         let ws = NWProtocolWebSocket.Options()
-        ws.setClientRequestHandler(.main) { _, _ in
-            NWProtocolWebSocket.Response(status: .accept, subprotocol: subprotocol)
+        ws.setClientRequestHandler(.main) { offered, _ in
+            offered.contains(subprotocol)
+                ? NWProtocolWebSocket.Response(status: .accept, subprotocol: subprotocol)
+                : NWProtocolWebSocket.Response(status: .reject, subprotocol: nil)
         }
         let params = NWParameters.tcp
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
