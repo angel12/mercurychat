@@ -216,7 +216,7 @@ final class GadgetManager {
             try Task.checkCancellation()
             return try await link.send(command)
         } catch let error as ConsoleError {
-            if command == .status { try Task.checkCancellation() }
+            if command == .status && error != .authenticationRequired { try Task.checkCancellation() }
             mark(id, error)
             throw error
         }

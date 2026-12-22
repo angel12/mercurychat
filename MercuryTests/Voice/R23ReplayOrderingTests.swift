@@ -96,7 +96,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.clarify?.requestID == "q1")
         #expect(controller.clarify?.question == "Which branch?")
-        #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark])
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark, 11])
         // The prompt read is taken after the batch, not instead of it.
         #expect(service.activatedIDs == [Self.runtimeID])
     }
@@ -590,16 +590,12 @@ struct R23ReplayOrderingTests {
         ]))
         enqueuePromptRead(service)
         enqueuePromptRead(service)
-        let gate = CallGate()
-        service.activateReturnGate = gate
-        let ready = Task { await controller.connectionBecameReady(isReconnect: true) }
-        await gate.waitUntilEntered()
         let ask = approval
             ? Fixtures.approvalRequest(sessionID: Self.runtimeID, seq: 12, command: "make", requestID: "a1")
             : Fixtures.clarifyRequest(sessionID: Self.runtimeID, seq: 12, requestID: "q1", question: "Answered?")
-        controller.handle(event: Fixtures.event(ask))
-        await gate.release()
-        await ready.value
+        // The update pump delivers the socket copy only after resume returns.
+        service.enqueueBatch(Fixtures.replayBatch([ask]))
+        await controller.connectionBecameReady(isReconnect: true)
 
         #expect(service.activatedIDs == [Self.runtimeID, Self.runtimeID])
         controller.handle(event: Fixtures.event(ask))  // duplicate still fails the seq gate

@@ -1937,7 +1937,7 @@ final class ConversationController {
             replayEpoch = currentEpoch
 
             // Nothing below touches applied state until both reads are in.
-            let batch = await fetchMissedEvents(
+            var batch = await fetchMissedEvents(
                 handle: handle,
                 previousRuntimeID: previousRuntimeID,
                 previousEpoch: previousEpoch,
@@ -1955,27 +1955,29 @@ final class ConversationController {
                 return false
             }
 
-            if !authority, prompts != nil, let batch {
-                let through = batch.last?.seq ?? watermark
-                let needsCheck = heldEvents.contains { event in
-                    guard Self.isLegacyAsk(event) else { return false }
-                    if event.sessionID == handle.runtimeID, let seq = event.seq, let through {
-                        return seq > through
-                    }
-                    return true
-                }
-                if needsCheck {
-                    let count = heldEvents.count
+            if !authority, prompts != nil, let initial = batch {
+                // AppModel awaits this resume before delivering queued socket events.
+                // Read the replay tail so an ask queued during activation is covered
+                // even when it hasn't reached heldEvents yet.
+                let through = initial.last?.seq ?? watermark
+                let tail = await fetchMissedEvents(
+                    handle: handle, previousRuntimeID: previousRuntimeID,
+                    previousEpoch: previousEpoch, watermark: through) ?? []
+                let count = heldEvents.count
+                if tail.contains(where: Self.isLegacyAsk) || heldEvents.contains(where: Self.isLegacyAsk) {
                     if let checked = await readPromptState(handle: handle, previousEpoch: previousEpoch) {
                         prompts = checked
+                        batch = initial + tail
                         coveredAsks = count
-                    } else if await sessionService.replayEpoch != previousEpoch {
-                        prompts = nil
                     }
-                    guard !isTornDown else {
-                        await closeSessionIfOpen()
-                        return false
-                    }
+                }
+                if await sessionService.replayEpoch != previousEpoch {
+                    prompts = nil
+                    coveredAsks = 0
+                }
+                guard !isTornDown else {
+                    await closeSessionIfOpen()
+                    return false
                 }
             }
 
