@@ -201,7 +201,14 @@ final class PushCoordinator {
     func disable(server: HermesRESTClient, profiles: [String]) async {
         let gen = generation
         await serialized {
-            self.update(server.endpoint.key) { $0.enabled = false }
+            // Persist the switch and outstanding devices together. A relaunch
+            // between saves would otherwise skip a disabled server entirely.
+            let key = server.endpoint.key
+            let records = await self.pairing.pairings().filter { $0.server == key }
+            self.update(key) { choice in
+                choice.enabled = false
+                for record in records { choice.pendingRevocations[record.profile] = record.deviceID }
+            }
             await self.performSync(server: server, profiles: profiles, gen: gen)
         }
     }
@@ -235,7 +242,7 @@ final class PushCoordinator {
                 } else {
                     try await server.unpairPushDevice(profile: profile, deviceID: deviceID)
                 }
-            } catch PushDevicesError.deviceNotFound {
+            } catch PushDevicesError.deviceNotFound, PushDevicesError.profileNotFound {
                 // A previous DELETE may have succeeded before its response was lost.
             } catch {
                 continue

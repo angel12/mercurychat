@@ -146,6 +146,15 @@ struct PushCoordinatorTests {
         #expect(PushSettingsStore(defaults: defaults).load()[key]?.pendingRevocations.isEmpty == true)
     }
 
+    @Test func deletedProfileClearsPendingRemovalOnRetry() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        await h.coordinator.enable(server: h.rest, profiles: ["coder"])
+        h.backend.pluginOverride = (404, #"{"error":"profile_not_found"}"#)
+        await h.coordinator.disable(server: h.rest, profiles: ["coder"])
+        await h.coordinator.sync(server: h.rest, profiles: [])
+        #expect(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations.isEmpty)
+    }
+
     @Test func failedProfileRemovalFinishesBeforeRePairing() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         let names = ["default", "coder"]
