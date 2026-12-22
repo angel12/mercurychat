@@ -361,12 +361,18 @@ final class PushCoordinator {
                     }
                     switch try await pairing.syncPairing(server: server, profile: profile) {
                     case .paired(let device):
-                        // Preferences also work on plugins without session scopes.
+                        // A failed PATCH must not prevent the other setting from converging.
+                        var scopeError: Error?
+                        do {
+                            try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+                        } catch {
+                            scopeError = error
+                        }
                         if device.preferences != choice.preferences {
                             _ = try await server.updatePushPreferences(
                                 profile: profile, deviceID: device.deviceID, choice.preferences)
                         }
-                        try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+                        if let scopeError { throw scopeError }
                         setStatus(profile, .paired, gen)
                         confirm(profile, gen)
                     case .notPaired:

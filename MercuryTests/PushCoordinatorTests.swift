@@ -176,10 +176,14 @@ struct PushCoordinatorTests {
         let h = try await Self.harness(); defer { h.server.stop() }
         let profiles = ["default", "coder"]
         await h.coordinator.enable(server: h.rest, profiles: profiles)
+        await h.coordinator.setSessionScope(.owned, server: h.rest)
+        let coder = try #require(h.backend.deviceIDs(profile: "coder").first)
+        h.backend.setScope("all", of: coder)
         let choice = PushPreferences(responseReady: false, cron: false)
         h.backend.failPreferencesFor = "coder"
         await h.coordinator.setPreferences(choice, server: h.rest)
         await h.coordinator.sync(server: h.rest, profiles: profiles)
+        #expect(h.backend.scope(of: coder) == "owned")
         if case .error = h.coordinator.profileStatus["coder"] {} else {
             Issue.record("Sync must keep a failed preference update visible")
         }
@@ -192,7 +196,7 @@ struct PushCoordinatorTests {
         h.coordinator.resetConnection()
         await h.coordinator.sync(server: h.rest, profiles: profiles)
         let patches = h.backend.log.filter { $0.hasPrefix("PATCH") }
-        #expect(patches.filter { $0.hasSuffix("profile=default") }.count == 1)
+        #expect(patches.filter { $0.hasSuffix("profile=default") }.count == 2)
     }
 
     @Test func newConnectionRestoresDriftedPreferencesOnOlderPlugins() async throws {
