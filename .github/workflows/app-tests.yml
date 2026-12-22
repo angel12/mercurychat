@@ -1,10 +1,27 @@
 name: App Tests
 
+# Skipped for changes that cannot affect the app or its tests.
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - LICENSE
+      - docs/**
+      - Design/**
+      - Packages/MercuryCore/Tests/**
+      - .github/workflows/mercurycore-tests.yml
+      - .github/workflows/pages.yml
   push:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - LICENSE
+      - docs/**
+      - Design/**
+      - Packages/MercuryCore/Tests/**
+      - .github/workflows/mercurycore-tests.yml
+      - .github/workflows/pages.yml
   workflow_dispatch:
 
 permissions:
@@ -15,8 +32,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  needs-tests:
+    # A merge usually has exactly the files its PR already tested. Only pushes
+    # ask; PRs and manual runs always test. If this job fails, the tests run.
+    name: Check whether the PR already tested this
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Look for a passing PR run with identical files
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-needs-tests.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" app-tests.yml >> "$GITHUB_OUTPUT"
+
   xcode-test:
     name: xcodebuild test (MercuryTests)
+    needs: needs-tests
+    if: ${{ !cancelled() && needs.needs-tests.outputs.run != 'false' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -64,6 +107,8 @@ jobs:
 
   ios-build:
     name: xcodebuild build (Mercury, iOS Simulator)
+    needs: needs-tests
+    if: ${{ !cancelled() && needs.needs-tests.outputs.run != 'false' }}
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -72,4 +117,5 @@ jobs:
         with:
           persist-credentials: false
       - name: Build Mercury for the iOS Simulator
-        run: xcodebuild -project Mercury.xcodeproj -scheme Mercury -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        # A generic simulator destination also builds x86_64, doubling the work.
+        run: xcodebuild -project Mercury.xcodeproj -scheme Mercury -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
