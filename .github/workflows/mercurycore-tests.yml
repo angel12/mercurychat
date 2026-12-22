@@ -3,8 +3,18 @@ name: MercuryCore Tests
 on:
   pull_request:
     branches: [main]
+    paths:
+      - Packages/MercuryCore/**
+      - docs/index.html # read by MercuryLinksTests
+      - scripts/ci-needs-tests.sh
+      - .github/workflows/mercurycore-tests.yml
   push:
     branches: [main]
+    paths:
+      - Packages/MercuryCore/**
+      - docs/index.html # read by MercuryLinksTests
+      - scripts/ci-needs-tests.sh
+      - .github/workflows/mercurycore-tests.yml
   workflow_dispatch:
 
 permissions:
@@ -15,8 +25,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  needs-tests:
+    # A merge usually has exactly the files its PR already tested. Only pushes
+    # ask; PRs and manual runs always test. If this job fails, the tests run.
+    name: Check whether the PR already tested this
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Look for a passing PR run with identical files
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-needs-tests.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" mercurycore-tests.yml >> "$GITHUB_OUTPUT"
+
   swift-test:
     name: swift test (Packages/MercuryCore)
+    needs: needs-tests
+    if: ${{ !cancelled() && needs.needs-tests.outputs.run != 'false' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:

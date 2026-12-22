@@ -9,25 +9,15 @@ final class EchoServer: @unchecked Sendable {
 
     init(subprotocol: String) throws {
         let ws = NWProtocolWebSocket.Options()
-        let current = Locked<NWConnection?>(nil)
         ws.setClientRequestHandler(.main) { offered, _ in
-            guard offered.contains(subprotocol) else {
-                // Network.framework answers a refused handshake with a 400 but leaves the
-                // socket open, which keeps URLSession waiting for the end of the response.
-                // Timed from the refusal: on a loaded runner the handshake can arrive
-                // long after the connection does.
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
-                    current.value?.cancel()
-                }
-                return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil)
-            }
-            return NWProtocolWebSocket.Response(status: .accept, subprotocol: subprotocol)
+            offered.contains(subprotocol)
+                ? NWProtocolWebSocket.Response(status: .accept, subprotocol: subprotocol)
+                : NWProtocolWebSocket.Response(status: .reject, subprotocol: nil)
         }
         let params = NWParameters.tcp
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         listener = try NWListener(using: params, on: .any)
         listener.newConnectionHandler = { connection in
-            current.set(connection)
             connection.start(queue: .main)
             Self.echo(connection)
         }
@@ -73,14 +63,6 @@ final class EchoServer: @unchecked Sendable {
             echo(connection)
         }
     }
-}
-
-private final class Locked<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Value
-    init(_ value: Value) { stored = value }
-    var value: Value { lock.withLock { stored } }
-    func set(_ value: Value) { lock.withLock { stored = value } }
 }
 
 @MainActor
@@ -144,14 +126,17 @@ struct URLSessionRelaySocketTests {
         #expect(log.items.filter { $0.hasPrefix("close") }.count == 1)
     }
 
-    @Test func aRefusedSubprotocolNeverOpens() async throws {
-        let server = try EchoServer(subprotocol: "hermes-gadget.v1")
-        let url = try await server.start()
+    /// Refused by `HermesTestServer`, which closes once its answer is sent.
+    /// Network.framework's WebSocket server leaves a refused socket open, and
+    /// closing it before the answer goes out leaves URLSession waiting forever.
+    @Test func aRefusedUpgradeNeverOpens() async throws {
+        let server = try await HermesTestServer.start { _ in TestHTTPResponse(401) }
         defer { server.stop() }
         let socket = URLSessionRelaySocket()
         let log = EventLog()
         wire(socket, log)
-        socket.open(url: url, subprotocol: "something-else")
+        socket.open(
+            url: URL(string: "ws://127.0.0.1:\(server.port)/gadget")!, subprotocol: "hermes-gadget.v1")
         try await log.wait(for: "close")
         #expect(!log.items.contains("open"))
     }
