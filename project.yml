@@ -11,6 +11,8 @@ settings:
   base:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+    # Apple silicon only: Xcode's default also builds Intel Macs and simulators.
+    ARCHS: arm64
 packages:
   # The shared protocol kit, pinned to the same version as
   # Packages/MercuryCore/Package.swift so both references resolve to one copy.
