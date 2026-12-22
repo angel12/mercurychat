@@ -256,10 +256,11 @@ final class PushCoordinator {
     }
 
     func setPreferences(_ preferences: PushPreferences, server: HermesRESTClient) async {
-        await serialized { await self.performSetPreferences(preferences, server: server) }
+        let gen = generation
+        await serialized { await self.performSetPreferences(preferences, server: server, gen: gen) }
     }
 
-    private func performSetPreferences(_ preferences: PushPreferences, server: HermesRESTClient) async {
+    private func performSetPreferences(_ preferences: PushPreferences, server: HermesRESTClient, gen: Int) async {
         let key = server.endpoint.key
         update(key) { $0.preferences = preferences }
         for record in await pairing.pairings() where record.server == key {
@@ -267,7 +268,10 @@ final class PushCoordinator {
                 _ = try await server.updatePushPreferences(
                     profile: record.profile, deviceID: record.deviceID, preferences)
             } catch {
-                profileStatus[record.profile] = .error(Self.message(for: error))
+                // A confirmed pairing would otherwise bypass the next sync.
+                guard gen == generation else { continue }
+                confirmedThisConnection.remove(record.profile)
+                setStatus(record.profile, .error(Self.message(for: error)), gen)
             }
         }
     }
@@ -344,6 +348,11 @@ final class PushCoordinator {
                     }
                     switch try await pairing.syncPairing(server: server, profile: profile) {
                     case .paired(let device):
+                        // Preferences also work on plugins without session scopes.
+                        if device.preferences != choice.preferences {
+                            _ = try await server.updatePushPreferences(
+                                profile: profile, deviceID: device.deviceID, choice.preferences)
+                        }
                         try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
                         setStatus(profile, .paired, gen)
                         confirm(profile, gen)

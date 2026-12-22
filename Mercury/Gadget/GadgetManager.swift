@@ -48,10 +48,12 @@ final class GadgetManager {
     /// Each gadget's effective Hermes address (`status.server`) as read on this Bluetooth connection.
     private var servers: [UUID: String] = [:]
     private var relayTicker: Task<Void, Never>?
-    /// The latest PSM of each gadget whose "relay wanted" flag is up and not yet served.
-    private var pendingRelays: [UUID: UInt16] = [:]
-    /// Not before this instant does the ticker retry a request that failed to open.
-    private var relayRetryAt: ContinuousClock.Instant?
+    /// A failed gadget moves behind requests that are already waiting.
+    private struct RelayRequest {
+        let psm: UInt16
+        var eligibleAt: ContinuousClock.Instant = .now
+    }
+    private var pendingRelays: [UUID: RelayRequest] = [:]
 
     init(
         central: any GadgetCentral, store: GadgetStore,
@@ -244,23 +246,28 @@ final class GadgetManager {
     private func relayWanted(_ id: UUID, psm: UInt16, wanted: Bool) {
         guard makeRelaySocket != nil else { return }
         guard wanted else { pendingRelays[id] = nil; return }
-        pendingRelays[id] = psm
+        pendingRelays[id] = RelayRequest(psm: psm)
         startRelayTicker()
         serveRelayRequests()
     }
 
     /// Opens the channel of one pending gadget, unless a channel is open or opening.
     /// An open-but-idle channel is never taken from its gadget.
-    private func serveRelayRequests() {
-        guard makeRelaySocket != nil, relays.isEmpty, openingRelay.isEmpty,
-              let id = pendingRelays.keys.filter({ entry($0) != nil }).sorted(by: { $0.uuidString < $1.uuidString }).first,
-              let psm = pendingRelays[id]
-        else { return }
+    private func serveRelayRequests(now: ContinuousClock.Instant = .now) {
+        guard makeRelaySocket != nil, relays.isEmpty, openingRelay.isEmpty else { return }
+        let eligible = pendingRelays.filter { $0.value.eligibleAt <= now && entry($0.key) != nil }
+        guard let (id, request) = eligible.min(by: { $0.value.eligibleAt < $1.value.eligibleAt }) else { return }
         openingRelay.insert(id)
         Task {
-            defer { openingRelay.remove(id) }
-            guard let channel = try? await central.link(for: id).openRelayChannel(psm: psm) else {
-                if pendingRelays[id] != nil { relayRetryAt = .now + Self.relayRetryDelay }
+            defer {
+                openingRelay.remove(id)
+                serveRelayRequests()
+            }
+            guard let channel = try? await central.link(for: id).openRelayChannel(psm: request.psm) else {
+                // A fresh signal during the open gets its own attempt.
+                if pendingRelays[id]?.eligibleAt == request.eligibleAt {
+                    pendingRelays[id]?.eligibleAt = .now + Self.relayRetryDelay
+                }
                 return
             }
             // Forgotten, dropped or raced while opening.
@@ -310,7 +317,7 @@ final class GadgetManager {
     func tickRelays(now: ContinuousClock.Instant) {
         for session in relays.values { session.tick(now: now) }
         noteRelayActivity()
-        if !pendingRelays.isEmpty, relayRetryAt.map({ now >= $0 }) ?? true { serveRelayRequests() }
+        serveRelayRequests(now: now)
     }
 
     /// Mercury's background time is up and iOS is about to suspend it. A suspended app

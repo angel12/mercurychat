@@ -1349,7 +1349,7 @@ final class AppModel {
                     await self.loadBrowseData()
                     guard generation == self.connectGeneration else { return false }
                 }
-                if let key = endpoint?.key, !push.settings(for: key).pendingRevocations.isEmpty {
+                if let key = endpoint?.key, isReconnect || !push.settings(for: key).pendingRevocations.isEmpty {
                     Task { await self.syncPush() }
                 }
                 self.startInboxPolling(isReconnect: isReconnect)

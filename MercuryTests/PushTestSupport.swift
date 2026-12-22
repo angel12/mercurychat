@@ -75,10 +75,11 @@ final class FakePushBackend: @unchecked Sendable {
     private let lock = NSLock()
     private var installations: [String: (secret: String, token: String)] = [:]
     private var codes: [String: String] = [:]
-    private var devices: [String: (installation: String, profile: String, active: Bool, scope: String)] = [:]
+    private var devices: [String: (installation: String, profile: String, active: Bool, scope: String, preferences: JSONValue)] = [:]
     private var _claims: [String: String] = [:]  // session id → device id
     private var counter = 0
     private var _log: [String] = []
+    var failPreferencesFor: String?
     /// Plugin override for the next plugin call(s): (status, body).
     var pluginOverride: (Int, String)?
     /// False: a plugin from before session scopes (mercury-push < 0.2.0) — no `session_scope`
@@ -150,7 +151,7 @@ final class FakePushBackend: @unchecked Sendable {
             devices = devices.filter { !($0.value.installation == installation && $0.value.profile == profile) }
             let id = next("dev")
             let scope = supportsSessionScope ? body["session_scope"]?.stringValue ?? "all" : "all"
-            devices[id] = (installation, profile, true, scope)
+            devices[id] = (installation, profile, true, scope, body["preferences"] ?? .object([:]))
             return TestHTTPResponse(201, #"{"device_id":"\#(id)","profile":"\#(profile)"}"#)
         }
         if method == "GET", path == base {
@@ -166,6 +167,10 @@ final class FakePushBackend: @unchecked Sendable {
                 devices[id] = nil
                 return TestHTTPResponse(204, "")
             case "PATCH":
+                if let preferences = body["preferences"] {
+                    if failPreferencesFor == profile { return TestHTTPResponse(503, "{}") }
+                    devices[id]?.preferences = preferences
+                }
                 if let scope = body["session_scope"]?.stringValue {
                     guard supportsSessionScope else { return TestHTTPResponse(422, #"{"detail":[{"type":"missing"}]}"#) }
                     devices[id]?.scope = scope
@@ -185,7 +190,9 @@ final class FakePushBackend: @unchecked Sendable {
     }
 
     private func row(id: String, _ active: Bool, _ scope: String) -> String {
+        let data = try! JSONEncoder().encode(devices[id]!.preferences)
+        let preferences = String(decoding: data, as: UTF8.self)
         let scopeField = supportsSessionScope ? #","session_scope":"\#(scope)""# : ""
-        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":{},"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)}"#
+        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)}"#
     }
 }
