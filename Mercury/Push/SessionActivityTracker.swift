@@ -9,11 +9,7 @@ struct SessionActivityTracker: Sendable {
 
     /// Activity happened: the stored id to report now, or nil (held until the id is known).
     mutating func activity(storedID: String?) -> String? {
-        guard let storedID else {
-            pending = true
-            return nil
-        }
-        pending = false
+        pending = storedID == nil
         return storedID
     }
 

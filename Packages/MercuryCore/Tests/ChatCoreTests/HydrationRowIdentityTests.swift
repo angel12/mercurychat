@@ -4,11 +4,6 @@ import Testing
 
 @testable import ChatCore
 
-private func rows(_ text: String) -> [TranscriptMessage] {
-    let value = try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-    return value.arrayValue!.compactMap(TranscriptMessage.init(json:))
-}
-
 /// Issue #89: re-hydration reconciles live user echoes against persisted
 /// rows by text and attachment count, and it counted EVERY row on the page
 /// as a candidate — including rows already on screen before the echo was
@@ -32,10 +27,10 @@ struct HydrationRowIdentityTests {
 
     @Test func anOldRowDoesNotConsumeANewFailedEcho() {
         let store = TranscriptStore()
-        store.hydrate(rows(Self.history))
+        store.hydrate(transcriptRows(Self.history))
         let failed = store.appendUserMessage("repeat", state: .failed)
 
-        store.hydrate(rows(Self.history))
+        store.hydrate(transcriptRows(Self.history))
 
         #expect(userRows(store).map(\.id).contains(failed), "the failed repeat vanished")
         #expect(userRows(store).last?.sendState == .failed)
@@ -44,10 +39,10 @@ struct HydrationRowIdentityTests {
 
     @Test func anOldRowDoesNotConsumeAStillSendingEcho() {
         let store = TranscriptStore()
-        store.hydrate(rows(Self.history))
+        store.hydrate(transcriptRows(Self.history))
         let sending = store.appendUserMessage("repeat", state: .sending)
 
-        store.hydrate(rows(Self.history))
+        store.hydrate(transcriptRows(Self.history))
         // The send then fails: its echo must still be there to show retry.
         store.setUserMessageState(id: sending, .failed)
 
@@ -60,7 +55,7 @@ struct HydrationRowIdentityTests {
         // Captionless one-image sends all share the key "u:#1".
         let history = #"[{"id": 8, "role": "user", "content": "@image:/tmp/a.png"}]"#
         let store = TranscriptStore()
-        store.hydrate(rows(history))
+        store.hydrate(transcriptRows(history))
         let failed = store.appendUserMessage(
             "",
             attachments: [
@@ -69,7 +64,7 @@ struct HydrationRowIdentityTests {
             ],
             state: .failed)
 
-        store.hydrate(rows(history))
+        store.hydrate(transcriptRows(history))
 
         #expect(userRows(store).map(\.id).contains(failed), "the failed image send vanished")
     }
@@ -78,25 +73,25 @@ struct HydrationRowIdentityTests {
         // PDF echoes claim on text alone, in their own pass.
         let history = #"[{"id": 9, "role": "user", "content": "the report\n@image:/tmp/p1.png\n@image:/tmp/p2.png"}]"#
         let store = TranscriptStore()
-        store.hydrate(rows(history))
+        store.hydrate(transcriptRows(history))
         let failed = store.appendUserMessage(
             "the report",
             attachments: [MessageAttachment(id: "att-2", kind: .pdf, filename: "report.pdf")],
             state: .failed)
 
-        store.hydrate(rows(history))
+        store.hydrate(transcriptRows(history))
 
         #expect(userRows(store).map(\.id).contains(failed), "the failed PDF send vanished")
     }
 
     @Test func aNewlyPersistedRowStillAcknowledgesItsEcho() {
         let store = TranscriptStore()
-        store.hydrate(rows(Self.history))
+        store.hydrate(transcriptRows(Self.history))
         store.appendUserMessage("repeat", state: .sending)
 
         // The resend is persisted as a NEW row: it is what the echo became.
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"""
                 [{"id": 1, "role": "user", "content": "repeat"},
                  {"id": 2, "role": "assistant", "content": "done"},

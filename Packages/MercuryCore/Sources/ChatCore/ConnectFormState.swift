@@ -1,19 +1,10 @@
 import Foundation
 import MercuryKit
 
-/// The connect screen's server + token fields, with the token bound to the
-/// endpoint it belongs to (#104). Without the binding, a token autofilled
-/// from A's dashboard URL — or typed for A and submitted — stayed in the
-/// field after the user edited the server to B, and the next Connect sent
-/// A's token to B.
-///
-/// A token becomes bound once it is used for a server: autofilled from a
-/// pasted dashboard URL, or submitted with a Connect attempt. Changing the
-/// server to a different endpoint identity (`ServerEndpoint.key`: scheme,
-/// host, port) then clears it. An unbound token — typed before any attempt —
-/// is left alone, so typing the server after the token still works.
-///
-/// Public because the app target calls it.
+/// A dashboard token belongs to its pasted endpoint immediately. A typed
+/// token stays unbound until the first connection attempt so the user can
+/// enter it before the server. Once bound, changing the normalized scheme,
+/// host or port clears the token.
 public struct ConnectFormState: Equatable, Sendable {
     public private(set) var server = ""
     public private(set) var token = ""
@@ -28,7 +19,9 @@ public struct ConnectFormState: Equatable, Sendable {
         server = newValue
         let parsed = try? ServerEndpoint.parse(newValue)
         if let parsed, let embedded = parsed.embeddedToken {
-            // Pasting a dashboard URL auto-fills (and binds) its token.
+            // Consume the query once. Later edits and submission must use only
+            // the secure field, even when the user clears it.
+            server = parsed.endpoint.baseURL.absoluteString
             token = embedded
             tokenEndpointKey = parsed.endpoint.key
             tokenWasCleared = false

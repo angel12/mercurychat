@@ -116,8 +116,8 @@ extension URLSessionRelaySocket: URLSessionWebSocketDelegate {
 enum RelayLog {
     static let logger = Logger(subsystem: "com.spencermcguire.mercurychat", category: "gadget-relay")
 
-    static func note(_ message: String) {
-        logger.notice("\(message, privacy: .public)")
+    static func note(_ message: String, detail: String? = nil) {
+        logger.notice("\(message, privacy: .public) \(detail ?? "", privacy: .private)")
     }
 }
 
@@ -132,8 +132,6 @@ enum RelayLog {
     @MainActor
     final class RelayBackgroundTime {
         private var task: UIBackgroundTaskIdentifier = .invalid
-        /// Below this much time left, no new task is begun: iOS doesn't refill the time
-        /// by starting another, and a task begun with seconds left gets Mercury killed.
         static let minimumGrant: TimeInterval = 10
         /// The time ran out and Mercury is about to be suspended.
         var onExpire: (() -> Void)?

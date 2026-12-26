@@ -298,13 +298,22 @@ struct TurnAttribution {
     /// the tracker's to follow (its `busy` seed). On an authority that is
     /// only a turn of ours already running (or released to us) before the
     /// outage; anything else is another app's and is held.
-    mutating func noteTrackerReset(running: Bool) -> Bool {
+    mutating func noteTrackerReset(running: Bool, idleQueue: [QueuedPrompt]? = nil) -> Bool {
         claimBuffer = nil
         if exact {
             unplaced = [:]
             if !running {
                 runningAdmission = nil
                 joinedAdmission = nil
+                // An explicitly idle snapshot with a queue supersedes missing
+                // completion events. An omitted queue proves nothing.
+                if let idleQueue {
+                    let present = Set(idleQueue.map(\.admissionID))
+                    ownAdmissions.formIntersection(present)
+                    steeredAdmissions.formIntersection(present)
+                    if let ownAdmissionID, !present.contains(ownAdmissionID) { self.ownAdmissionID = nil }
+                    joinNextRunning = false
+                }
             }
             recomputeExactPhase()
             return running && phase == .open
@@ -367,15 +376,10 @@ struct TurnAttribution {
 
         switch phase {
         case .open:
-            if event.type == GatewayEvent.Kind.messageComplete, ownAdmissionID != nil {
-                // The turn our admission ran in ended: later claims are not ours.
-                phase = .finished
-            } else if onAuthority, event.type == GatewayEvent.Kind.messageComplete {
-                // Our turn (a steer's joined turn, say) ended: on an
-                // authority the next turn is another app's until we submit.
-                // Only `message.complete` ends a turn: hermes raises `error`
-                // mid-turn (a model switch needing confirmation, a failed
-                // compression) and the turn carries on.
+            // An authority's next turn belongs to another client until we
+            // submit. Only completion ends this turn, since a model switch
+            // or failed compression can raise an error mid-turn.
+            if event.type == GatewayEvent.Kind.messageComplete, ownAdmissionID != nil || onAuthority {
                 phase = .finished
             }
             return .feed
@@ -455,9 +459,12 @@ struct TurnAttribution {
         guard isOurs(admission) else {
             if submitInFlight {
                 // Its receipt may yet name it ours.
-                var frames = unplaced[admission] ?? []
-                if frames.count < Self.unplacedCap { frames.append(event) }
-                unplaced[admission] = frames
+                if unplaced[admission, default: []].count < Self.unplacedCap {
+                    unplaced[admission, default: []].append(event)
+                } else if isComplete {
+                    // Keep the terminal frame even when some deltas are lost.
+                    unplaced[admission]?[Self.unplacedCap - 1] = event
+                }
             }
             if isComplete { runningAdmission = nil }
             recomputeExactPhase()

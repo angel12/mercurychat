@@ -119,9 +119,9 @@ public struct ConsoleCommand: Equatable, Sendable {
     /// backslash before `\` and `"`.
     public static func quote(_ value: String) -> String {
         var out = "\""
-        for c in value {
+        for c in value.unicodeScalars {
             if c == "\\" || c == "\"" { out.append("\\") }
-            out.append(c)
+            out.unicodeScalars.append(c)
         }
         return out + "\""
     }

@@ -1,44 +1,66 @@
 import Foundation
+import Testing
 
-/// One-shot async signal. `signal()` is idempotent and `wait()` returns
-/// immediately once it has fired, so there is no ordering requirement between
-/// the two sides — and therefore no reason to sleep or poll.
+/// Sticky signal with independently cancellable waiters. Only the actor removes
+/// continuations, so release, timeout and cancellation may safely race.
 actor Signal {
     private var isSet = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    var waiting: Bool { !waiters.isEmpty }
 
     func signal() {
-        guard !isSet else { return }
         isSet = true
-        let resuming = waiters
-        waiters = []
-        for continuation in resuming { continuation.resume() }
+        let pending = waiters
+        waiters = [:]
+        for continuation in pending.values { continuation.resume(returning: true) }
     }
 
-    func wait() async {
-        if isSet { return }
-        await withCheckedContinuation { waiters.append($0) }
+    @discardableResult
+    func wait(sourceLocation: SourceLocation = #_sourceLocation) async -> Bool {
+        if isSet { return true }
+        let id = UUID()
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            if let waiter = waiters.removeValue(forKey: id) {
+                Issue.record("Timed out waiting for test signal", sourceLocation: sourceLocation)
+                waiter.resume(returning: false)
+            }
+        }
+        defer { deadline.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiters[id] = $0 }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(returning: false)
     }
 }
 
-/// An awaitable call boundary. The code under test calls `arrive()`, which
-/// announces that it reached the call and then suspends until the test calls
-/// `release()`. That is what lets a test start `signIn`, act while the login
-/// is genuinely in flight, and only then let it finish — deterministically,
-/// with no `Task.sleep` anywhere.
 struct CallGate: Sendable {
     let entered = Signal()
     let released = Signal()
 
-    /// Called from the subject, inside the seam.
-    func arrive() async {
+    func arrive(sourceLocation: SourceLocation = #_sourceLocation) async {
         await entered.signal()
-        await released.wait()
+        await released.wait(sourceLocation: sourceLocation)
     }
 
-    /// Called from the test: returns once the subject is suspended in `arrive()`.
-    func waitUntilEntered() async { await entered.wait() }
+    func waitUntilEntered(sourceLocation: SourceLocation = #_sourceLocation) async {
+        if !(await entered.wait(sourceLocation: sourceLocation)) { await release() }
+    }
 
-    /// Called from the test: lets the suspended call complete.
     func release() async { await released.signal() }
+}
+
+@Test func cancellingASignalWaitLeavesTheSignalUsable() async {
+    let signal = Signal()
+    let waiter = Task { await signal.wait() }
+    waiter.cancel()
+    #expect(await waiter.value == false)
+    #expect(await signal.waiting == false)
+    await signal.signal()
+    #expect(await signal.wait())
 }

@@ -27,11 +27,11 @@ struct RootView: View {
                 get: { model.pendingPushSwitch != nil },
                 set: { if !$0 { model.cancelPushSwitch() } }),
             presenting: model.pendingPushSwitch
-        ) { _ in
-            Button("Switch", role: .destructive) { Task { await model.confirmPushSwitch() } }
+        ) { pending in
+            Button("Switch", role: .destructive) { model.confirmPushSwitch(pending) }
             Button("Cancel", role: .cancel) { model.cancelPushSwitch() }
         } message: { pending in
-            Text("This notification is from \(pending.toName). Switch from \(pending.fromName)? Unsent drafts and running turns on \(pending.fromName) will stop.")
+            Text("This notification is from \(pending.toName). Switch from \(pending.fromName)? Switching discards unsent drafts and attachments, ends voice conversations and interrupts running turns.")
         }
     }
 }
@@ -56,7 +56,6 @@ struct ConnectedView: View {
     @State private var columnVisibility = NavigationSplitViewVisibility.all
 
     var body: some View {
-        @Bindable var model = model
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 #if os(macOS)
@@ -93,13 +92,13 @@ struct ConnectedView: View {
     @ViewBuilder private var detail: some View {
         switch navigation.route {
         case .session(let session):
-            ChatView(mode: .resume(session), sessionKey: session.storedID)
-                .id(session.storedID)
+            ChatView(mode: .resume(session))
+                .id(session.storedKey)
         case .newSession(let cwd, let request):
             // Keyed by the request, not the cwd (#97): every New Session
             // action gets a fresh ChatView and create task, while view
             // refreshes of the same request never create twice.
-            ChatView(mode: .create(cwd: cwd, title: nil), sessionKey: "new-\(request)")
+            ChatView(mode: .create(cwd: cwd, title: nil))
                 .id("new-session-\(request)")
         case .botChat(let target):
             // The canonical chat is resolved inside begin(.bot) by the
@@ -110,7 +109,6 @@ struct ConnectedView: View {
                 mode: .bot(
                     profile: target.profile,
                     expectCanonical: target.storedID != nil),
-                sessionKey: "bot-\(target.profile)",
                 botContext: .init(
                     profile: target.profile, displayTitle: target.displayTitle,
                     kickoff: target.kickoff)

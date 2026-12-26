@@ -18,17 +18,8 @@ extension MessageAttachment.Kind {
     }
 }
 
-/// "Play this clip" from an attachment chip. Set once per chat by
-/// `ChatContentView`; Equatable by the chat it belongs to, so re-setting it
-/// on each body pass doesn't invalidate the bubbles (like `BranchAction`).
-struct PlayClipAction: Equatable {
-    let chatID: UUID
-    let perform: @MainActor (MessageAttachment) -> Void
-
-    @MainActor func callAsFunction(_ attachment: MessageAttachment) { perform(attachment) }
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
-}
+/// Plays the attachment selected in the transcript.
+typealias PlayClipAction = ChatAction<MessageAttachment>
 
 private struct PlayClipKey: EnvironmentKey {
     static let defaultValue: PlayClipAction? = nil
@@ -48,6 +39,7 @@ struct ClipPlayerSheet: View {
     let load: @MainActor (MessageAttachment) async throws -> URL
 
     @Environment(\.dismiss) private var dismiss
+    @State private var request = ClipPlaybackRequest()
     @State private var phase: Phase = .loading
     /// True when this sheet switched the audio session to playback and owes
     /// it back on close.
@@ -68,15 +60,19 @@ struct ClipPlayerSheet: View {
                 #endif
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
+                        Button("Done") {
+                            request.cancel()
+                            dismiss()
+                        }
                     }
                 }
         }
         #if os(macOS)
             .frame(minWidth: 480, minHeight: attachment.kind == .audio ? 240 : 360)
         #endif
-        .task { await prepare() }
+        .onAppear { prepare() }
         .onDisappear {
+            request.cancel()
             if case .ready(let player) = phase { player.pause() }
             releaseAudioSession()
         }
@@ -111,25 +107,27 @@ struct ClipPlayerSheet: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("Try Again") { Task { await prepare() } }
+                Button("Try Again") { prepare() }
             }
         }
     }
 
-    private func prepare() async {
+    private func prepare() {
         phase = .loading
-        do {
-            let url = try await load(attachment)
-            let player = AVPlayer(url: url)
-            claimAudioSession()
-            phase = .ready(player)
-            player.play()
-        } catch is CancellationError {
-            return
-        } catch let HermesError.httpError(status, _) where status == 404 {
-            phase = .failed("The server doesn't have this clip anymore.")
-        } catch {
-            phase = .failed(error.localizedDescription)
+        request.start {
+            try await load(attachment)
+        } completion: { result in
+            switch result {
+            case .success(let url):
+                let player = AVPlayer(url: url)
+                claimAudioSession()
+                phase = .ready(player)
+                player.play()
+            case .failure(HermesError.httpError(404, _)):
+                phase = .failed("The server doesn't have this clip anymore.")
+            case .failure(let error):
+                phase = .failed(error.localizedDescription)
+            }
         }
     }
 

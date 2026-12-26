@@ -4,7 +4,7 @@ import Testing
 @MainActor
 @Suite("Voice call center")
 struct VoiceCallCenterTests {
-    func make(timeout: @escaping @Sendable (Duration) async -> Void = neverSleep)
+    func make(timeout: @escaping @Sendable (Duration) async -> Void = testActivationTimeout)
         -> (VoiceCallCenter, FakeVoiceCallSystem, RecordingCallDelegate)
     {
         let system = FakeVoiceCallSystem()
@@ -18,23 +18,16 @@ struct VoiceCallCenterTests {
         let (center, system, _) = make()
         center.startCall(displayName: "Plan")
         let wait = Task { await center.waitForAudio() }
-        await Task.yield()
+        #expect(await eventually(within: 5) { center.waitingForAudio })
         center.systemDidActivateAudio()
         #expect(await wait.value == .activated)
-        #expect(system.starts.map(\.name) == ["Plan"])
+        #expect(await eventually { system.starts.map(\.name) == ["Plan"] })
     }
 
     @Test func timeoutOpensTheGate() async {
         let (center, _, _) = make(timeout: { _ in })
         center.startCall(displayName: "Plan")
         #expect(await center.waitForAudio() == .timedOut)
-    }
-
-    @Test func failedStartOpensTheGate() async {
-        let (center, system, _) = make()
-        system.startError = CocoaError(.userCancelled)
-        center.startCall(displayName: "Plan")
-        #expect(await center.waitForAudio() == .failed)
     }
 
     @Test func noSystemIsUnavailable() async {
@@ -51,7 +44,7 @@ struct VoiceCallCenterTests {
         center.systemDidEnd(call)
         #expect(delegate.ended == 1)
         center.endCall()  // the host's endVoice echo
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(center.pendingEnd == nil)
         #expect(system.ends.isEmpty)
     }
 
@@ -59,6 +52,7 @@ struct VoiceCallCenterTests {
         let (center, system, delegate) = make()
         center.startCall(displayName: "Plan")
         let call = try #require(center.currentCall)
+        try #require(await eventually { system.starts.count == 1 })
         center.endCall()
         #expect(await eventually { system.ends == [call] })
         center.systemDidEnd(call)  // CallKit performs our own end action
@@ -67,17 +61,36 @@ struct VoiceCallCenterTests {
 
     @Test func switchStartsTheNewCallOnlyAfterTheOldEnds() async throws {
         let (center, system, _) = make()
-        let release = VoiceNotifierActiveFlag(false)
-        system.endGate = { while !release.value { try? await Task.sleep(for: .milliseconds(5)) } }
+        let gate = CallHooksGate()
+        system.endGate = { await gate.wait() }
+        defer { gate.open() }
         center.startCall(displayName: "One")
         #expect(await eventually { system.starts.count == 1 })
         let first = try #require(center.currentCall)
         center.startCall(displayName: "Two")
         #expect(await eventually { system.ends == [first] })
-        try await Task.sleep(for: .milliseconds(50))
+        try #require(await eventually { gate.entered })
         #expect(system.starts.map(\.name) == ["One"])  // still waiting on the end
-        release.value = true
+        gate.open()
         #expect(await eventually { system.starts.map(\.name) == ["One", "Two"] })
+        #expect(system.endsCompleted == [first])
+    }
+
+    @Test func skippedReplacementCannotBypassTheFirstEnd() async throws {
+        let (center, system, _) = make()
+        let gate = CallHooksGate()
+        system.endGate = { await gate.wait() }
+        defer { gate.open() }
+        center.startCall(displayName: "One")
+        try #require(await eventually { system.starts.count == 1 })
+        let first = try #require(center.currentCall)
+        center.startCall(displayName: "Two")
+        try #require(await eventually { gate.entered })
+        center.startCall(displayName: "Three")
+        gate.open()
+        try #require(await eventually { system.starts.count == 2 })
+        #expect(system.starts.map(\.name) == ["One", "Three"])
+        #expect(system.ends == [first])
         #expect(system.endsCompleted == [first])
     }
 
@@ -86,9 +99,9 @@ struct VoiceCallCenterTests {
         system.startError = CocoaError(.userCancelled)
         center.startCall(displayName: "Plan")
         #expect(await center.waitForAudio() == .failed)
-        center.syncMute(true)
+        #expect(center.syncMute(true) == nil)
         center.endCall()
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(center.pendingEnd == nil)
         #expect(system.mutes.isEmpty)
         #expect(system.ends.isEmpty)
     }
@@ -97,7 +110,7 @@ struct VoiceCallCenterTests {
         let (center, _, _) = make()
         center.startCall(displayName: "Plan")
         let wait = Task { await center.waitForAudio() }
-        await Task.yield()
+        #expect(await eventually(within: 5) { center.waitingForAudio })
         center.endCall()
         #expect(await wait.value == .unavailable)
     }
@@ -112,8 +125,7 @@ struct VoiceCallCenterTests {
         #expect(delegate.muted.isEmpty)
         center.systemDidSetMuted(call, muted: false)  // the user, on the lock screen
         #expect(delegate.muted == [false])
-        center.syncMute(false)  // the controller reporting that change
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(center.syncMute(false) == nil)  // the controller reporting that change
         #expect(system.mutes.count == 1)
     }
 

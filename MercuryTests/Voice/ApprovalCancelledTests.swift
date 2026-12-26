@@ -46,7 +46,7 @@ struct ApprovalCancelledTests {
     @Test func aCancelledApprovalTakesTheSheetDown() async throws {
         let controller = try await openController(ScriptedSessionService())
         presentLegacyApproval(controller, requestID: "a1")
-        #expect(controller.approval != nil)
+        try #require(controller.approval != nil)
 
         controller.handle(event: cancelled(requestIDs: ["a1"]))
         #expect(controller.approval == nil)
@@ -68,6 +68,7 @@ struct ApprovalCancelledTests {
     @Test func noRequestIDsClearsTheSessionsApproval() async throws {
         let controller = try await openController(ScriptedSessionService())
         presentLegacyApproval(controller, requestID: nil)
+        try #require(controller.approval != nil)
 
         controller.handle(event: cancelled(requestIDs: []))
         #expect(controller.approval == nil)

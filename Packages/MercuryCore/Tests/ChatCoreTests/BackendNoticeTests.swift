@@ -4,18 +4,6 @@ import Testing
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func rows(_ text: String) -> [TranscriptMessage] {
-    json(text).arrayValue!.compactMap(TranscriptMessage.init(json:))
-}
-
-private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
-    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload))
-}
-
 /// Backend-authored rows and events (Desktop `hydration.ts`
 /// NOTICE_DISPLAY_KINDS, `plugin-card.ts`, `status.ts` review summaries):
 /// notices, never user bubbles.
@@ -32,16 +20,9 @@ struct BackendNoticeTests {
         }
     }
 
-    private func users(_ store: TranscriptStore) -> [UserMessage] {
-        store.items.compactMap { item in
-            if case .user(let message) = item { return message }
-            return nil
-        }
-    }
-
     @Test func noticeKindsHydrateAsNotices() {
         let store = TranscriptStore()
-        store.hydrate(rows("""
+        store.hydrate(transcriptRows("""
             [\(Self.hello), \(Self.cardRow),
              {"id":3,"role":"user","content":"[model switched]","display_kind":"model_switch","display_metadata":{"display_text":"Switched to m2"}},
              {"id":4,"role":"user","content":"Background process finished","display_kind":"process_complete"},
@@ -58,7 +39,7 @@ struct BackendNoticeTests {
 
     @Test func contentRefusedKeepsTheUserTextGreyed() {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"do the thing","display_kind":"content_refused","display_metadata":{"content_refused":{"notice":"Refused by the safety filter."}}},
              {"id":2,"role":"user","content":"again","display_kind":"content_refused"},
              {"id":3,"role":"user","content":"","display_kind":"content_refused","display_metadata":{"content_refused":{"notice":"Refused."}}}]
@@ -72,7 +53,7 @@ struct BackendNoticeTests {
 
     @Test func aLivePluginCardIsDedupedAgainstTheHydratedRow() {
         let store = TranscriptStore()
-        store.hydrate(rows("[\(Self.hello), \(Self.cardRow)]"))
+        store.hydrate(transcriptRows("[\(Self.hello), \(Self.cardRow)]"))
         store.apply(event("plugin.card", #"{"plugin_id":"weather","card_id":"c1","text":"Rain after 3pm"}"#))
         #expect(notices(store).count == 1)
         store.apply(event("plugin.card", #"{"plugin_id":"weather","card_id":"c2","text":"Sun tomorrow"}"#))
@@ -82,21 +63,21 @@ struct BackendNoticeTests {
 
     @Test func aLiveCardGivesWayToItsPersistedRow() {
         let store = TranscriptStore()
-        store.hydrate(rows("[\(Self.hello)]"))
+        store.hydrate(transcriptRows("[\(Self.hello)]"))
         store.apply(event("plugin.card", #"{"plugin_id":"weather","card_id":"c1","text":"Rain after 3pm"}"#))
-        store.hydrate(rows("[\(Self.hello), \(Self.cardRow)]"))
+        store.hydrate(transcriptRows("[\(Self.hello), \(Self.cardRow)]"))
         #expect(notices(store).map(\.id) == ["row-2"])
     }
 
     @Test func aReviewSummaryStripsItsEmojiAndSurvivesHydrate() {
         let store = TranscriptStore()
-        store.hydrate(rows("[\(Self.hello)]"))
+        store.hydrate(transcriptRows("[\(Self.hello)]"))
         store.apply(event(
             "review.summary", #"{"text":"💾 Self-improvement review: Memory updated · Skill 'x' patched"}"#))
         let review = notices(store).last
         #expect(review?.text == "Self-improvement review: Memory updated · Skill 'x' patched")
         #expect(review?.level == .review)
-        store.hydrate(rows("[\(Self.hello), {\"id\":2,\"role\":\"assistant\",\"content\":\"ok\"}]"))
+        store.hydrate(transcriptRows("[\(Self.hello), {\"id\":2,\"role\":\"assistant\",\"content\":\"ok\"}]"))
         #expect(notices(store).map(\.level) == [.review])
     }
 

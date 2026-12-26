@@ -106,7 +106,6 @@
         ) {
             let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? "Gadget"
             let found = DiscoveredGadget(id: peripheral.identifier, name: name, rssi: RSSI.intValue)
-            // Main-queue central: CB objects never actually cross isolation domains.
             nonisolated(unsafe) let peripheral = peripheral
             MainActor.assumeIsolated {
                 if let link = links[found.id] { link.adopt(peripheral) }
@@ -144,7 +143,7 @@
         ) {
             let id = peripheral.identifier
             let mapped = CoreBluetoothGadgetLink.map(error)
-            RelayLog.note("BLE disconnected \(String(describing: error))")
+            RelayLog.note("BLE disconnected, code \((error as NSError?)?.code ?? 0)")
             MainActor.assumeIsolated { links[id]?.didDisconnect(mapped) }
         }
     }
@@ -195,7 +194,10 @@
         /// Why the phone cancelled the connection itself; CoreBluetooth reports that cancel with no error.
         private var pendingFailure: ConsoleError?
         private var assembler = ReplyAssembler()
-        private var replies: [ConsoleReply] = []
+        // One command is in flight. Its reply can precede the write acknowledgement
+        // or land before perform resumes to install the reply continuation.
+        private var expectingReply = false
+        private var earlyReply: ConsoleReply?
 
         private var connectWaiters: [CheckedContinuation<Void, Error>] = []
         private var writeWaiter: CheckedContinuation<Void, Error>?
@@ -293,7 +295,12 @@
             }
             guard connectWaiters.isEmpty, let peripheral, let command, peripheral.state == .connected
             else { throw ConsoleError.notConnected }
-            replies.removeAll()
+            expectingReply = true
+            defer {
+                expectingReply = false
+                earlyReply = nil
+                assembler.reset()
+            }
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 writeWaiter = c
                 let token = UUID()
@@ -307,7 +314,7 @@
                     w.resume(throwing: ConsoleError.timeout)
                 }
             }
-            if !replies.isEmpty { return replies.removeFirst() }
+            if let earlyReply { return earlyReply }
             // The link may have dropped between the write and now.
             guard peripheral.state == .connected else { throw ConsoleError.disconnected }
             return try await withCheckedThrowingContinuation { (c: CheckedContinuation<ConsoleReply, Error>) in
@@ -336,6 +343,8 @@
         func didDisconnect(_ error: ConsoleError?) {
             command = nil
             isReady = false
+            expectingReply = false
+            earlyReply = nil
             assembler.reset()
             quietUntil = nil
             let cause = error ?? pendingFailure
@@ -394,7 +403,6 @@
 
     extension CoreBluetoothGadgetLink: CBPeripheralDelegate {
         nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-            // Main-queue central: CB objects never actually cross isolation domains.
             nonisolated(unsafe) let peripheral = peripheral
             nonisolated(unsafe) let service = peripheral.services?.first { $0.uuid == GadgetUUID.service }
             MainActor.assumeIsolated {
@@ -406,7 +414,6 @@
         nonisolated func peripheral(
             _ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?
         ) {
-            // Main-queue central: CB objects never actually cross isolation domains.
             nonisolated(unsafe) let peripheral = peripheral
             nonisolated(unsafe) let chars = service.characteristics ?? []
             MainActor.assumeIsolated {
@@ -457,16 +464,16 @@
                 MainActor.assumeIsolated { onRelayWanted?(psm, wanted) }
                 return
             }
-            guard characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
+            guard error == nil, characteristic.uuid == GadgetUUID.reply, let value = characteristic.value else { return }
             MainActor.assumeIsolated {
-                for text in assembler.feed(value) {
-                    let reply = ConsoleReply(parsing: text)
-                    if let w = replyWaiter {
-                        replyWaiter = nil
-                        w.resume(returning: reply)
-                    } else {
-                        replies.append(reply)
-                    }
+                guard expectingReply, let text = assembler.feed(value).first else { return }
+                expectingReply = false
+                let reply = ConsoleReply(parsing: text)
+                if let w = replyWaiter {
+                    replyWaiter = nil
+                    w.resume(returning: reply)
+                } else {
+                    earlyReply = reply
                 }
             }
         }
@@ -537,7 +544,7 @@
         func write(_ frame: Data, urgent: Bool) -> Bool {
             guard !done, queue.push(frame, urgent: urgent) else { return false }
             pump()
-            return true
+            return !done
         }
 
         func discardQueued() {
@@ -555,7 +562,7 @@
             guard let out = channel?.outputStream else { return }
             while !done, !queue.isEmpty, out.hasSpaceAvailable {
                 let n = queue.withNextBytes { out.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) } ?? 0
-                if n < 0 { return ended() }
+                if n < 0 { return ended("write failed") }
                 if n == 0 { return }
                 queue.advance(n)
             }
@@ -566,15 +573,15 @@
             var buffer = [UInt8](repeating: 0, count: 4096)
             while !done, input.hasBytesAvailable {
                 let n = input.read(&buffer, maxLength: buffer.count)
-                if n < 0 { return ended() }
+                if n < 0 { return ended("read failed") }
                 if n == 0 { return }
                 onBytes?(Data(buffer[0..<n]))
             }
         }
 
-        private func ended(_ why: String = "write failed") {
+        private func ended(_ why: String) {
             guard !done else { return }
-            let errs = streams.compactMap { $0.streamError.map { "\($0)" } }
+            let errs = streams.compactMap { ($0.streamError as NSError?)?.code }
             RelayLog.note("L2CAP channel ended (\(why)), errors \(errs)")
             done = true
             shutDown()

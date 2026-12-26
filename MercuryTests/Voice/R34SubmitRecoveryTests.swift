@@ -139,10 +139,8 @@ struct R34SubmitRecoveryTests {
         let socketGate = CallGate()
         service.resumeGate = socketGate
         let reconnect = Task { await controller.connectionBecameReady(isReconnect: true) }
-        // A later main-actor job at the same priority runs after the
-        // reconnect's first one, so by here it has either started its own
-        // resume (the bug) or suspended on the recovery's.
-        await Task { @MainActor in }.value
+        #expect(await eventually(within: 5) { controller.socketWaiters == 1 })
+        #expect(service.resumedIDs == ["stored"])
         await recoveryGate.release()
         await controller.textSubmissionTask?.value
 

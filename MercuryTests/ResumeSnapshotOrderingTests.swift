@@ -13,13 +13,6 @@ import Testing
 @Suite("Resume snapshot ordering", .timeLimit(.minutes(1)))
 @MainActor
 struct ResumeSnapshotOrderingTests {
-    /// Holds the history response until the test releases it.
-    final class HistoryGate: @unchecked Sendable {
-        private let released = DispatchSemaphore(value: 0)
-        func release() { released.signal() }
-        func wait() { _ = released.wait(timeout: .now() + 10) }
-    }
-
     final class ResumeScript: @unchecked Sendable {
         let extras: [String: JSONValue]
         init(extras: [String: JSONValue]) { self.extras = extras }
@@ -46,8 +39,7 @@ struct ResumeSnapshotOrderingTests {
     /// Fail initial hydration, then hold the first-page retry so the test
     /// observes the real controller while that request is still pending.
     final class FirstPageRetry: @unchecked Sendable {
-        let reached = TestLatch()
-        let gate = HistoryGate()
+        let gate = RequestHold()
         private let lock = NSLock()
         private var queries: [String] = []
         var requestedQueries: [String] { lock.withLock { queries } }
@@ -58,7 +50,6 @@ struct ResumeSnapshotOrderingTests {
                 return queries.count
             }
             if count == 1 { return TestHTTPResponse(500, "{}") }
-            reached.signal()
             gate.wait()
             return TestHTTPResponse(200, #"{"messages":[{"id":1,"role":"user","content":"Earlier question"},{"id":2,"role":"assistant","content":"Recovered answer"}],"pagination":{"limit":100,"offset":0,"returned":2}}"#)
         }
@@ -70,7 +61,7 @@ struct ResumeSnapshotOrderingTests {
         extras: [String: JSONValue], historyStatus: Int = 200,
         whileHeld: (ChatController) -> Void
     ) async throws -> (ChatController, () -> Void) {
-        let gate = HistoryGate()
+        let gate = RequestHold()
         let script = ResumeScript(extras: extras)
         let server = try await HermesTestServer.start(
             rpc: { method, _ in script.respond(method: method) }
@@ -85,6 +76,8 @@ struct ResumeSnapshotOrderingTests {
                 return TestHTTPResponse(200, "{}")
             }
         }
+        var cleanupOnFailure: (() -> Void)? = { server.stop() }
+        defer { cleanupOnFailure?() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
         let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let model = AppModel(tokenStore: store)
@@ -94,6 +87,7 @@ struct ResumeSnapshotOrderingTests {
             server.stop()
             try? store.deleteToken(for: endpoint)
         }
+        cleanupOnFailure = cleanup
         await model.connect(endpoint: endpoint, credentials: nil)
         let ready = await eventually {
             if case .ready = model.phase { return true }
@@ -104,12 +98,14 @@ struct ResumeSnapshotOrderingTests {
         let chat = try #require(model.openChat(profile: nil))
         let summary = try #require(SessionSummary(json: ["id": "stored-1"]))
         let resuming = Task { await chat.begin(.resume(summary)) }
+        try #require(await gate.reached.wait(), "resume history was never requested")
         let adopted = await eventually { chat.runtimeID == "rt-1" }
         try #require(adopted, "resume never adopted its runtime")
 
         whileHeld(chat)
         gate.release()
         await resuming.value
+        cleanupOnFailure = nil
         return (chat, cleanup)
     }
 
@@ -166,13 +162,13 @@ struct ResumeSnapshotOrderingTests {
                 return TestHTTPResponse(200, "{}")
             }
         }
+        defer { server.stop() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
         let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let model = AppModel(tokenStore: store)
         defer {
             history.gate.release()
             model.disconnect()
-            server.stop()
             try? store.deleteToken(for: endpoint)
         }
         await model.connect(endpoint: endpoint, credentials: nil)
@@ -188,7 +184,7 @@ struct ResumeSnapshotOrderingTests {
         #expect(!chat.isLoading)
 
         let retrying = Task { await chat.retryHistory() }
-        try #require(await history.reached.wait(), "first-page retry was never requested")
+        try #require(await history.gate.reached.wait(), "first-page retry was never requested")
         #expect(chat.isLoading)
         #expect(chat.loadingMessage == nil, "retry must not insert the opening spinner row")
         #expect(chat.store.items.isEmpty)

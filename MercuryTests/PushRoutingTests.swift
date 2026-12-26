@@ -16,10 +16,13 @@ struct PushRoutingTests {
     }
 
     static func hermes(
-        profiles: [String] = ["default", "coder"], probes: ProbeCounter? = nil
+        profiles: [String] = ["default", "coder"], probes: ProbeCounter? = nil,
+        coderGate: TestReplyGate? = nil
     ) async throws -> HermesTestServer {
         let list = profiles.enumerated().map { #"{"name": "\#($1)", "is_default": \#($0 == 0)}"# }.joined(separator: ",")
-        return try await HermesTestServer.start { request in
+        return try await HermesTestServer.start(rpcHold: { method, params in
+            method == "projects.tree" && params["profile"] == "coder" ? coderGate : nil
+        }) { request in
             switch request.path {
             case "/api/status":
                 probes?.bump()
@@ -62,6 +65,30 @@ struct PushRoutingTests {
         #expect(model.selectedProfile == "coder")
         guard case .session(let session)? = navigation.route else { Issue.record("no session route"); return }
         #expect(session.storedID == "s1")
+        #expect(session.profile == "coder")
+    }
+
+    @Test func aLateProfileRefreshCannotReplaceANewerTap() async throws {
+        let gate = TestReplyGate()
+        let server = try await Self.hermes(coderGate: gate)
+        defer { gate.open(); server.stop() }
+        let model = Self.model()
+        let navigation = WindowNavigation()
+        model.register(navigation)
+        let endpoint = try await Self.connect(model, to: server)
+        defer { model.disconnect(); try? Self.tokens.deleteToken(for: endpoint) }
+        let earlier = Task {
+            await model.openPushRoute(.init(serverKey: endpoint.key, profile: "coder", sessionID: "first"))
+        }
+        try #require(await gate.reached.wait())
+        await model.openPushRoute(.init(serverKey: endpoint.key, profile: "coder", sessionID: "second"))
+        gate.open()
+        await earlier.value
+        guard case .session(let session)? = navigation.route else {
+            Issue.record("Missing destination")
+            return
+        }
+        #expect(session.storedID == "second")
         #expect(session.profile == "coder")
     }
 
@@ -131,6 +158,28 @@ struct PushRoutingTests {
         #expect(model.pendingPushSwitch == nil)
     }
 
+    @Test func attachmentOnlyDraftGuardsTheSwitchWhilePreparingAndAfterward() async throws {
+        let server = try await Self.hermes()
+        defer { server.stop() }
+        let model = Self.model()
+        let endpoint = try await Self.connect(model, to: server)
+        defer { model.disconnect(); try? Self.tokens.deleteToken(for: endpoint) }
+        let chat = try #require(model.openChat(profile: "default"))
+        let tap = PushTapRoute(serverKey: "http://127.0.0.1:1", profile: "b", sessionID: "s")
+        chat.attachments.reserveSlots(1)
+        await model.openPushRoute(tap)
+        #expect(model.pendingPushSwitch?.route == tap)
+        model.cancelPushSwitch()
+        chat.attachments.endPreparation()
+        #expect(!model.hasWorkAtRisk)
+        chat.attachments.items = [.init(filename: "draft.png", data: Data([1]))]
+        await model.openPushRoute(tap)
+        #expect(model.pendingPushSwitch?.route == tap)
+        await model.openPushRoute(.init(serverKey: endpoint.key, profile: "default", sessionID: nil))
+        #expect(model.pendingPushSwitch == nil)
+        #expect(model.endpoint == endpoint)
+    }
+
     @Test func otherServerWithoutCredentialsPrefillsTheConnectScreen() async throws {
         let first = try await Self.hermes(profiles: ["a"]); defer { first.stop() }
         let model = Self.model(); defer { model.disconnect() }
@@ -152,6 +201,7 @@ struct PushRoutingTests {
         await model.openPushRoute(PushTapRoute(serverKey: endpoint.key, profile: "default", sessionID: "s1"))
 
         #expect(!model.shouldPresentPush(PushTapRoute(serverKey: endpoint.key, profile: "default", sessionID: "s1"), appActive: true))
+        #expect(model.shouldPresentPush(PushTapRoute(serverKey: endpoint.key, profile: "coder", sessionID: "s1"), appActive: true))
         #expect(!model.shouldPresentPush(PushTapRoute(serverKey: nil, profile: "default", sessionID: "s1"), appActive: true))
         #expect(model.shouldPresentPush(PushTapRoute(serverKey: endpoint.key, profile: "default", sessionID: "s2"), appActive: true))
         #expect(model.shouldPresentPush(PushTapRoute(serverKey: "http://other:1", profile: "default", sessionID: "s1"), appActive: true))

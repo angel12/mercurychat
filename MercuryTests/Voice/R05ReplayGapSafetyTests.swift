@@ -2,40 +2,9 @@ import Foundation
 import MercuryKit
 import Testing
 
-
-/// Issue #58 (audit finding R05) — a `session.events.since` answer is only a
-/// lossless replay if it says so readably.
-///
-/// The reconnect path applies a replay batch *in place of* the tracker reset:
-/// the watermark is kept, the batch's frames are applied on top of it, and
-/// everything the batch did not carry is assumed never to have happened. That
-/// is sound only when the response proves it is the complete set of frames
-/// after the watermark. The decoder used to concede every one of those proofs
-/// on a bad response — a missing or unreadable `truncated` read as "no gap",
-/// an absent `epoch` read as "same numbering", and an entry it could not
-/// decode dropped from the batch without a trace — so a reply that answered
-/// none of the questions was replayed as if it had answered all of them, and
-/// the frames it lost were silently skipped forever (the watermark advanced
-/// past them, so the live socket could never redeliver them either).
-///
-/// The frames themselves carry the rest of the proof, and it used to go
-/// unread: `latest_seq` says whether the session is still numbering where the
-/// watermark left off (an evicted ring answers 0 while renumbering from 1),
-/// and each frame's `seq`/`session_id` say whether the frames in hand really
-/// are this session's contiguous run from `watermark + 1`. A batch that fails
-/// any of it is refused whole — not frame by frame — so nothing in it is
-/// applied and the watermark never advances past what it failed to account
-/// for.
-///
-/// Every gateway that has served this method answers with
-/// `events`/`latest_seq`/`truncated`/`count`/`epoch`
-/// (`tui_gateway/methods_session.py`), stamps every replayed frame with an
-/// ascending per-session `seq` (`event_replay.py`), and `epoch` has been
-/// echoed since the same commit that first advertised `replay_epoch` at
-/// `gateway.ready` — so requiring them costs no backend that ever worked.
-/// Anything short of that takes the fallback the contract already has: drop
-/// the watermark, reset the tracker, and let the resume snapshot be the
-/// authority.
+/// Replay requires a contiguous run from watermark + 1 through latest_seq
+/// for the same session and epoch, with an explicit false truncated flag.
+/// Otherwise reset from the snapshot and accept renumbered live frames.
 @MainActor
 @Suite("R05 replay batches must prove they are lossless")
 struct R05ReplayGapSafetyTests {
@@ -102,34 +71,9 @@ struct R05ReplayGapSafetyTests {
 
     // MARK: A response that never answered the gap question
 
-    @Test("a batch with no truncated flag is not replayed")
-    func missingTruncatedFlagFallsBack() async throws {
-        let service = ScriptedSessionService()
-        let controller = try await openedController(service: service)
-
-        await reconnect(
-            controller, service: service,
-            with: Fixtures.replayBatch(Self.batchedFrames(), replacing: "truncated", with: nil))
-
-        expectFallback(controller, service: service)
-    }
-
-    @Test("a batch whose truncated flag is not a boolean is not replayed")
-    func unreadableTruncatedFlagFallsBack() async throws {
-        let service = ScriptedSessionService()
-        let controller = try await openedController(service: service)
-
-        await reconnect(
-            controller, service: service,
-            with: Fixtures.replayBatch(
-                Self.batchedFrames(), replacing: "truncated", with: .string("maybe")))
-
-        expectFallback(controller, service: service)
-    }
-
     @Test(arguments: [
         JSONValue.number(0), .number(1), .string("false"), .string("0"), .string("true"),
-        .string("1"),
+        .string("1"), .string("maybe"),
     ])
     func nonBooleanGapRefusesPrefixAndAllowsRedelivery(flag: JSONValue) async throws {
         let service = ScriptedSessionService()
@@ -142,6 +86,7 @@ struct R05ReplayGapSafetyTests {
             event: Fixtures.event(
                 Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11, text: "redelivered")))
         #expect(controller.devMessages.contains { $0.text == "redelivered" })
+        await controller.teardown()
     }
 
     // MARK: A response that cannot be shown to be about our numbering
@@ -156,6 +101,7 @@ struct R05ReplayGapSafetyTests {
             with: Fixtures.replayBatch(Self.batchedFrames(), replacing: "epoch", with: nil))
 
         expectFallback(controller, service: service)
+        await controller.teardown()
     }
 
     /// Labelled so every case has its own identity: `nil` and `.null` encode
@@ -185,6 +131,7 @@ struct R05ReplayGapSafetyTests {
                     Fixtures.messageComplete(sessionID: Self.runtimeID, seq: seq, text: text)))
             #expect(controller.devMessages.contains { $0.text == text })
         }
+        await controller.teardown()
     }
 
     // MARK: A response that lost frames on the way in
@@ -208,6 +155,7 @@ struct R05ReplayGapSafetyTests {
             with: Fixtures.replayBatch(frames, replacing: "count", with: .number(2)))
 
         expectFallback(controller, service: service)
+        await controller.teardown()
     }
 
     @Test("a batch whose count disagrees with its frames is not replayed")
@@ -221,6 +169,7 @@ struct R05ReplayGapSafetyTests {
                 Self.batchedFrames(), replacing: "count", with: .number(4)))
 
         expectFallback(controller, service: service)
+        await controller.teardown()
     }
 
     // MARK: A response that cannot be shown to span the whole gap
@@ -246,6 +195,7 @@ struct R05ReplayGapSafetyTests {
             event: Fixtures.event(
                 Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 1, text: "renumbered")))
         #expect(controller.devMessages.contains { $0.text == "renumbered" })
+        await controller.teardown()
     }
 
     /// A batch is applied instead of a refresh, so a hole inside it is a
@@ -273,6 +223,7 @@ struct R05ReplayGapSafetyTests {
             event: Fixtures.event(
                 Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11, text: "batched")))
         #expect(controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     /// Out of order, the earlier frame would be dropped by the seq gate the
@@ -291,6 +242,7 @@ struct R05ReplayGapSafetyTests {
 
         expectFallback(controller, service: service)
         #expect(!controller.devMessages.contains { $0.text == "second" })
+        await controller.teardown()
     }
 
     /// The replay path calls `apply` directly, bypassing the `ours` filter
@@ -311,6 +263,7 @@ struct R05ReplayGapSafetyTests {
 
         expectFallback(controller, service: service)
         #expect(!controller.devMessages.contains { $0.text == "foreign" })
+        await controller.teardown()
     }
 
     /// A frame with no readable integer `seq` (absent, a string, fractional)
@@ -337,6 +290,7 @@ struct R05ReplayGapSafetyTests {
 
         expectFallback(controller, service: service)
         #expect(!controller.devMessages.contains { $0.text == "unstamped" })
+        await controller.teardown()
     }
 
     @Test(arguments: [false, true])
@@ -351,6 +305,7 @@ struct R05ReplayGapSafetyTests {
             event: Fixtures.event(
                 Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 11, text: "redelivered")))
         #expect(controller.devMessages.contains { $0.text == "redelivered" })
+        await controller.teardown()
     }
 
     @Test func emptyCompleteBatchStillUsesReplay() async throws {
@@ -366,6 +321,7 @@ struct R05ReplayGapSafetyTests {
                 Fixtures.messageComplete(
                     sessionID: Self.runtimeID, seq: Self.watermark, text: "duplicate")))
         #expect(!controller.devMessages.contains { $0.text == "duplicate" })
+        await controller.teardown()
     }
 
     // MARK: The fallback is a recovery, not just a refusal
@@ -383,11 +339,13 @@ struct R05ReplayGapSafetyTests {
             controller, service: service,
             with: Fixtures.replayBatch(Self.batchedFrames(), replacing: "truncated", with: nil))
 
+        expectFallback(controller, service: service)
         controller.handle(
             event: Fixtures.event(
                 Fixtures.messageComplete(sessionID: Self.runtimeID, seq: 1, text: "renumbered")))
 
         #expect(controller.devMessages.contains { $0.text == "renumbered" })
+        await controller.teardown()
     }
 
     // MARK: Preservation — the contract's own answer still replays
@@ -406,5 +364,6 @@ struct R05ReplayGapSafetyTests {
         #expect(service.activatedIDs == [Self.runtimeID])
         #expect(controller.approval == nil)
         #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark, 11])
+        await controller.teardown()
     }
 }

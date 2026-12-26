@@ -57,14 +57,21 @@ struct VoiceLiveActivityCoordinatorTests {
         #expect(system.ends == ["activity-0"])
     }
 
-    @Test func aNewStartEndsTheOldActivityFirst() async {
+    @Test func aNewStartEndsTheOldActivityFirst() async throws {
         let system = FakeLiveActivitySystem()
+        let gate = CallHooksGate()
+        system.endGate = { await gate.wait() }
+        defer { gate.open() }
         let c = make(system)
         let first = ObservableActivitySource(.sample(title: "A"))
         let second = ObservableActivitySource(.sample(title: "B"))
         c.conversationStarted { first.content }
         c.conversationStarted { second.content }
+        try #require(await eventually { gate.entered })
+        #expect(system.events == ["start activity-0"])
+        gate.open()
         await c.settled()
+        #expect(system.events == ["start activity-0", "end activity-0", "start activity-1"])
         #expect(system.starts.map(\.id) == ["activity-0", "activity-1"])
         #expect(system.ends == ["activity-0"])
         first.content = .sample(.thinking, title: "A")  // the old source no longer drives updates

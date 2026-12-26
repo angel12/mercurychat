@@ -72,6 +72,7 @@ final class PushCoordinator {
     private var generation = 0
     /// The most recent queued mutating operation; the next one waits for it (FIFO).
     private var tail: Task<Void, Never>?
+    @ObservationIgnored var onOperationEnqueued: (@MainActor () -> Void)?
     /// Called when a relay re-registration dropped every pairing, so the app re-syncs.
     var onReregistered: (@MainActor () -> Void)?
 
@@ -105,6 +106,7 @@ final class PushCoordinator {
             await operation()
         }
         tail = task
+        onOperationEnqueued?()
         await task.value
     }
 
@@ -263,41 +265,35 @@ final class PushCoordinator {
     }
 
     func setPreferences(_ preferences: PushPreferences, server: HermesRESTClient) async {
-        let gen = generation
-        await serialized { await self.performSetPreferences(preferences, server: server, gen: gen) }
-    }
-
-    private func performSetPreferences(_ preferences: PushPreferences, server: HermesRESTClient, gen: Int) async {
-        let key = server.endpoint.key
-        update(key) { $0.preferences = preferences }
-        for record in await pairing.pairings() where record.server == key {
-            do {
-                _ = try await server.updatePushPreferences(
-                    profile: record.profile, deviceID: record.deviceID, preferences)
-            } catch {
-                // A confirmed pairing would otherwise bypass the next sync.
-                guard gen == generation else { continue }
-                confirmedThisConnection.remove(record.profile)
-                setStatus(record.profile, .error(Self.message(for: error)), gen)
-            }
+        await patchPairings(server: server, updateSettings: { $0.preferences = preferences }) { profile, deviceID in
+            _ = try await server.updatePushPreferences(
+                profile: profile, deviceID: deviceID, preferences)
         }
     }
 
     func setSessionScope(_ scope: PushSessionScope, server: HermesRESTClient) async {
-        let gen = generation
-        await serialized { await self.performSetSessionScope(scope, server: server, gen: gen) }
+        await patchPairings(server: server, updateSettings: { $0.sessionScope = scope }) { profile, deviceID in
+            _ = try await server.updatePushSessionScope(profile: profile, deviceID: deviceID, scope)
+        }
     }
 
-    private func performSetSessionScope(_ scope: PushSessionScope, server: HermesRESTClient, gen: Int) async {
-        let key = server.endpoint.key
-        update(key) { $0.sessionScope = scope }
-        for record in await pairing.pairings() where record.server == key {
-            do {
-                _ = try await server.updatePushSessionScope(profile: record.profile, deviceID: record.deviceID, scope)
-            } catch {
-                guard gen == generation else { continue }
-                confirmedThisConnection.remove(record.profile)
-                setStatus(record.profile, .error(Self.message(for: error)), gen)
+    private func patchPairings(
+        server: HermesRESTClient, updateSettings: @escaping (inout ServerPushSettings) -> Void,
+        patch: @escaping @MainActor (String, String) async throws -> Void
+    ) async {
+        let gen = generation
+        await serialized {
+            let key = server.endpoint.key
+            self.update(key, updateSettings)
+            for record in await self.pairing.pairings() where record.server == key {
+                do {
+                    try await patch(record.profile, record.deviceID)
+                } catch {
+                    // A confirmed pairing would otherwise bypass the next sync.
+                    guard gen == self.generation else { continue }
+                    self.confirmedThisConnection.remove(record.profile)
+                    self.setStatus(record.profile, .error(Self.message(for: error)), gen)
+                }
             }
         }
     }

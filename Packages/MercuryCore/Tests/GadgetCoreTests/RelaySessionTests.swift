@@ -15,11 +15,12 @@ final class Harness {
     var states: [RelaySession.State] = []
     var session: RelaySession!
 
-    init() {
+    init(verify: (@MainActor (String) async -> Bool)? = nil) {
         session = RelaySession(
             channel: channel,
             verifyURL: { [unowned self] url in
                 checks.append(url)
+                if let verify { return await verify(url) }
                 return url == allowedURL
             },
             makeSocket: { [unowned self] in
@@ -35,14 +36,30 @@ final class Harness {
 
     var socket: FakeRelaySocket? { sockets.last }
 
-    func open(url: String? = nil) async {
-        channel.deliver(.open, Data(#"{"url":"\#(url ?? allowedURL)","subprotocol":"hermes-gadget.v1"}"#.utf8))
-        await settle()
+    func beginOpen(url: String) -> RelayWork {
+        RelayWork {
+            channel.deliver(.open, Data(#"{"url":"\#(url)","subprotocol":"hermes-gadget.v1"}"#.utf8))
+        }
     }
 
-    func openFully() async {
-        await open()
-        socket?.onOpen?()
+    @discardableResult
+    func open() async throws -> FakeRelaySocket {
+        let count = sockets.count
+        let work = beginOpen(url: allowedURL)
+        try await waitForRelay { work.finished }
+        try #require(sockets.count == count + 1)
+        let socket = try #require(sockets.last)
+        try #require(socket.opened != nil)
+        return socket
+    }
+
+    @discardableResult
+    func openFully() async throws -> FakeRelaySocket {
+        let socket = try await open()
+        let opened = try #require(socket.onOpen)
+        opened()
+        try #require(session.state == .open)
+        return socket
     }
 
     func frames(_ type: RelayFrameType) -> [Data] { channel.frames.filter { $0.type == type }.map(\.payload) }
@@ -51,11 +68,38 @@ final class Harness {
 }
 
 @MainActor
+private func waitForRelay(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(2))
+    }
+    try #require(condition())
+}
+
+@MainActor
+private final class URLCheck {
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var released = false
+    var entered: Bool { continuation != nil }
+
+    func verify() async -> Bool {
+        guard !released else { return true }
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func finish() {
+        released = true
+        continuation?.resume(returning: true)
+        continuation = nil
+    }
+}
+
+@MainActor
 @Suite("relay session")
 struct RelaySessionTests {
     @Test func checksTheURLThenOpensTheSocketThenSaysOpened() async throws {
         let h = Harness()
-        await h.open()
+        try await h.open()
         #expect(h.checks == [h.allowedURL])
         let socket = try #require(h.socket)
         #expect(socket.opened?.url.absoluteString == h.allowedURL)
@@ -68,27 +112,40 @@ struct RelaySessionTests {
         #expect(h.states == [.checking, .connecting, .open])
     }
 
-    @Test func refusesAnotherURL() async {
+    @Test func channelFailureDuringOpenedCannotReviveTheSession() async throws {
         let h = Harness()
-        await h.open(url: "ws://elsewhere:8765/gadget")
+        let socket = try await h.open()
+        let opened = try #require(socket.onOpen)
+        h.channel.closeDuringWrite = true
+        opened()
+        #expect(h.channel.frames.map(\.type) == [.opened])
+        #expect(h.states == [.checking, .connecting, .idle])
+        #expect(h.session.state == .idle)
+        #expect(h.session.openedAt == nil)
+        #expect(socket.closed)
+        #expect(h.ended == 1)
+    }
+
+    @Test func refusesAnotherURL() async throws {
+        let h = Harness()
+        let work = h.beginOpen(url: "ws://elsewhere:8765/gadget")
+        try await waitForRelay { work.finished }
         #expect(h.sockets.isEmpty)
         #expect(h.closes() == [RelayClose(reason: "url", detail: "not this gadget's Hermes address")])
         #expect(h.session.state == .idle)
         #expect(h.session.lastError == "url: not this gadget's Hermes address")
     }
 
-    @Test func refusesABadOpen() async {
+    @Test func refusesABadOpen() {
         let h = Harness()
         h.channel.deliver(.open, Data("nope".utf8))
-        await settle()
         #expect(h.checks.isEmpty && h.sockets.isEmpty)
         #expect(h.closes().map(\.reason) == ["decode"])
     }
 
     @Test func passesFramesBothWaysOnlyOnceOpen() async throws {
         let h = Harness()
-        await h.open()
-        let socket = try #require(h.socket)
+        let socket = try await h.open()
         h.channel.deliver(.text, Data("early".utf8))  // the socket isn't open yet: dropped
         socket.onOpen?()
         h.channel.deliver(.text, Data("hello".utf8))
@@ -103,7 +160,7 @@ struct RelaySessionTests {
 
     @Test func decodesMicOpusKeepingTheHeader() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.opus.result = [1, -2, 0x1234]
         h.channel.deliver(.micOpus, Data([0x01, 0x07, 0x2A, 0x00, 0xAA, 0xBB]))
         #expect(h.opus.packets == [Data([0xAA, 0xBB])])
@@ -113,8 +170,7 @@ struct RelaySessionTests {
 
     @Test func dropsUndecodableFramesThenClosesAfterElevenInARow() async throws {
         let h = Harness()
-        await h.openFully()
-        let socket = try #require(h.socket)
+        let socket = try await h.openFully()
         let bad = Data([0x01, 0x00, 0x00, 0x00, 0xFF])
         h.opus.result = nil
         for _ in 0..<10 { h.channel.deliver(.micOpus, bad) }
@@ -132,16 +188,16 @@ struct RelaySessionTests {
         #expect(socket.closed)
     }
 
-    @Test func answersPings() async {
+    @Test func answersPings() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.deliver(.ping, Data([1, 2, 3, 4]))
         #expect(h.frames(.pong) == [Data([1, 2, 3, 4])])
     }
 
-    @Test func pingsEveryTenSecondsAndTimesOut() async {
+    @Test func pingsEveryTenSecondsAndTimesOut() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         let t0 = h.clock
         h.session.tick(now: t0 + .seconds(9))
         #expect(h.frames(.ping).isEmpty)
@@ -154,9 +210,9 @@ struct RelaySessionTests {
         #expect(h.session.state == .idle)
     }
 
-    @Test func aPongKeepsTheSessionAlive() async {
+    @Test func aPongKeepsTheSessionAlive() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         let t0 = h.clock
         for s in [10, 20, 30] { h.session.tick(now: t0 + .seconds(s)) }
         h.channel.deliver(.pong, Data([2, 0, 0, 0]))
@@ -173,7 +229,7 @@ struct RelaySessionTests {
 
     @Test func gadgetCloseEndsTheSessionWithoutReply() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.deliver(.closed, Data(#"{"reason":"peer","detail":"device closed"}"#.utf8))
         #expect(try #require(h.socket).closed)
         #expect(h.session.state == .idle)
@@ -184,7 +240,7 @@ struct RelaySessionTests {
 
     @Test func socketCloseTellsTheGadget() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         try #require(h.socket).onClose?("Hermes closed the connection (1000)")
         #expect(h.closes() == [RelayClose(reason: "ws", detail: "Hermes closed the connection (1000)")])
         #expect(h.session.state == .idle)
@@ -192,7 +248,7 @@ struct RelaySessionTests {
 
     @Test func channelLossEndsEverything() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.onClosed?()
         #expect(try #require(h.socket).closed)
         #expect(h.ended == 1)
@@ -200,38 +256,67 @@ struct RelaySessionTests {
         #expect(h.session.lastError == "peer: channel closed")
     }
 
-    @Test func aBrokenStreamClosesTheChannel() async {
+    @Test func aBrokenStreamClosesTheChannel() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.onBytes?(Data([0x09, 0x00, 0x00, 0x00]))
         #expect(h.closes().last?.reason == "decode")
         #expect(h.channel.closed)
         #expect(h.ended == 1)
     }
 
-    @Test func aNewOpenReplacesTheSession() async {
+    @Test func aNewOpenReplacesTheSession() async throws {
         let h = Harness()
-        await h.openFully()
-        let first = h.sockets[0]
-        await h.open()
+        let first = try await h.openFully()
+        try await h.open()
         #expect(h.sockets.count == 2)
         #expect(first.closed)
         #expect(first.onText == nil)  // the old socket can't reach the new session
         #expect(h.checks.count == 2)
     }
 
-    @Test func ignoresAURLCheckThatFinishesAfterTheSessionEnded() async {
-        let h = Harness()
-        h.channel.deliver(.open, Data(#"{"url":"\#(h.allowedURL)","subprotocol":"hermes-gadget.v1"}"#.utf8))
+    @Test func ignoresAURLCheckThatFinishesAfterTheSessionEnded() async throws {
+        let check = URLCheck()
+        defer { check.finish() }
+        let h = Harness { _ in await check.verify() }
+        let work = h.beginOpen(url: h.allowedURL)
+        try await waitForRelay { check.entered }
         h.channel.deliver(.closed, Data(#"{"reason":"peer","detail":"gave up"}"#.utf8))
-        await settle()
+        check.finish()
+        try await waitForRelay { work.finished }
         #expect(h.sockets.isEmpty)
         #expect(h.session.state == .idle)
     }
 
+    @Test func onlyTheCurrentURLCheckCanOpenASocket() async throws {
+        let first = URLCheck()
+        let second = URLCheck()
+        defer {
+            first.finish()
+            second.finish()
+        }
+        let a = "ws://first.local/gadget"
+        let b = "ws://second.local/gadget"
+        let h = Harness { url in await (url == a ? first : second).verify() }
+        let old = h.beginOpen(url: a)
+        try await waitForRelay { first.entered }
+        let current = h.beginOpen(url: b)
+        try await waitForRelay { second.entered }
+        first.finish()
+        try await waitForRelay { old.finished }
+        #expect(h.checks == [a, b])
+        #expect(h.session.state == .checking)
+        #expect(h.sockets.isEmpty)
+        #expect(!current.finished)
+        second.finish()
+        try await waitForRelay { current.finished }
+        #expect(h.sockets.map { $0.opened?.url.absoluteString } == [b])
+        #expect(h.session.state == .connecting)
+    }
+
     @Test func anOversizeMessageEndsTheSession() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         try #require(h.socket).onBinary?(Data(count: RelayFrame.maxPayload + 1))
         #expect(h.closes().last == RelayClose(reason: "ws", detail: "message over 64 KiB"))
         #expect(h.session.state == .idle)
@@ -239,7 +324,7 @@ struct RelaySessionTests {
 
     @Test func aFullChannelIsDropped() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.accepts = false
         try #require(h.socket).onText?("x")
         #expect(h.channel.closed)
@@ -247,9 +332,22 @@ struct RelaySessionTests {
         #expect(h.session.lastError == "peer: the Bluetooth channel can't keep up")
     }
 
+    @Test(arguments: [true, false])
+    func aBlockedPongOrGoodbyeEndsTheChannelOnce(pong: Bool) async throws {
+        let h = Harness()
+        let socket = try await h.openFully()
+        h.channel.accepts = false
+        if pong { h.channel.deliver(.ping, Data([1, 2, 3, 4])) }
+        else { h.session.closeChannel() }
+        #expect(socket.closed)
+        #expect(h.closes().isEmpty)
+        #expect(h.channel.closed)
+        #expect(h.ended == 1)
+    }
+
     @Test func closeChannelSaysGoodbye() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.session.closeChannel()
         #expect(h.closes() == [RelayClose(reason: "peer", detail: "phone closed the relay")])
         #expect(h.channel.closed)
@@ -257,11 +355,12 @@ struct RelaySessionTests {
         #expect(h.ended == 1)
     }
 
-    @Test func aSessionWhoseOpenedCantBeSentStaysClosed() async {
+    @Test func aSessionWhoseOpenedCantBeSentStaysClosed() async throws {
         let h = Harness()
-        await h.open()
+        try await h.open()
         h.channel.accepts = false
-        h.socket?.onOpen?()
+        let opened = try #require(h.socket?.onOpen)
+        opened()
         #expect(h.session.state == .idle)
         #expect(h.ended == 1)
         #expect(!h.states.contains(.open))
@@ -271,7 +370,7 @@ struct RelaySessionTests {
 
     @Test func onlyPingsAndPongsAreUrgent() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         h.channel.deliver(.ping, Data([1, 2, 3, 4]))
         h.session.tick(now: h.clock + .seconds(10))
         let socket = try #require(h.socket)
@@ -289,9 +388,9 @@ struct RelaySessionTests {
         ])
     }
 
-    @Test func theGadgetEndingASessionDiscardsItsQueuedFrames() async {
+    @Test func theGadgetEndingASessionDiscardsItsQueuedFrames() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         let before = h.channel.log.count
         h.channel.deliver(.closed, Data(#"{"reason":"peer","detail":"device closed"}"#.utf8))
         #expect(Array(h.channel.log[before...]) == [.discard])
@@ -299,18 +398,19 @@ struct RelaySessionTests {
 
     @Test func thePhoneClosingDiscardsBeforeSayingClosed() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         let before = h.channel.log.count
         try #require(h.socket).onClose?("Hermes closed the connection (1000)")
         #expect(Array(h.channel.log[before...]) == [.discard, .write(.closed, urgent: false)])
     }
 
-    @Test func aNewOpenDiscardsTheOldSessionsFramesFirst() async {
+    @Test func aNewOpenDiscardsTheOldSessionsFramesFirst() async throws {
         let h = Harness()
-        await h.openFully()
+        try await h.openFully()
         let before = h.channel.log.count
-        await h.open()
-        h.socket?.onOpen?()
+        try await h.open()
+        let opened = try #require(h.socket?.onOpen)
+        opened()
         #expect(Array(h.channel.log[before...]) == [.discard, .write(.opened, urgent: false)])
     }
 }

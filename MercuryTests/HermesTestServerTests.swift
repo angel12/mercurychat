@@ -37,9 +37,12 @@ struct HermesTestServerTests {
     @Test(arguments: ["GET", "POST"])
     func aHalfClosedRequestRunsTheHandlerOnce(method: String) async throws {
         let hits = Counter()
-        let server = try await HermesTestServer.start { _ in
+        let eof = TestLatch()
+        let server = try await HermesTestServer.start { request in
             hits.increment()
-            return TestHTTPResponse(200, "{}")
+            var response = TestHTTPResponse(200, request.method == method ? "{}" : "wrong method")
+            response.afterClientEOF = { eof.signal() }
+            return response
         }
         defer { server.stop() }
 
@@ -48,10 +51,24 @@ struct HermesTestServerTests {
             "\(method) /api/thing HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             + "Content-Length: \(body.utf8.count)\r\n\r\n\(body)"
         let reply = try await Self.exchange(Data(request.utf8), port: server.port)
-        #expect(String(decoding: reply, as: UTF8.self).hasPrefix("HTTP/1.1 200"))
-
-        try await Task.sleep(for: .milliseconds(300))
+        #expect(eof.isSet)
+        let expected = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+        #expect(reply == Data(expected.utf8))
         #expect(hits.count == 1)
+    }
+
+    @Test(arguments: [125, 126, 65_535, 65_536])
+    func encodesTheCompleteWebSocketPayload(count: Int) throws {
+        let frame = HermesTestServer.textFrame(String(repeating: "a", count: count))
+        let header: [UInt8]
+        switch count {
+        case 125: header = [0x81, 125]
+        case 126: header = [0x81, 126, 0, 126]
+        case 65_535: header = [0x81, 126, 255, 255]
+        default: header = [0x81, 127, 0, 0, 0, 0, 0, 1, 0, 0]
+        }
+        #expect(frame == Data(header) + Data(repeating: 97, count: count))
     }
 
     /// Sends `request` then FIN, and collects the reply until the server closes.
@@ -71,7 +88,7 @@ struct HermesTestServerTests {
                 default: break
                 }
             }
-            func next() {
+            @Sendable func next() {
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
                     data, _, isComplete, error in
                     if let data { reply.append(data) }
@@ -85,7 +102,13 @@ struct HermesTestServerTests {
                 }
             }
             connection.start(queue: DispatchQueue(label: "test.hermes-client"))
-            connection.send(content: request, isComplete: true, completion: .idempotent)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak reply] in
+                reply?.finish(throwing: URLError(.timedOut))
+            }
+            connection.send(content: request, contentContext: .finalMessage, isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error { reply.finish(throwing: error) }
+                })
             next()
         }
     }

@@ -79,12 +79,25 @@ final class FakePushBackend: @unchecked Sendable {
     private var _claims: [String: String] = [:]  // session id → device id
     private var counter = 0
     private var _log: [String] = []
-    var failPreferencesFor: String?
+    private var _failPreferencesFor: String?
+    var failPreferencesFor: String? {
+        get { lock.withLock { _failPreferencesFor } }
+        set { lock.withLock { _failPreferencesFor = newValue } }
+    }
     /// Plugin override for the next plugin call(s): (status, body).
-    var pluginOverride: (Int, String)?
+    private var _pluginOverride: (Int, String)?
+    var pluginOverride: (Int, String)? {
+        get { lock.withLock { _pluginOverride } }
+        set { lock.withLock { _pluginOverride = newValue } }
+    }
     /// False: a plugin from before session scopes (mercury-push < 0.2.0) — no `session_scope`
     /// in device rows, 422 for a PATCH without `preferences`, and no claim route (405).
-    var supportsSessionScope = true
+    private var _supportsSessionScope: Bool = true
+    var supportsSessionScope: Bool {
+        get { lock.withLock { _supportsSessionScope } }
+        set { lock.withLock { _supportsSessionScope = newValue } }
+    }
+    var tokens: [String] { lock.withLock { installations.values.map(\.token) } }
     var log: [String] { lock.withLock { _log } }
     var claims: [String: String] { lock.withLock { _claims } }
     func scope(of id: String) -> String? { lock.withLock { devices[id]?.scope } }
@@ -142,7 +155,7 @@ final class FakePushBackend: @unchecked Sendable {
     }
 
     private func plugin(_ method: String, _ path: String, _ profile: String, _ body: JSONValue) -> TestHTTPResponse {
-        if let (status, text) = pluginOverride { return TestHTTPResponse(status, text) }
+        if let (status, text) = _pluginOverride { return TestHTTPResponse(status, text) }
         let base = "/api/plugins/mercury_push/devices"
         if method == "POST", path == base {
             guard let installation = codes.removeValue(forKey: body["pairing_code"]?.stringValue ?? ""),
@@ -150,7 +163,7 @@ final class FakePushBackend: @unchecked Sendable {
             else { return TestHTTPResponse(502, #"{"error":"relay_error","relay_error":"pairing_code_invalid"}"#) }
             devices = devices.filter { !($0.value.installation == installation && $0.value.profile == profile) }
             let id = next("dev")
-            let scope = supportsSessionScope ? body["session_scope"]?.stringValue ?? "all" : "all"
+            let scope = _supportsSessionScope ? body["session_scope"]?.stringValue ?? "all" : "all"
             devices[id] = (installation, profile, true, scope, body["preferences"] ?? .object([:]))
             return TestHTTPResponse(201, #"{"device_id":"\#(id)","profile":"\#(profile)"}"#)
         }
@@ -168,19 +181,19 @@ final class FakePushBackend: @unchecked Sendable {
                 return TestHTTPResponse(204, "")
             case "PATCH":
                 if let preferences = body["preferences"] {
-                    if failPreferencesFor == profile { return TestHTTPResponse(503, "{}") }
+                    if _failPreferencesFor == profile { return TestHTTPResponse(503, "{}") }
                     devices[id]?.preferences = preferences
                 }
                 if let scope = body["session_scope"]?.stringValue {
-                    guard supportsSessionScope else { return TestHTTPResponse(422, #"{"detail":[{"type":"missing"}]}"#) }
+                    guard _supportsSessionScope else { return TestHTTPResponse(422, #"{"detail":[{"type":"missing"}]}"#) }
                     devices[id]?.scope = scope
                 }
                 return TestHTTPResponse(200, row(id: id, true, devices[id]?.scope ?? "all"))
-            case "PUT" where rest.hasPrefix(id + "/sessions/") && supportsSessionScope:
+            case "PUT" where rest.hasPrefix(id + "/sessions/") && _supportsSessionScope:
                 guard devices[id]?.active == true else { return TestHTTPResponse(404, #"{"error":"device_not_found"}"#) }
                 _claims[String(rest.dropFirst(id.count + "/sessions/".count))] = id
                 return TestHTTPResponse(204, "")
-            case "POST":
+            case "POST" where rest == id + "/test":
                 return TestHTTPResponse(202, #"{"event_id":"e-1"}"#)
             default:
                 return TestHTTPResponse(405, "")
@@ -192,7 +205,7 @@ final class FakePushBackend: @unchecked Sendable {
     private func row(id: String, _ active: Bool, _ scope: String) -> String {
         let data = try! JSONEncoder().encode(devices[id]!.preferences)
         let preferences = String(decoding: data, as: UTF8.self)
-        let scopeField = supportsSessionScope ? #","session_scope":"\#(scope)""# : ""
+        let scopeField = _supportsSessionScope ? #","session_scope":"\#(scope)""# : ""
         return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)}"#
     }
 }

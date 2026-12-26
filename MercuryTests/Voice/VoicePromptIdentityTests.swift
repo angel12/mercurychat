@@ -20,36 +20,74 @@ extension SharedMeterTests {
             let (controller, _) = begun()
             var seen: [VoicePrompt?] = []
             controller.onFrontPromptChanged = { seen.append($0) }
-            await controller.begin(mode: .create(cwd: nil, title: nil))
-            controller.handle(event: GatewayEvent(
-                type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-a",
-                payload: Fixtures.approvalPayload(command: "ls", requestID: "req-1")))
-            let prompt = try #require(controller.frontPrompt)
-            #expect(prompt.kind == .approval)
-            #expect(prompt.pushRequestID == "req-1")
-            #expect(prompt.key.hasPrefix("approval-"))
-            #expect(prompt.body == "Hermes needs your approval.")
-            controller.approval = nil
-            #expect(controller.frontPrompt == nil)
-            #expect(seen.count == 2)
-            #expect(seen.last! == nil)
+            do {
+                await controller.begin(mode: .create(cwd: nil, title: nil))
+                controller.handle(event: GatewayEvent(
+                    type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-a",
+                    payload: Fixtures.approvalPayload(command: "ls", requestID: "req-1")))
+                let prompt = try #require(controller.frontPrompt)
+                #expect(prompt.kind == .approval)
+                #expect(prompt.pushRequestID == "req-1")
+                #expect(prompt.key.hasPrefix("approval-"))
+                #expect(prompt.body == "Hermes needs your approval.")
+                controller.approval = nil
+                #expect(controller.frontPrompt == nil)
+                #expect(seen == [prompt, nil])
+            } catch {
+                await controller.teardown()
+                throw error
+            }
+            await controller.teardown()
+        }
+
+        @Test func replacedApprovalIgnoresThePriorSheetButton() async throws {
+            let (controller, voices) = begun()
+            do {
+                await controller.begin(mode: .create(cwd: nil, title: nil))
+                func present(_ id: String) {
+                    controller.handle(event: GatewayEvent(
+                        type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-a",
+                        payload: Fixtures.approvalPayload(command: "ls", requestID: id)))
+                }
+                present("a")
+                let key = try #require(controller.frontPrompt?.key)
+                present("b")
+                controller.respondApproval(choice: "once", displayedKey: key)
+                await controller.awaitPromptResponse()
+                #expect(controller.approval?.requestID == "b")
+                let service = try #require(voices.launches.first?.service)
+                #expect(service.promptResponses.isEmpty)
+                let current = try #require(controller.frontPrompt?.key)
+                controller.respondApproval(choice: "deny", displayedKey: current)
+                await controller.awaitPromptResponse()
+                #expect(service.promptResponses == [.approvalRespond(sessionID: "rt-a", choice: "deny")])
+            } catch {
+                await controller.teardown()
+                throw error
+            }
             await controller.teardown()
         }
 
         @Test func approvalKeysDifferAcrossConversations() async throws {
             let (first, _) = begun()
             let (second, _) = begun()
-            await first.begin(mode: .create(cwd: nil, title: nil))
-            await second.begin(mode: .create(cwd: nil, title: nil))
-            for controller in [first, second] {
-                controller.handle(event: GatewayEvent(
-                    type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-a",
-                    payload: Fixtures.approvalPayload(command: "ls", requestID: "req-1")))
+            do {
+                await first.begin(mode: .create(cwd: nil, title: nil))
+                await second.begin(mode: .create(cwd: nil, title: nil))
+                for controller in [first, second] {
+                    controller.handle(event: GatewayEvent(
+                        type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-a",
+                        payload: Fixtures.approvalPayload(command: "ls", requestID: "req-1")))
+                }
+                let a = try #require(first.frontPrompt?.key)
+                let b = try #require(second.frontPrompt?.key)
+                #expect(a.hasPrefix("approval-") && b.hasPrefix("approval-"))
+                #expect(a != b)
+            } catch {
+                await first.teardown()
+                await second.teardown()
+                throw error
             }
-            let a = try #require(first.frontPrompt?.key)
-            let b = try #require(second.frontPrompt?.key)
-            #expect(a.hasPrefix("approval-") && b.hasPrefix("approval-"))
-            #expect(a != b)
             await first.teardown()
             await second.teardown()
         }
@@ -89,10 +127,15 @@ extension SharedMeterTests {
                 submitPrompt: { _, _, _, _ in PromptSubmission(status: "streaming") })
             var claims: [String] = []
             controller.onSessionActivity = { id, _ in claims.append(id) }
-            try await controller.openSession(mode: .resume(storedID: "stored-b"))
-            #expect(claims.isEmpty)
-            controller.submitTextPrompt("hello")
-            #expect(await eventually { claims == ["stored-b"] })
+            do {
+                try await controller.openSession(mode: .resume(storedID: "stored-b"))
+                #expect(claims.isEmpty)
+                controller.submitTextPrompt("hello")
+                #expect(await eventually { claims == ["stored-b"] })
+            } catch {
+                await controller.teardown()
+                throw error
+            }
             await controller.teardown()
         }
     }

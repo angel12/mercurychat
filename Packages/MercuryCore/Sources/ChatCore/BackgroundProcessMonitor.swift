@@ -17,9 +17,9 @@ public final class BackgroundProcessMonitor {
 
     private var fetch: Fetch?
     private var generation = 0
-    private var inFlight: Task<Void, Never>?
+    private(set) var inFlight: Task<Void, Never>?
     private var dirty = false
-    private var pollTask: Task<Void, Never>?
+    private(set) var pollTask: Task<Void, Never>?
     private var active = false
     /// The backend has no `process.list` (-32601): stay quiet for this session.
     public private(set) var isUnsupported = false

@@ -6,11 +6,9 @@ import Testing
 final class FakeHotKeyRegistrar: HotKeyRegistering {
     var refused: Set<VoiceHotKey> = []
     private(set) var registered: VoiceHotKey?
-    private(set) var registrations: [VoiceHotKey] = []
     private var onPress: (@MainActor () -> Void)?
 
     func register(_ hotKey: VoiceHotKey, onPress: @escaping @MainActor () -> Void) -> Bool {
-        registrations.append(hotKey)
         guard !refused.contains(hotKey) else { return false }
         registered = hotKey
         self.onPress = onPress

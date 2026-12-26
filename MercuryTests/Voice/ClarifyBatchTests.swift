@@ -21,6 +21,69 @@ struct ClarifyBatchTests {
         return request
     }
 
+    @Test("Remote locks discard text and selections only when the displayed qid changes")
+    func rebaseDraft() {
+        for useText in [true, false] {
+            var batch = ClarifyBatch(request())
+            _ = batch.recordAndAdvance("first")
+            var draft = ClarifyDraft()
+            if useText { draft.text = "typed" } else { draft.toggle("pick", multiSelect: true) }
+            let original = draft
+            _ = batch.rebase(lockedAnswers: ["q1": "remote"], draft: &draft)
+            #expect(draft == original)
+            _ = batch.rebase(lockedAnswers: ["q2": "remote"], draft: &draft)
+            #expect(batch.current?.qid == "q3")
+            #expect(draft == ClarifyDraft())
+        }
+    }
+
+    @Test("When a remote lock finishes the batch a retry needs no current question")
+    func retryAfterFinalLock() {
+        var batch = ClarifyBatch(request(qids: ["q1", "q2"]))
+        _ = batch.recordAndAdvance("local")
+        var draft = ClarifyDraft()
+        draft.text = "discard"
+        let sent = batch.rebase(lockedAnswers: ["q2": "remote"], draft: &draft)
+        #expect(batch.current == nil)
+        #expect(draft == ClarifyDraft())
+        #expect(batch.answers == ["q1": "local", "q2": "remote"])
+        #expect(batch.answers == sent)
+    }
+
+    @Test("Typed and selected answers replace one another")
+    func exclusiveDraft() {
+        var draft = ClarifyDraft()
+        draft.text = "typed"
+        draft.toggle("B", multiSelect: true)
+        draft.toggle("A", multiSelect: true)
+        #expect(draft.text.isEmpty)
+        #expect(draft.answer == "A, B")
+        draft.text = "edited"
+        #expect(draft.selected.isEmpty)
+        #expect(draft.answer == "edited")
+        draft.toggle("A", multiSelect: false)
+        draft.toggle("B", multiSelect: false)
+        #expect(draft.answer == "B")
+        draft.toggle("B", multiSelect: false)
+        #expect(draft.answer.isEmpty)
+    }
+
+    @Test("An overlapping prompt waits its turn and appears when the visible one clears")
+    func overlappingPrompts() throws {
+        let clarify = ChatSheet.clarify(request())
+        let sudo = ChatSheet.sudo(try #require(SudoRequest(event: GatewayEvent(
+            type: GatewayEvent.Kind.sudoRequest, sessionID: "rt1",
+            payload: .object(["request_id": .string("sudo1")])))))
+        let secret = ChatSheet.secret(try #require(SecretRequest(event: GatewayEvent(
+            type: GatewayEvent.Kind.secretRequest, sessionID: "rt1",
+            payload: .object(["request_id": .string("secret1"), "prompt": .string("Key")])))))
+        #expect(ChatSheet.next(current: nil, pending: [clarify]) == clarify)
+        #expect(ChatSheet.next(current: sudo, pending: [clarify, sudo, secret]) == sudo)
+        #expect(ChatSheet.next(current: sudo, pending: [clarify, secret]) == clarify)
+        #expect(ChatSheet.next(current: clarify, pending: [secret]) == secret)
+        #expect(ChatSheet.next(current: secret, pending: []) == nil)
+    }
+
     @Test("rebase drops a newly locked question and keeps the user's other answers")
     func rebaseDropsLockedQuestionKeepsAnswers() {
         var batch = ClarifyBatch(request())
@@ -117,8 +180,6 @@ struct ClarifyBatchTests {
         #expect(retry == first)
         #expect(batch.current?.qid == "q3")
     }
-
-    // MARK: Upstream 5eea87882a (issue #144 item 1)
 
     /// A multi-select answer is read only as a JSON array; anything else is
     /// one typed ("Other") answer, so "A, B" would reach the agent as a

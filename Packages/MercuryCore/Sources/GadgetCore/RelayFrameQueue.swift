@@ -11,14 +11,17 @@ import Foundation
 public struct RelayFrameQueue: Sendable {
     /// Bytes queued (unsent bytes over all frames) before a non-urgent push is refused.
     public let capacity: Int
+    /// Pings and pongs can bypass a full bulk buffer, but not indefinitely.
+    static let urgentReserve = 1024
     private var frames: [(bytes: Data, urgent: Bool)] = []
     /// Bytes of the head frame already written.
     private var offset = 0
+    private var urgentCount = 0
     /// Unsent bytes over all queued frames.
     public private(set) var byteCount = 0
 
     public init(capacity: Int) {
-        self.capacity = capacity
+        self.capacity = max(0, capacity)
     }
 
     public var isEmpty: Bool { frames.isEmpty }
@@ -28,17 +31,21 @@ public struct RelayFrameQueue: Sendable {
     public var headStarted: Bool { offset > 0 }
 
     /// Queues one whole encoded frame. A non-urgent frame is refused (false) when it
-    /// would take the queue over `capacity`; an urgent one is always taken, so a pong
-    /// can always get out.
+    /// would take the queue over `capacity`. Urgent traffic has a bounded extra reserve.
     @discardableResult
     public mutating func push(_ frame: Data, urgent: Bool) -> Bool {
         guard !frame.isEmpty else { return true }
-        if !urgent, byteCount + frame.count > capacity { return false }
+        let remaining = capacity - byteCount
+        guard frame.count <= remaining || (urgent && frame.count - Self.urgentReserve <= remaining) else {
+            return false
+        }
+        // Bound the number of tiny control frames even when the bulk queue is empty.
+        guard !urgent || urgentCount < Self.urgentReserve / 8 else { return false }
         let bytes = Data(frame)  // index from 0
         if urgent {
-            var at = headStarted ? 1 : 0
-            while at < frames.count, frames[at].urgent { at += 1 }
+            let at = urgentCount + (headStarted && !frames[0].urgent ? 1 : 0)
             frames.insert((bytes, true), at: at)
+            urgentCount += 1
         } else {
             frames.append((bytes, false))
         }
@@ -51,6 +58,7 @@ public struct RelayFrameQueue: Sendable {
         if headStarted {
             frames.removeSubrange(1...)
             byteCount = frames[0].bytes.count - offset
+            urgentCount = frames[0].urgent ? 1 : 0
         } else {
             removeAll()
         }
@@ -58,6 +66,7 @@ public struct RelayFrameQueue: Sendable {
 
     public mutating func removeAll() {
         frames.removeAll()
+        urgentCount = 0
         offset = 0
         byteCount = 0
     }
@@ -82,6 +91,7 @@ public struct RelayFrameQueue: Sendable {
         offset += n
         byteCount -= n
         if offset == head.bytes.count {
+            if head.urgent { urgentCount -= 1 }
             frames.removeFirst()
             offset = 0
         }

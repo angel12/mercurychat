@@ -4,18 +4,6 @@ import Testing
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func rows(_ text: String) -> [TranscriptMessage] {
-    json(text).arrayValue!.compactMap(TranscriptMessage.init(json:))
-}
-
-private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
-    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload))
-}
-
 @MainActor
 @Suite("Todo list")
 struct TodoStoreTests {
@@ -64,7 +52,7 @@ struct TodoStoreTests {
 
     @Test func hydratedTodoRowsAreHidden() {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go"},
              {"id":2,"role":"tool","tool_name":"todo_list","tool_call_id":"c1"},
              {"id":3,"role":"tool","tool_name":"terminal","tool_call_id":"c2","content":"ok"}]

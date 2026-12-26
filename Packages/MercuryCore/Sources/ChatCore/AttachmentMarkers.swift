@@ -10,57 +10,14 @@ import MercuryKit
 /// content array whose text part carries the same trailing refs. Both become
 /// byte-less `MessageAttachment`s.
 ///
-/// ## The persisted file shape
+/// Staged file refs can be followed by workspace warnings or attached
+/// context, with image refs after the expansion. Strip the outer refs
+/// before checking for refs above the first expansion marker. Unquote
+/// paths before taking the filename.
 ///
-/// A `file.attach` + `prompt.submit` send is stored as the caption, then one
-/// `@file:` line per staged file, then whatever the server's
-/// `preprocess_context_references` pass appended while expanding those refs:
-///
-/// ```
-/// caption line
-/// @file:/Users/h/.hermes/attachments/probe.txt
-///
-/// --- Context Warnings ---
-/// - @file:/Users/h/.hermes/attachments/probe.txt: path is outside the allowed workspace
-/// ```
-///
-/// The warnings block is the COMMON case, not an error path: `file.attach`
-/// stages into `~/.hermes/attachments/`, which sits outside the session cwd
-/// the expansion pass is given as its allowed root, so every staged ref is
-/// refused with one `- @file:<abs path>: path is outside the allowed
-/// workspace` bullet (probed against the live backend). Nothing is inlined —
-/// the agent instead reads the absolute path with its own tools. The
-/// `--- Attached Context ---` block (blank line, then `📄 @file:<ref> (<n>
-/// tokens)` plus a fenced dump for text, or a `📎 … binary file, not inlined
-/// as text. …` one-liner for binary) only appears when a ref resolves INSIDE
-/// the workspace — reachable when the user hand-types one — so both markers
-/// have to be stripped. Ref paths from `file.attach` are always absolute and
-/// are backtick-quoted when the name holds a space, quote, or bracket; the
-/// chip name is the last path component after unquoting.
-///
-/// A PDF send carries no `@file:` refs at all: `pdf.attach` renders pages to
-/// `~/.hermes/images/pdf_p<N>_<ts>_<seq>.png` which drain into the next
-/// submit as the ordinary images-v1 projection (`@image:` lines, then one
-/// `[screenshot]` line per page).
-///
-/// There is no structured sidecar for these rows — `display_kind`,
-/// `display_metadata`, and `api_content` are all null on persisted user rows,
-/// so text parsing is the only hydration source.
-///
-/// ## Known residuals (unfixable client-side)
-///
-/// - A user whose own text contains a line exactly equal to one of the block
-///   markers loses everything from that line down, but ONLY when refs are
-///   also present: the strip is gated on finding at least one ref around the
-///   truncation, so marker-shaped prose in a plain message survives intact.
-/// - A PDF echo (one `.pdf` attachment) hydrates as K image page chips, since
-///   that is genuinely all the row records. `.pdf` never appears on a
-///   hydrated row. `TranscriptStore.hydrate` therefore claims a live PDF echo
-///   against a persisted row on TEXT alone (its count key can never match),
-///   which leaves one narrow residual: during a reconnect, a same-text
-///   hydrated row of a DIFFERENT kind can be the one that claims the PDF
-///   echo. The echo is then lost rather than duplicated — the direction we
-///   prefer, since the persisted row is what the send became.
+/// Marker-shaped prose is ambiguous when refs are also present. Without
+/// refs, preserve it. Rendered PDF pages appear as separate image chips,
+/// so a PDF echo cannot rely on the persisted attachment count.
 public enum AttachmentMarkers {
     /// One persisted directive line: `@image:` / `@file:` + a path, quoted
     /// with backticks / double / single quotes when it contains whitespace or
@@ -110,14 +67,13 @@ public enum AttachmentMarkers {
                 .joined(separator: "\n")
             let lifted = liftClipHints(joinedText)
             let parsed = hydrate(lifted.text)
-            if !parsed.attachments.isEmpty || !lifted.clips.isEmpty {
-                return (parsed.text, numbered(lifted.clips + parsed.attachments))
+            var attachments = lifted.clips + parsed.attachments
+            if parsed.attachments.isEmpty {
+                for _ in 0..<imagePartsOutsideVideoFrames(parts) {
+                    attachments.append(MessageAttachment(id: "", kind: .image, filename: "Image"))
+                }
             }
-            let imageCount = imagePartsOutsideVideoFrames(parts)
-            let fallback = (0..<imageCount).map {
-                MessageAttachment(id: "hydrated-\($0)", kind: .image, filename: "Image")
-            }
-            return (parsed.text, fallback)
+            return (parsed.text, numbered(attachments))
         }
         let lifted = liftClipHints(text)
         let parsed = hydrate(lifted.text)
@@ -263,7 +219,6 @@ public enum AttachmentMarkers {
             }
         }
         let refs = leadingRefs + passA.refs
-        guard !refs.isEmpty else { return (body, []) }
         let attachments = refs.enumerated().map { index, ref in
             MessageAttachment(
                 id: "hydrated-\(index)", kind: ref.kind,
@@ -279,9 +234,7 @@ public enum AttachmentMarkers {
         let lines = text.components(separatedBy: "\n")
         guard let marker = lines.firstIndex(where: { expansionMarkers.contains($0) })
         else { return nil }
-        var head = lines[..<marker]
-        if head.last?.isEmpty == true { head = head.dropLast() }
-        return head.joined(separator: "\n")
+        return lines[..<marker].joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

@@ -24,11 +24,6 @@ struct StartVoiceConversationIntent: AppIntent {
 
     init() {}
 
-    init(session: VoiceSessionEntity? = nil, profile: VoiceProfileEntity? = nil) {
-        self.session = session
-        self.profile = profile
-    }
-
     /// A chosen session wins; otherwise a new conversation in `profile`.
     static func request(session: VoiceSessionEntity?, profile: VoiceProfileEntity?)
         -> VoiceStartRequest
@@ -36,7 +31,7 @@ struct StartVoiceConversationIntent: AppIntent {
         if let session {
             return .session(storedID: session.storedID, title: session.title, profile: session.profile)
         }
-        return .new(profile: profile?.name)
+        return .new(profile: profile?.id)
     }
 
     func perform() async throws -> some IntentResult {

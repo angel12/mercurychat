@@ -81,6 +81,14 @@ struct GadgetProvisioningTests {
         #expect(try await manager.joinWifi(ssid: "Home", password: nil, on: id) == .failed(phase: .noNetwork, reason: "radio fault"))
     }
 
+    @Test func hermesReasonPrecedesFirmwareError() async throws {
+        for _ in 0..<2 {
+            link.queue("status", GadgetFixtures.status(
+                phase: "handshake", paired: false, unpairedReason: "approval denied", error: "radio fault"))
+        }
+        #expect(try await manager.waitForApproval(id) == .failed(phase: .handshake, reason: "approval denied"))
+    }
+
     @Test func joinWifiReportsApprovalCode() async throws {
         link.queue(#"wifi add "Home""#, .ok("wifi add"))
         link.queue(#"wifi join "Home""#, .ok("wifi join"))
@@ -99,26 +107,42 @@ struct GadgetProvisioningTests {
 
     @Test(arguments: [false, true])
     func deadlineEndsAnOutstandingStatusRead(approval: Bool) async throws {
-        let gate = CallGate()
-        link.sendGate = gate
-        link.queue("status", GadgetFixtures.status())
-        let outcome = try await (approval
-            ? manager.waitForApproval(id, timeout: .milliseconds(100))
-            : manager.waitForHermes(id, timeout: .milliseconds(100)))
-        #expect(outcome == .failed(phase: .boot, reason: nil))
-        await gate.release()
-        await settle()
-        #expect(manager.entry(id)?.status?.phase == .noNetwork)
+        try await checkOutstandingRead(cancel: false, approval: approval)
     }
 
     @Test func cancellationDoesNotWaitForBluetooth() async throws {
+        try await checkOutstandingRead(cancel: true, approval: false)
+    }
+
+    private func checkOutstandingRead(cancel: Bool, approval: Bool) async throws {
         let gate = CallGate()
+        let before = link.completedSends
         link.sendGate = gate
-        let wait = Task { try await manager.waitForHermes(id, timeout: .seconds(45)) }
-        await gate.waitUntilEntered()
-        wait.cancel()
-        await #expect(throws: CancellationError.self) { try await wait.value }
+        link.queue("status", GadgetFixtures.status())
+        let timeout: Duration = cancel ? .seconds(45) : .milliseconds(500)
+        var completed = false
+        let wait = Task {
+            defer { completed = true }
+            return try await (approval
+                ? manager.waitForApproval(id, timeout: timeout)
+                : manager.waitForHermes(id, timeout: timeout))
+        }
+        let entered = await gate.entered.wait()
+        let pendingAtEntry = !completed
+        if cancel { wait.cancel() }
+        // Release even if a regression makes the caller wait for Bluetooth.
+        let returned = await eventually(within: 3) { completed }
+        let stillBlocked = link.completedSends == before
         await gate.release()
+        try #require(await eventually(within: 3) { self.link.completedSends == before + 1 })
+        try #require(entered && pendingAtEntry)
+        try #require(returned && stillBlocked)
+        if cancel {
+            await #expect(throws: CancellationError.self) { try await wait.value }
+        } else {
+            #expect(try await wait.value == .failed(phase: .boot, reason: nil))
+        }
+        #expect(manager.entry(id)?.status?.phase == .noNetwork)
     }
 
     @Test func approvalWaitAdvancesToOnline() async throws {
@@ -153,19 +177,22 @@ struct GadgetProvisioningTests {
     }
 
     @Test func settlesBeforeFirstPollAfterAChange() async throws {
-        final class Log: @unchecked Sendable { var events: [String] = [] }
+        enum Event: Equatable { case send(String), sleep(Duration) }
+        @MainActor final class Log {
+            var events: [Event] = []
+            func record(_ event: Event) { events.append(event) }
+        }
         let log = Log()
         let store = GadgetStore(defaults: try #require(UserDefaults(suiteName: "GadgetProvisioningTests-\(UUID())")))
-        let m = GadgetManager(central: central, store: store, sleep: { _ in log.events.append("sleep") })
+        let m = GadgetManager(central: central, store: store, sleep: { await log.record(.sleep($0)) })
         let link = central.fakeLink(id)
         link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
         _ = try await m.pair(DiscoveredGadget(id: id, name: "Desk", rssi: -50))
         link.queue("set server wss://h.ts.net/gadget", .ok("server"))
         link.queue("status", GadgetFixtures.status(phase: "online", paired: true))
-        let before = link.sent.count
+        link.onSend = { log.record(.send($0)) }
         _ = try await m.setServer("wss://h.ts.net/gadget", on: id)
-        #expect(log.events == ["sleep"])
-        #expect(link.sent.count == before + 2)
+        #expect(log.events == [.send("set server wss://h.ts.net/gadget"), .sleep(.seconds(2)), .send("status")])
     }
 
     @Test func joinWifiSurfacesDeviceError() async {

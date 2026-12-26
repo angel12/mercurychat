@@ -1,7 +1,6 @@
 import ChatCore
 import MercuryKit
 import PhotosUI
-import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,8 +8,6 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     @Environment(AppModel.self) private var model
     let mode: ChatController.Mode
-    /// Stable identity for the .task that creates the controller.
-    let sessionKey: String
     /// Set when this chat is a bot's canonical Bot Chat: pins the profile
     /// (create mode would otherwise fall back to the sidebar's selected
     /// profile), captions the chat with the bot's name, and arms the
@@ -28,31 +25,26 @@ struct ChatView: View {
     /// One shared sheet slot — stacked SwiftUI sheets fault.
     @State private var activeSheet: ChatSheet?
 
-    enum ChatSheet: Identifiable {
-        case clarify(ClarifyRequest)
-        case sudo(SudoRequest)
-        case secret(SecretRequest)
-
-        var id: String {
-            switch self {
-            case .clarify(let request): return "clarify-\(request.requestID)"
-            case .sudo(let request): return "sudo-\(request.requestID)"
-            case .secret(let request): return "secret-\(request.requestID)"
-            }
-        }
+    private var pendingSheets: [ChatSheet] {
+        guard let store = controller?.store else { return [] }
+        return [
+            store.pendingClarify.map(ChatSheet.clarify),
+            store.pendingSudo.map(ChatSheet.sudo),
+            store.pendingSecret.map(ChatSheet.secret),
+        ].compactMap { $0 }
     }
 
     var body: some View {
         Group {
             if let controller {
                 ChatContentView(
-                    controller: controller, activeSheet: $activeSheet,
+                    controller: controller,
                     botContext: botContext)
             } else {
                 ProgressView("Opening session…")
             }
         }
-        .task(id: sessionKey) {
+        .task {
             // nil = disconnected before this body ran: keep the progress
             // placeholder; RootView swaps to the connect screen.
             guard let chat = model.openChat(profile: profileForMode) else { return }
@@ -66,6 +58,9 @@ struct ChatView: View {
         .onDisappear {
             if let controller { model.closeChat(controller) }
         }
+        .onChange(of: pendingSheets, initial: true) { _, pending in
+            activeSheet = ChatSheet.next(current: activeSheet, pending: pending)
+        }
         .sheet(item: $activeSheet) { sheet in
             if let controller {
                 Group {
@@ -78,7 +73,6 @@ struct ChatView: View {
                         }
                     case .sudo(let request):
                         SudoSheet(
-                            request: request,
                             submit: { await sendSudo(request, $0, controller: controller) },
                             decline: { await sendSudo(request, "", controller: controller) })
                     case .secret(let request):
@@ -102,7 +96,7 @@ struct ChatView: View {
     ) async -> CredentialSubmitOutcome {
         switch await controller.respondSudo(requestID: request.requestID, password: password) {
         case .delivered, .expired:
-            return controller.store.pendingSudo == nil ? .done : .stay
+            return pendingSheets.isEmpty ? .done : .stay
         case .failed:
             return .failed(
                 controller.errorMessage ?? "The password didn't reach the server — try again.")
@@ -114,7 +108,7 @@ struct ChatView: View {
     ) async -> CredentialSubmitOutcome {
         switch await controller.respondSecret(requestID: request.requestID, value: value) {
         case .delivered, .expired:
-            return controller.store.pendingSecret == nil ? .done : .stay
+            return pendingSheets.isEmpty ? .done : .stay
         case .failed:
             return .failed(
                 controller.errorMessage ?? "The credential didn't reach the server — try again.")
@@ -128,12 +122,10 @@ struct ChatView: View {
     }
 }
 
-/// Rendered once the controller exists.
 private struct ChatContentView: View {
     @Environment(AppModel.self) private var model
     @Environment(WindowNavigation.self) private var navigation
     @Bindable var controller: ChatController
-    @Binding var activeSheet: ChatView.ChatSheet?
     /// Set for a canonical Bot Chat: captions the chat with the bot's name
     /// (desktop parity) and offers the Routines sheet from the toolbar.
     var botContext: ChatView.BotChatContext?
@@ -148,16 +140,11 @@ private struct ChatContentView: View {
     @State private var composerText = ""
     @State private var renameShown = false
     @State private var renameText = ""
-    /// Scroll-pinning bookkeeping. Every field is read and written only inside
-    /// gesture/preference/onChange callbacks, never in `body` — so it lives in
-    /// a plain class on purpose. As `@State` value fields, the per-frame
-    /// writes (bottom distance changes on every scrolled point) invalidated
-    /// the whole transcript body 120×/s, which showed up as app-wide lag.
     @State private var scroll = TranscriptScrollState()
     /// Staged attachments live one level ABOVE the composer so the whole chat
     /// surface — transcript included — can be a drop target (#3). The composer
     /// still owns every other interaction with them.
-    @State private var attachments = ComposerAttachments()
+    private var attachments: ComposerAttachments { controller.attachments }
     @State private var isDropTargeted = false
     /// "Expand work logs" (Settings): folds the reader never touched start open.
     @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
@@ -208,15 +195,6 @@ private struct ChatContentView: View {
                 RoutinesSheet(profile: botContext.profile, title: botContext.displayTitle)
             }
         }
-        .onChange(of: controller.store.pendingClarify) { _, request in
-            if let request { activeSheet = .clarify(request) } else if isClarify { activeSheet = nil }
-        }
-        .onChange(of: controller.store.pendingSudo) { _, request in
-            if let request { activeSheet = .sudo(request) } else if isSudo { activeSheet = nil }
-        }
-        .onChange(of: controller.store.pendingSecret) { _, request in
-            if let request { activeSheet = .secret(request) } else if isSecret { activeSheet = nil }
-        }
         .alert(
             "Couldn't branch this chat",
             isPresented: Binding(get: { branchFailure != nil }, set: { if !$0 { branchFailure = nil } }),
@@ -229,7 +207,6 @@ private struct ChatContentView: View {
         }
     }
 
-    /// The chat column and the modifiers that keep it and the controller in step.
     private var chatSurface: some View {
         VStack(spacing: 0) {
             transcript
@@ -238,6 +215,7 @@ private struct ChatContentView: View {
                 .environment(\.playClip, playClip)
             promptCards
             SessionStatusStack(controller: controller)
+                .modifier(QueueEditPresenter(controller: controller))
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
             ComposerView(
                 controller: controller, text: $composerText, attachments: attachments)
@@ -274,19 +252,6 @@ private struct ChatContentView: View {
         .onChange(of: scenePhase) { _, phase in
             controller.setStatusActive(isOnScreen && phase == .active)
         }
-    }
-
-    private var isClarify: Bool {
-        if case .clarify = activeSheet { return true }
-        return false
-    }
-    private var isSudo: Bool {
-        if case .sudo = activeSheet { return true }
-        return false
-    }
-    private var isSecret: Bool {
-        if case .secret = activeSheet { return true }
-        return false
     }
 
     private var transcript: some View {
@@ -391,10 +356,7 @@ private struct ChatContentView: View {
                     guard scroll.isPinnedToBottom else { return }
                     scrollToBottom(proxy, animated: false)
                 }
-                // Reading away from the bottom while a reply streams: freeze
-                // the transcript (the controller buffers events) — mutating
-                // the LazyVStack under a viewport parked over its estimated
-                // span costs more than a frame per pass and hangs the device.
+                // Buffer streaming updates while the reader is away from the bottom.
                 .onChange(of: scroll.isPinnedToBottom) { _, pinned in
                     controller.setTranscriptHold(!pinned && controller.store.running)
                 }
@@ -641,8 +603,7 @@ private struct ChatContentView: View {
                 scroll.isAutoScrolling = false
                 return
             }
-            // Long animated hops overshoot LazyVStack's estimated layout and
-            // strand the viewport in blank space — only animate near-bottom.
+            // Only animate short hops while row heights are settling.
             if animated, scroll.bottomDistance < 600 {
                 withAnimation {
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -656,13 +617,7 @@ private struct ChatContentView: View {
         }
     }
 
-    /// One `scrollTo` across a long un-laid-out LazyVStack lands SHORT of the
-    /// bottom (the lazy layout only estimates the un-rendered span — verified
-    /// on iOS 26.5, where a ~20k-pt jump strands hundreds of points up). Keep
-    /// re-issuing instant hops until the geometry actually reads "at bottom",
-    /// bounded so a pathological layout can't loop forever. Landing clears
-    /// `isAutoScrolling` (via the repin branch of `update`), which ends the
-    /// chain; a user drag cancels it the same way.
+    /// Retry short landings until the list settles or the user takes over.
     private func settleToBottom(_ proxy: ScrollViewProxy) {
         guard !scroll.settleActive else { return }
         scroll.settleActive = true
@@ -678,11 +633,7 @@ private struct ChatContentView: View {
         }
     }
 
-    /// Prepending older history shifts every offset in the LazyVStack and
-    /// the viewport lands somewhere unrelated (#18). Capture the current top
-    /// item, run the prepend, then pin that item back to the top —
-    /// non-animated, since animated hops across a long LazyVStack strand the
-    /// viewport in un-laid-out space.
+    /// Restore the first loaded item after prepending history (#18).
     private func loadOlderPreservingViewport(
         _ proxy: ScrollViewProxy, _ load: @escaping () async -> Void
     ) {
@@ -705,9 +656,6 @@ private struct ChatContentView: View {
             // clears the flag once a near-bottom reading lands.
             scroll.isAutoScrolling = true
             scroll.setPinned(true)
-            // Deliberately NOT animated: an animated scrollTo across a long
-            // LazyVStack overshoots the lazy layout estimate and strands the
-            // viewport in un-laid-out blank space (reproduced on iOS 26).
             proxy.scrollTo("bottom", anchor: .bottom)
             // A single instant hop across a long lazy span lands short —
             // keep hopping until the geometry confirms the bottom.
@@ -1051,9 +999,6 @@ private struct ComposerView: View {
                 attachments.loadProviders(providers)
             }
         #endif
-        // Drops are handled window-wide by ChatContentView, not here — the
-        // composer is a thin strip and dropping onto the transcript is what
-        // people actually do.
         .fileImporter(
             isPresented: $showingFileImporter,
             allowedContentTypes: [.item],
@@ -1179,13 +1124,9 @@ private struct ComposerView: View {
 
     private func send() {
         slashCompletions = nil
+        guard canSend else { return }
         let message = text
         let outgoing = attachments.items
-        // Same gate as `canSend` — ⌘⏎ and ⏎ reach `send()` directly.
-        guard !attachments.isBusyPreparing,
-            !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !outgoing.isEmpty
-        else { return }
         text = ""
         attachments.clear()
         Task {
@@ -1306,7 +1247,6 @@ private struct ComposerView: View {
     }
 #endif
 
-/// Horizontal strip of staged attachments with per-item remove.
 /// The completion list above the composer while a `/` command is typed.
 private struct SlashSuggestions: View {
     let completions: SlashCompletions
@@ -1472,7 +1412,10 @@ private struct ApprovalCard: View {
     private var choices: some View {
         choiceLayout {
             ForEach(request.choices, id: \.self) { choice in
-                Button(choiceLabel(choice), role: choice == "deny" ? .destructive : nil) {
+                Button(
+                    ApprovalChoiceCopy.label(for: choice, kind: request.kind),
+                    role: choice == "deny" ? .destructive : nil
+                ) {
                     guard !isSubmitting else { return }
                     isSubmitting = true
                     Task {
@@ -1539,10 +1482,6 @@ private struct ApprovalCard: View {
         }
         .font(.caption)
         .buttonStyle(.borderless)
-    }
-
-    private func choiceLabel(_ choice: String) -> String {
-        ApprovalChoiceCopy.label(for: choice, kind: request.kind)
     }
 }
 
@@ -1671,9 +1610,7 @@ private struct ConnectionCard: View {
 private struct ClarifySheet: View {
     let controller: ChatController
     let request: ClarifyRequest
-    @Environment(\.dismiss) private var dismiss
-    @State private var freeText = ""
-    @State private var selected: Set<String> = []
+    @State private var draft = ClarifyDraft()
     @State private var submitError: String?
     @State private var isSubmitting = false
 
@@ -1688,18 +1625,13 @@ private struct ClarifySheet: View {
                     Section {
                         ForEach(request.choices, id: \.self) { choice in
                             Button {
-                                if request.multiSelect {
-                                    if !selected.insert(choice).inserted {
-                                        selected.remove(choice)
-                                    }
-                                } else {
-                                    respond(choice)
-                                }
+                                draft.toggle(choice, multiSelect: request.multiSelect)
+                                if !request.multiSelect { respond(choice) }
                             } label: {
                                 HStack {
                                     Text(choice).foregroundStyle(.primary)
                                     Spacer()
-                                    if selected.contains(choice) {
+                                    if draft.selected.contains(choice) {
                                         Image(systemName: "checkmark")
                                     }
                                 }
@@ -1708,7 +1640,7 @@ private struct ClarifySheet: View {
                     }
                 }
                 Section {
-                    TextField("Or answer in your own words", text: $freeText, axis: .vertical)
+                    TextField("Or answer in your own words", text: $draft.text, axis: .vertical)
                         .lineLimit(1...4)
                 }
             }
@@ -1723,13 +1655,8 @@ private struct ClarifySheet: View {
                         .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Answer") {
-                        respond(
-                            request.multiSelect && !selected.isEmpty
-                                ? selected.sorted().joined(separator: ", ")
-                                : freeText)
-                    }
-                    .disabled(isSubmitting || (freeText.isEmpty && selected.isEmpty))
+                    Button("Answer") { respond(draft.answer) }
+                        .disabled(isSubmitting || draft.answer.isEmpty)
                 }
             }
         }
@@ -1748,11 +1675,7 @@ private struct ClarifySheet: View {
             isSubmitting = false
             switch outcome {
             case .delivered, .expired:
-                // Expired closes too: the request is gone server-side and
-                // the controller posted a visible expiry notice. A newer
-                // clarify may have replaced this one mid-RPC — the sheet is
-                // now presenting it, so dismiss only when nothing is pending.
-                if controller.store.pendingClarify == nil { dismiss() }
+                break  // The pending requests drive sheet presentation.
             case .failed:
                 submitError = controller.errorMessage
                     ?? "The answer didn't reach the server — try again."
@@ -1769,11 +1692,18 @@ private struct ClarifySheet: View {
 private struct BatchClarifySheet: View {
     let controller: ChatController
     let request: ClarifyRequest
-    @Environment(\.dismiss) private var dismiss
-    @State private var freeText: [String: String] = [:]
-    @State private var selected: [String: Set<String>] = [:]
+    @State private var drafts: [String: ClarifyDraft] = [:]
+
+    @State private var confirmed: [String: String] = [:]
     @State private var submitError: String?
     @State private var isSubmitting = false
+
+    private var lockedAnswers: [String: String] {
+        guard let live = controller.store.pendingClarify, live.requestID == request.requestID
+        else { return request.lockedAnswers }
+        return confirmed.merging(request.lockedAnswers) { _, locked in locked }
+            .merging(live.lockedAnswers) { _, locked in locked }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1781,25 +1711,33 @@ private struct BatchClarifySheet: View {
                 SubmitErrorSection(error: submitError)
                 ForEach(request.questions) { question in
                     Section(question.question) {
-                        ForEach(question.choices, id: \.self) { choice in
-                            Button {
-                                toggle(choice, for: question)
-                            } label: {
-                                HStack {
-                                    Text(choice).foregroundStyle(.primary)
-                                    Spacer()
-                                    if selected[question.qid, default: []].contains(choice) {
-                                        Image(systemName: "checkmark")
+                        if let locked = lockedAnswers[question.qid] {
+                            Label(locked.isEmpty ? "Skipped" : locked, systemImage: "lock")
+                        } else {
+                            ForEach(question.choices, id: \.self) { choice in
+                                Button {
+                                    drafts[question.qid, default: ClarifyDraft()].toggle(
+                                        choice, multiSelect: question.multiSelect)
+                                } label: {
+                                    HStack {
+                                        Text(choice).foregroundStyle(.primary)
+                                        Spacer()
+                                        if drafts[question.qid]?.selected.contains(choice) == true {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
+                            TextField(
+                                question.choices.isEmpty
+                                    ? "Your answer" : "Or answer in your own words",
+                                text: Binding(
+                                    get: { drafts[question.qid]?.text ?? "" },
+                                    set: { drafts[question.qid, default: ClarifyDraft()].text = $0 }
+                                ), axis: .vertical
+                            )
+                            .lineLimit(1...3)
                         }
-                        TextField(
-                            question.choices.isEmpty
-                                ? "Your answer" : "Or answer in your own words",
-                            text: bindingForFreeText(question.qid), axis: .vertical
-                        )
-                        .lineLimit(1...3)
                     }
                 }
             }
@@ -1818,39 +1756,10 @@ private struct BatchClarifySheet: View {
                         .disabled(isSubmitting)
                 }
             }
-            .onAppear {
-                // A reconnect re-presents the card with any answers the
-                // server already locked — prefill so they stay editable.
-                for (qid, answer) in request.lockedAnswers where !answer.isEmpty {
-                    if freeText[qid] == nil { freeText[qid] = answer }
-                }
-            }
         }
         #if os(macOS)
             .frame(minWidth: 460, minHeight: 380)
         #endif
-    }
-
-    private func bindingForFreeText(_ qid: String) -> Binding<String> {
-        Binding(
-            get: { freeText[qid] ?? "" },
-            set: { freeText[qid] = $0 })
-    }
-
-    private func toggle(_ choice: String, for question: ClarifyRequest.Question) {
-        var picks = selected[question.qid, default: []]
-        if question.multiSelect {
-            if !picks.insert(choice).inserted { picks.remove(choice) }
-        } else {
-            picks = picks.contains(choice) ? [] : [choice]
-        }
-        selected[question.qid] = picks
-    }
-
-    private func composedAnswer(_ question: ClarifyRequest.Question) -> String {
-        let picks = selected[question.qid, default: []]
-        if !picks.isEmpty { return picks.sorted().joined(separator: ", ") }
-        return freeText[question.qid] ?? ""
     }
 
     /// Lock every question in order; the last lock resolves the batch.
@@ -1861,16 +1770,22 @@ private struct BatchClarifySheet: View {
         submitError = nil
         Task {
             for question in request.questions {
+                guard controller.store.pendingClarify?.requestID == request.requestID else {
+                    isSubmitting = false
+                    return
+                }
+                if lockedAnswers[question.qid] != nil { continue }
+                let answer = drafts[question.qid]?.answer ?? ""
                 let outcome = await controller.respondClarifyQuestion(
                     requestID: request.requestID,
                     questionID: question.qid,
-                    answer: composedAnswer(question))
+                    answer: answer)
                 switch outcome {
                 case .progress:
+                    confirmed[question.qid] = answer
                     continue
                 case .completed, .expired:
                     isSubmitting = false
-                    if controller.store.pendingClarify == nil { dismiss() }
                     return
                 case .failed:
                     isSubmitting = false
@@ -1882,7 +1797,6 @@ private struct BatchClarifySheet: View {
             // Every question locked but the server still reports remaining
             // qids (shouldn't happen — qid mismatch would 4002 as .failed).
             isSubmitting = false
-            if controller.store.pendingClarify == nil { dismiss() }
         }
     }
 
@@ -1895,7 +1809,7 @@ private struct BatchClarifySheet: View {
             isSubmitting = false
             switch outcome {
             case .delivered, .expired:
-                if controller.store.pendingClarify == nil { dismiss() }
+                break
             case .failed:
                 submitError = controller.errorMessage
                     ?? "The answer didn't reach the server — try again."

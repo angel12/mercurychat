@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import ChatCore
@@ -14,6 +15,23 @@ struct ConnectFormStateTests {
         #expect(form.token == "synthetic-a")
         #expect(form.connectToken == "synthetic-a")
         #expect(!form.tokenWasCleared)
+    }
+
+    @Test func editingThePastedAddressCannotCarryTheQueryToAnotherServer() {
+        var form = ConnectFormState()
+        form.setServer("https://a.example/?token=synthetic-a")
+        #expect(form.server == "https://a.example")
+        form.setServer(form.server.replacingOccurrences(of: "a.example", with: "b.example"))
+        form.recordAttempt()
+        #expect(form.connectToken == nil)
+        #expect(form.tokenWasCleared)
+
+        form.setServer("https://b.example/?token=synthetic-b")
+        #expect(form.connectToken == "synthetic-b")
+        form.setToken("")
+        form.recordAttempt()
+        #expect(form.server == "https://b.example")
+        #expect(form.connectToken == nil)
     }
 
     @Test func autofilledTokenIsClearedWhenTheServerChanges() {

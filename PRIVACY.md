@@ -1,29 +1,22 @@
 # Privacy Policy for Mercury Chat
 
-**Last updated:** September 29, 2026
+**Last updated:** December 25, 2026
 
-Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects
-to a Hermes Agent server that **you** run and control. Mercury Chat has no backend of its own apart from an
-optional push notification relay: there is no Mercury Chat account, and, unless you turn on push notifications, no service operated by the developer that
-your data passes through.
+Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.
 
 This policy explains what Mercury Chat stores, what it sends, and where it sends it.
 
 ## The short version
 
-- Mercury Chat collects **no** personal data. If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.
+- If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.
 - Mercury Chat contains **no** analytics, advertising, tracking, or crash-reporting services, and no
   third-party SDKs of any kind.
-- Everything you type in Mercury Chat goes to the Hermes Agent server you chose to connect to, and
-  nowhere else, except that a notification you turned on may show a session title (see below).
-- Credentials are stored in the device Keychain; server addresses are stored in app preferences.
-  Both stay on your device.
+- Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.
+- Mercury Chat saves credentials in the device Keychain and server addresses in app preferences.
 
 ## Information stored on your device
 
-Mercury Chat stores the following locally. Apart from the push notification items, which are used
-with the Mercury Push relay and your server while notifications are on (see below), none of it is
-transmitted to the developer or to any third party.
+Mercury Chat stores the following information on your device.
 
 | What | Where | Why |
 |---|---|---|
@@ -44,13 +37,11 @@ your conversations.
 
 Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences. Deleting the app removes its app preferences, but Keychain items
-(saved credentials and push pairing records) can remain on the device afterward. To remove them, turn notifications off,
-wait for any pending removals to finish, then forget each server before deleting the app.
+(saved credentials and push pairing records) can remain on the device afterward. To remove them, turn notifications off, wait for any pending removals to finish, then forget each server before deleting the app.
 
 ## Information sent to your Hermes Agent server
 
-When you use Mercury Chat, the following is sent over the network **only** to the server address you
-entered:
+When you use Mercury Chat, your Hermes Agent server receives the following information.
 
 - The prompts and messages you type.
 - Images you attach to a message (chosen from your photo library or files, pasted, or dragged
@@ -68,8 +59,17 @@ content to model providers or other services according to how you have configure
 services' handling of your data is governed by their own terms and privacy policies, not by this
 one.
 
-Mercury Chat does not contact any host other than the server address you supply and, during OAuth
-sign-in, the authorization endpoint that your server advertises. The one exception is the optional Mercury Push relay described below.
+During OAuth sign-in, Mercury Chat also contacts the authorization endpoint advertised by your server.
+
+## Voice (optional)
+
+When you use voice input, Mercury Chat uses your microphone to capture speech. For transcription, it sends microphone audio. To read a response aloud, it sends the text to be spoken and receives synthesized audio.
+
+Your Hermes profile settings determine the route for each feature. In relay mode, Mercury Chat sends the audio or text to your Hermes server, which may process it locally or forward it to a speech provider. In direct mode, your device sends audio to the configured transcription provider or text to the configured speech synthesis provider. When you send a transcribed message, the transcript goes to your Hermes server. Check your profile settings and the providers’ privacy policies before using voice.
+
+## Remote images in messages
+
+Mercury Chat waits for you to choose “Load image” before fetching a remote image in a message. The button shows the image host. If you load the image, that host can see your IP address and the requested path and query parameters, which may contain identifiers. The request may also follow redirects to other hosts.
 
 ## Push notifications (optional)
 
@@ -107,8 +107,7 @@ closes immediately afterward.
 - No analytics or usage telemetry of any kind.
 - No advertising, advertising identifiers, or tracking across apps or websites.
 - No third-party crash-reporting or attribution SDKs.
-- No sale or sharing of personal information — no personal information is collected to sell or
-  share.
+- No sale of personal information.
 - No user accounts, registration, or user profiles with the developer.
 
 Mercury Chat does not collect data as defined by Apple's App Tracking Transparency framework and does not
@@ -117,15 +116,11 @@ present a tracking prompt.
 ## Children
 
 Mercury Chat is a developer tool and is not directed to children under 13 (or the equivalent minimum age
-in your jurisdiction). The developer does not knowingly collect personal information from children —
-or, in fact, from anyone.
+in your jurisdiction). The developer does not knowingly collect personal information from children.
 
 ## Your rights
 
-Because the developer receives, stores, and processes none of your data (apart from the optional push token and pairing records above, which you revoke by turning notifications off), there is little held by
-the developer to access, correct, export, or delete. Data held by your Hermes Agent server is under
-your control on that server. Locally stored data can be removed by forgetting the server in the app and turning
-notifications off; deleting the app alone can leave Keychain items behind (see above).
+For questions about data held by the Mercury Push relay, contact the developer below. To remove push pairings, turn notifications off and check for pending removals before forgetting your server. Deleting the app alone can leave Keychain items behind. For data held by your Hermes server or a speech provider, contact the operator of that service.
 
 ## Changes to this policy
 

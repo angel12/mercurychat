@@ -4,22 +4,6 @@ import Testing
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func rows(_ text: String) -> [TranscriptMessage] {
-    json(text).arrayValue!.compactMap(TranscriptMessage.init(json:))
-}
-
-private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
-    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload))
-}
-
-private func event(_ type: String, _ payload: String = "{}", admission: String) -> GatewayEvent {
-    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload), admissionID: admission)
-}
-
 private extension TranscriptStore {
     func toolItemID(_ toolID: String) -> String? {
         items.first { if case .tool(let t) = $0 { return t.toolID == toolID } else { return false } }?.id
@@ -31,13 +15,8 @@ private extension TranscriptStore {
 
     func runTool(_ id: String, admission: String? = nil) {
         let start = #"{"tool_id":"\#(id)","name":"terminal"}"#
-        if let admission {
-            apply(event("tool.start", start, admission: admission))
-            apply(event("tool.complete", start, admission: admission))
-        } else {
-            apply(event("tool.start", start))
-            apply(event("tool.complete", start))
-        }
+        apply(event("tool.start", start, admission: admission))
+        apply(event("tool.complete", start, admission: admission))
     }
 }
 
@@ -56,7 +35,7 @@ struct WorkLogTests {
 
     @Test func aHydratedToolTurnFoldsItsWork() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(Self.turn))
+        store.hydrate(transcriptRows(Self.turn))
         let fold = try #require(store.workFolds["row-1"])
         #expect(fold.firstItemID == "row-2")
         #expect(fold.itemIDs == ["row-2", "row-3"])
@@ -69,7 +48,7 @@ struct WorkLogTests {
 
     @Test func aTurnWithoutToolsDoesNotFold() {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"hi","timestamp":1765200000},
              {"id":2,"role":"assistant","content":"Hello","reasoning":"greet","timestamp":1765200003}]
             """#))
@@ -78,7 +57,7 @@ struct WorkLogTests {
 
     @Test func todoToolsAloneAreNotWork() {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"plan","timestamp":1765200000},
              {"id":2,"role":"tool","tool_name":"todo_list","tool_call_id":"c1","timestamp":1765200001},
              {"id":3,"role":"assistant","content":"Planned.","timestamp":1765200002}]
@@ -88,7 +67,7 @@ struct WorkLogTests {
 
     @Test func reasoningAfterTheLastToolIsWorkButTheAnswerStays() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go","timestamp":1765200000},
              {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1","timestamp":1765200005},
              {"id":3,"role":"assistant","content":"","reasoning":"check output","timestamp":1765200008},
@@ -100,7 +79,7 @@ struct WorkLogTests {
 
     @Test func noticesAndUsersInsideATurnNeverFold() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go","timestamp":1765200000},
              {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1","timestamp":1765200001},
              {"id":3,"role":"user","content":"[m]","display_kind":"model_switch","display_metadata":{"display_text":"Switched"}},
@@ -113,7 +92,7 @@ struct WorkLogTests {
 
     @Test func noTimingReadsWorked() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go"},
              {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1"},
              {"id":3,"role":"assistant","content":"Done."}]
@@ -171,7 +150,7 @@ struct WorkLogTests {
 
     @Test func aMidTurnResumeStartsFromTurnStartedAt() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go","timestamp":1765200000},
              {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1","timestamp":1765200030}]
             """#))
@@ -188,7 +167,7 @@ struct WorkLogTests {
 
     @Test func anIdleResumeStampsNoEnd() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(Self.turn))
+        store.hydrate(transcriptRows(Self.turn))
         store.clock = { Date(timeIntervalSince1970: 1_800_000_000) }
         store.setRunning(false)
         #expect(try #require(store.workFolds["row-1"]).duration == 72)
@@ -203,7 +182,6 @@ struct WorkLogTests {
         #expect(WorkLog.formatDuration(0.4) == "0s")
     }
 
-    // MARK: Fix round 1: turn boundaries
 
     @Test func aPromptQueuedMidTurnDoesNotSplitTheTurn() throws {
         let store = TranscriptStore()
@@ -310,17 +288,16 @@ struct WorkLogTests {
         #expect(store.workFolds.count == 2)
         #expect(store.workFolds[first]?.duration == 72)
         #expect(store.workFoldByItem[try #require(store.bubbleID("Answer"))] == nil)
-        #expect(store.workFoldByItem[try #require(store.toolItemID("t2"))] != first)
-        let header = store.items.contains {
+        let header = try #require(store.items.first {
             if case .notice(let n) = $0 { return n.text == "Background Process Finished: sleep 6" }
             return false
-        }
-        #expect(header)
+        })
+        #expect(store.workFoldByItem[try #require(store.toolItemID("t2"))] == header.id)
     }
 
     @Test func aHydratedBackendTurnIsItsOwnTurn() throws {
         let store = TranscriptStore()
-        store.hydrate(rows(#"""
+        store.hydrate(transcriptRows(#"""
             [{"id":1,"role":"user","content":"go","timestamp":1765200000},
              {"id":2,"role":"tool","tool_name":"terminal","tool_call_id":"c1","timestamp":1765200030},
              {"id":3,"role":"assistant","content":"Answer","timestamp":1765200072},
@@ -351,9 +328,9 @@ struct WorkLogTests {
         #expect(store.workFolds[first]?.duration == 30)
     }
 
-    // MARK: Fix round 2: an echo queued after it was sent
 
-    @Test func anEchoQueuedAfterItsSendStillStartsItsTurnWhereItRuns() throws {
+    @Test(arguments: [false, true])
+    func anEchoQueuedAfterItsSendStillStartsItsTurnWhereItRuns(replaced: Bool) async throws {
         let store = TranscriptStore()
         let first = store.appendUserMessage("one")
         // Sent before the first turn's start arrives; the authority queues it.
@@ -370,16 +347,23 @@ struct WorkLogTests {
         store.apply(event("session.info", #"{"running": false}"#))
         #expect(store.workFolds.keys.sorted() == [first])
 
+        if replaced {
+            await store.editQueuedEcho(admissionID: "a2", text: "edited") {
+                store.apply(event("message.complete", #"{"admission_id":"a2","outcome":"cancelled"}"#))
+                return "a3"
+            }
+        }
+        let admission = replaced ? "a3" : "a2"
         // Its start is published before the queue update that says it runs.
-        store.apply(event("message.start", #"{"turn_id":"t-2"}"#, admission: "a2"))
+        store.apply(event("message.start", #"{"turn_id":"t-2"}"#, admission: admission))
         store.apply(
             event(
                 "session.info",
-                #"{"running": true, "pending":[{"admission_id":"a2","status":"running","input_id":"x","text":"two"}]}"#,
-                admission: "a2"))
-        store.runTool("t3", admission: "a2")
-        store.apply(event("message.delta", #"{"text":"Answer two"}"#, admission: "a2"))
-        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#, admission: "a2"))
+                #"{"running": true, "pending":[{"admission_id":"\#(admission)","status":"running","input_id":"x","text":"two"}]}"#,
+                admission: admission))
+        store.runTool("t3", admission: admission)
+        store.apply(event("message.delta", #"{"text":"Answer two"}"#, admission: admission))
+        store.apply(event("message.complete", #"{"text":"Answer two","status":"complete"}"#, admission: admission))
         store.apply(event("session.info", #"{"running": false, "pending":[]}"#))
 
         #expect(Set(store.workFolds.keys) == [first, second])

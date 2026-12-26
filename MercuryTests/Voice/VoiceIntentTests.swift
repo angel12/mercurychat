@@ -4,7 +4,6 @@ import Testing
 /// Records what the voice intents asked the app to do.
 @MainActor
 final class FakeVoiceIntentActions: VoiceIntentActions {
-    var isVoiceActive = true
     var starts: [VoiceStartRequest] = []
     var muteTargets: [Bool?] = []
     var ends = 0
@@ -30,7 +29,7 @@ final class FakeVoiceIntentActions: VoiceIntentActions {
 @Suite("Voice intents")
 struct VoiceIntentTests {
     private let session = VoiceSessionEntity(storedID: "s1", profile: "work", title: "Plan")
-    private let profile = VoiceProfileEntity(name: "home", displayName: "Home")
+    private let profile = VoiceProfileEntity(id: "home", displayName: "Home")
 
     @Test func sessionWinsOverProfile() {
         #expect(

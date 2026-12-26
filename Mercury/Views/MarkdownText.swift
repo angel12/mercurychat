@@ -205,7 +205,28 @@ private struct ImageBlock: View {
     let alt: String
     let url: URL
 
+    @State private var consent = MarkdownImageConsent()
+
     var body: some View {
+        if let approved = consent.loadURL(for: url) {
+            loadedImage(approved)
+        } else {
+            Button {
+                consent.approve(url)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Load image from \(url.host() ?? url.absoluteString)", systemImage: "photo")
+                    if !alt.isEmpty {
+                        Text(verbatim: alt).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .font(.callout)
+            .buttonStyle(.bordered)
+        }
+    }
+
+    private func loadedImage(_ url: URL) -> some View {
         AsyncImage(url: url) { phase in
             switch phase {
             case .success(let image):
@@ -322,7 +343,7 @@ private struct CodeBlock: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    copyToPasteboard(code)
+                    Clipboard.copy(code)
                     copied = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.5))
@@ -347,14 +368,5 @@ private struct CodeBlock: View {
             }
         }
         .background(.quinary, in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func copyToPasteboard(_ string: String) {
-        #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(string, forType: .string)
-        #else
-            UIPasteboard.general.string = string
-        #endif
     }
 }

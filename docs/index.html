@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy Policy — Mercury Chat</title>
-<meta name="description" content="Privacy policy for Mercury Chat, a native client for Hermes Agent. Mercury Chat collects no personal data, and its only developer-operated service is an optional push notification relay.">
+<meta name="description" content="Privacy policy for Mercury Chat, a native client for Hermes Agent. Its only developer-operated service is an optional push notification relay.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="icon.png">
 <style>
@@ -107,12 +107,6 @@
     border-top: 1px solid var(--rule);
   }
   h2:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
-
-  h3 {
-    font-size: 1.02rem;
-    font-weight: 620;
-    margin: 2rem 0 .5rem;
-  }
 
   p { margin: 0 0 1.1rem; }
 
@@ -230,15 +224,13 @@
     </div>
   </div>
   <h1>Privacy Policy</h1>
-  <p class="updated">Last updated: September 29, 2026</p>
+  <p class="updated">Last updated: December 25, 2026</p>
 </header>
 
 <main>
 
 <p>Mercury Chat is a client app for <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a>.
-It connects to a Hermes Agent server that <strong>you</strong> run and control. Mercury Chat has no backend
-of its own apart from an optional push notification relay: there is no Mercury Chat account, and, unless you turn on push notifications, no service operated by the developer
-that your data passes through.</p>
+It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.</p>
 
 <p>This policy explains what Mercury Chat stores, what it sends, and where it sends it.</p>
 
@@ -246,16 +238,16 @@ that your data passes through.</p>
 
 <div class="summary">
 <ul>
-  <li>Mercury Chat collects <strong>no</strong> personal data. If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.</li>
+  <li>If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.</li>
   <li>Mercury Chat contains <strong>no</strong> analytics, advertising, tracking, or crash-reporting services, and no third-party SDKs of any kind.</li>
-  <li>Everything you type in Mercury Chat goes to the Hermes Agent server you chose to connect to, and nowhere else, except that a notification you turned on may show a session title (see below).</li>
-  <li>Credentials are stored in the device Keychain; server addresses are stored in app preferences. Both stay on your device.</li>
+  <li>Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.</li>
+  <li>Mercury Chat saves credentials in the device Keychain and server addresses in app preferences.</li>
 </ul>
 </div>
 
 <h2>Information stored on your device</h2>
 
-<p>Mercury Chat stores the following locally. Apart from the push notification items, which are used with the Mercury Push relay and your server while notifications are on (see below), none of it is transmitted to the developer or to any third party.</p>
+<p>Mercury Chat stores the following information on your device.</p>
 
 <div class="table-scroll">
 <table>
@@ -284,9 +276,9 @@ that your data passes through.</p>
       <td>To authenticate to your server without asking every time</td>
     </tr>
     <tr>
-      <td>Push notification choices: which servers and profiles have notifications on, and which kinds</td>
+      <td>Push notification choices and the profile and device ID for any pending removal</td>
       <td>App preferences (<code>pushSettings</code>)</td>
-      <td>To remember your notification settings</td>
+      <td>To remember notification settings and retry failed removals</td>
     </tr>
     <tr>
       <td>The push installation ID and secret, and a pairing record for each paired profile</td>
@@ -307,13 +299,11 @@ conversations.</p>
 
 <p>Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences. Deleting the app removes its app preferences, but Keychain items
-(saved credentials and push pairing records) can remain on the device afterward. To remove them, forget
-each server and turn notifications off (which also revokes the pairings) before deleting the app.</p>
+(saved credentials and push pairing records) can remain on the device afterward. To remove them, turn notifications off, wait for any pending removals to finish, then forget each server before deleting the app.</p>
 
 <h2>Information sent to your Hermes Agent server</h2>
 
-<p>When you use Mercury Chat, the following is sent over the network <strong>only</strong> to the server
-address you entered:</p>
+<p>When you use Mercury Chat, your Hermes Agent server receives the following information.</p>
 
 <ul>
   <li>The prompts and messages you type.</li>
@@ -329,8 +319,17 @@ conversation content to model providers or other services according to how you h
 Those services' handling of your data is governed by their own terms and privacy policies, not by
 this one.</p>
 
-<p>Mercury Chat does not contact any host other than the server address you supply and, during OAuth
-sign-in, the authorization endpoint that your server advertises. The one exception is the optional Mercury Push relay described below.</p>
+<p>During OAuth sign-in, Mercury Chat also contacts the authorization endpoint advertised by your server.</p>
+
+<h2>Voice (optional)</h2>
+
+<p>When you use voice input, Mercury Chat uses your microphone to capture speech. For transcription, it sends microphone audio. To read a response aloud, it sends the text to be spoken and receives synthesized audio.</p>
+
+<p>Your Hermes profile settings determine the route for each feature. In relay mode, Mercury Chat sends the audio or text to your Hermes server, which may process it locally or forward it to a speech provider. In direct mode, your device sends audio to the configured transcription provider or text to the configured speech synthesis provider. When you send a transcribed message, the transcript goes to your Hermes server. Check your profile settings and the providers’ privacy policies before using voice.</p>
+
+<h2>Remote images in messages</h2>
+
+<p>Mercury Chat waits for you to choose “Load image” before fetching a remote image in a message. The button shows the image host. If you load the image, that host can see your IP address and the requested path and query parameters, which may contain identifiers. The request may also follow redirects to other hosts.</p>
 
 <h2>Push notifications (optional)</h2>
 
@@ -341,7 +340,7 @@ sign-in, the authorization endpoint that your server advertises. The one excepti
   <li>The relay sees the IP addresses of your device and of your Hermes server when they connect to it, and uses them for rate limiting.</li>
   <li>Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. Your conversations never go to the relay or to Apple.</li>
   <li>The installation ID, its secret, and the pairing records are stored in the device Keychain (<code>kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly</code>, never synchronized).</li>
-  <li>Turning notifications off revokes the pairings. The relay deletes installations that have no pairings, and ones idle for 90 days.</li>
+  <li>Turning notifications off requests removal of each pairing. If the server cannot confirm removal, notifications may still arrive. Mercury shows pending removals in notification settings and retries when it reconnects. You can also retry there manually. The relay deletes installations that have no pairings, and ones idle for 90 days.</li>
 </ul>
 
 <h2>Hermes Gadgets (Bluetooth, optional)</h2>
@@ -371,7 +370,7 @@ only that redirect and closes immediately afterward.</p>
   <li>No analytics or usage telemetry of any kind.</li>
   <li>No advertising, advertising identifiers, or tracking across apps or websites.</li>
   <li>No third-party crash-reporting or attribution SDKs.</li>
-  <li>No sale or sharing of personal information — no personal information is collected to sell or share.</li>
+  <li>No sale of personal information.</li>
   <li>No user accounts, registration, or user profiles with the developer.</li>
 </ul>
 
@@ -381,15 +380,11 @@ not present a tracking prompt.</p>
 <h2>Children</h2>
 
 <p>Mercury Chat is a developer tool and is not directed to children under 13 (or the equivalent minimum age
-in your jurisdiction). The developer does not knowingly collect personal information from children —
-or, in fact, from anyone.</p>
+in your jurisdiction). The developer does not knowingly collect personal information from children.</p>
 
 <h2>Your rights</h2>
 
-<p>Because the developer receives, stores, and processes none of your data (apart from the optional push token and pairing records above, which you revoke by turning notifications off), there is little held by
-the developer to access, correct, export, or delete. Data held by your Hermes Agent server is under
-your control on that server. Locally stored data can be removed by forgetting the server in the app and turning
-notifications off; deleting the app alone can leave Keychain items behind (see above).</p>
+<p>For questions about data held by the Mercury Push relay, contact the developer below. To remove push pairings, turn notifications off and check for pending removals before forgetting your server. Deleting the app alone can leave Keychain items behind. For data held by your Hermes server or a speech provider, contact the operator of that service.</p>
 
 <h2>Changes to this policy</h2>
 

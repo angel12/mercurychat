@@ -114,19 +114,41 @@ struct SessionEditTests {
 struct SessionBranchActionTests {
     final class Calls: @unchecked Sendable {
         private let lock = NSLock()
-        private var mutateReply: TestRPCReply = .result([
+        static let branchResult: TestRPCReply = .result([
             "session_id": "stored-p", "operation": "branch", "revision": 8,
             "branched_session_id": "stored-c", "copied_messages": 4,
         ])
+        private var childListed: Bool
+        private var lists = 0
+        init(childListed: Bool = false) { self.childListed = childListed }
+        var listCount: Int { lock.withLock { lists } }
+        func publishChild() { lock.withLock { childListed = true } }
+        func sessions() -> String {
+            lock.withLock {
+                lists += 1
+                return childListed ? SessionBranchActionTests.sessions : SessionBranchActionTests.parentOnly
+            }
+        }
+
+        private var mutateReply = Calls.branchResult
         func setMutateReply(_ reply: TestRPCReply) { lock.withLock { mutateReply = reply } }
         func reply(_ method: String) -> TestRPCReply? {
             switch method {
-            case "session.mutate": return lock.withLock { mutateReply }
+            case "session.mutate":
+                return lock.withLock {
+                    if case .result = mutateReply { childListed = true }
+                    return mutateReply
+                }
             case "projects.tree": return .result(["projects": .array([])])
             default: return nil
             }
         }
     }
+
+    private nonisolated static let parentOnly = #"""
+        {"sessions":[
+          {"id":"stored-p","title":"Parent chat","title_source":"user","updated_at":100,"profile":"work"}]}
+        """#
 
     private nonisolated static let sessions = #"""
         {"sessions":[
@@ -144,7 +166,7 @@ struct SessionBranchActionTests {
             case ("GET", "/api/sessions/stored-p/mutation-snapshot"):
                 return TestHTTPResponse(200, #"{"session_id":"stored-p","exists":true,"runtime_revision":7,"runtime_generation":3}"#)
             case ("GET", "/api/profiles/sessions"):
-                return TestHTTPResponse(200, Self.sessions)
+                return TestHTTPResponse(200, calls.sessions())
             default:
                 return TestHTTPResponse(200, #"{"messages": []}"#)
             }
@@ -174,13 +196,29 @@ struct SessionBranchActionTests {
         BranchRequest(sessionID: "stored-p", throughRowID: row, profile: "work", replacesOpenChat: replacing)
     }
 
+    private func initialParent(_ model: AppModel) async throws -> SessionSummary {
+        try #require(await eventually { model.knownSessionRows.map(\.storedID) == ["stored-p"] })
+        return try #require(model.knownSessionRows.first)
+    }
+
+    private func checkRefresh(_ model: AppModel, calls: Calls, before: Int) throws {
+        try #require(calls.listCount > before)
+        let child = try #require(model.knownSessionRows.first { $0.storedID == "stored-c" })
+        #expect(child.firstBranchMessage == "Other way")
+        #expect(child.forkAfterRowID == 12)
+        #expect(model.forkPoint(for: "stored-c")?.parentID == "stored-p")
+    }
+
     @Test func aRowBranchOfAnUnopenedChatSeedsFencesAndOnlyLists() async throws {
         let calls = Calls()
         let (model, server, cleanup) = try await connectedModel(calls)
         defer { cleanup() }
         let window = WindowNavigation()
 
+        _ = try await initialParent(model)
+        let before = calls.listCount
         let outcome = await model.branch(request(replacing: false), in: window)
+        try checkRefresh(model, calls: calls, before: before)
 
         #expect(outcome == .listed("stored-c"))
         #expect(window.route == nil)
@@ -200,7 +238,10 @@ struct SessionBranchActionTests {
         defer { cleanup() }
         let window = WindowNavigation()
 
+        window.route = .session(try await initialParent(model))
+        let before = calls.listCount
         let outcome = await model.branch(request(replacing: true, row: 12), in: window)
+        try checkRefresh(model, calls: calls, before: before)
 
         #expect(outcome == .opened("stored-c"))
         guard case .session(let child)? = window.route else {
@@ -215,12 +256,8 @@ struct SessionBranchActionTests {
     @Test func aSlowBranchDoesNotNavigateAfterTheUserMovedOn() async throws {
         let calls = Calls()
         let gate = TestReplyGate()
-        calls.setMutateReply(
-            .held(
-                .result([
-                    "session_id": "stored-p", "operation": "branch", "revision": 8,
-                    "branched_session_id": "stored-c", "copied_messages": 4,
-                ]), gate))
+        defer { gate.open() }
+        calls.setMutateReply(.held(Calls.branchResult, gate))
         let (model, _, cleanup) = try await connectedModel(calls)
         defer { cleanup() }
         let window = WindowNavigation()
@@ -229,8 +266,9 @@ struct SessionBranchActionTests {
         window.route = .session(parent)
 
         let branching = Task { await model.branch(request(replacing: true, row: 12), in: window) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
         window.route = .session(other)  // the user opened another chat meanwhile
+        calls.publishChild()
         gate.open()
         let outcome = await branching.value
 
@@ -241,19 +279,16 @@ struct SessionBranchActionTests {
     @Test func aSecondBranchOfTheSameChatWhileOneRunsIsIgnored() async throws {
         let calls = Calls()
         let gate = TestReplyGate()
-        calls.setMutateReply(
-            .held(
-                .result([
-                    "session_id": "stored-p", "operation": "branch", "revision": 8,
-                    "branched_session_id": "stored-c", "copied_messages": 4,
-                ]), gate))
+        defer { gate.open() }
+        calls.setMutateReply(.held(Calls.branchResult, gate))
         let (model, server, cleanup) = try await connectedModel(calls)
         defer { cleanup() }
         let window = WindowNavigation()
 
         let first = Task { await model.branch(request(replacing: false), in: window) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
         let second = await model.branch(request(replacing: false), in: window)
+        calls.publishChild()
         gate.open()
         let firstOutcome = await first.value
 
@@ -295,7 +330,7 @@ struct SessionBranchActionTests {
     }
 
     @Test func knownRowsResolveSummaries() async throws {
-        let (model, _, cleanup) = try await connectedModel(Calls())
+        let (model, _, cleanup) = try await connectedModel(Calls(childListed: true))
         defer { cleanup() }
         try #require(await eventually { model.knownSessionRows.count == 2 })
 
@@ -305,7 +340,7 @@ struct SessionBranchActionTests {
     }
 
     @Test func aListedBranchHasItsForkPoint() async throws {
-        let (model, _, cleanup) = try await connectedModel(Calls())
+        let (model, _, cleanup) = try await connectedModel(Calls(childListed: true))
         defer { cleanup() }
         try #require(await eventually { model.forkPoint(for: "stored-c") != nil })
 

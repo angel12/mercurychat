@@ -28,7 +28,6 @@ struct NewBotTests {
                         "profiles": .array(existing.map { .object(["name": .string($0), "path": "/p"]) })
                     ])
                 case "profiles.create":
-                    if createError != nil { return nil }
                     let name = params["name"]?.stringValue ?? ""
                     existing.append(name)
                     return .object([
@@ -245,9 +244,8 @@ struct NewBotTests {
 
     // MARK: Kickoff
 
-    /// The self-introduction goes into the new, empty Bot Chat once. Opening
-    /// the chat again (or a chat with a transcript) sends nothing.
-    @Test func theKickoffIsSentOnceIntoAFreshChat() async throws {
+    /// Repeated kickoff calls on the same fresh controller send one prompt.
+    @Test func repeatedKickoffCallsOnOneFreshControllerSendOnce() async throws {
         let (model, server, cleanup) = try await connectedModel(GatewayScript(existing: ["default", "scout"]))
         defer { cleanup() }
 

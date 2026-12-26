@@ -22,10 +22,13 @@ struct AppModelKeychainAdoptionTests {
     /// succeed.
     private final class WriteBudget: @unchecked Sendable {
         private let lock = NSLock()
+        private var attempts = 0
+        var count: Int { lock.withLock { attempts } }
         private var remainingFailures: Int
         init(failures: Int) { remainingFailures = failures }
         func add() -> OSStatus {
             lock.withLock {
+                attempts += 1
                 guard remainingFailures > 0 else { return errSecSuccess }
                 remainingFailures -= 1
                 return errSecIO
@@ -33,34 +36,12 @@ struct AppModelKeychainAdoptionTests {
         }
     }
 
-    private func store(failingWrites failures: Int) -> KeychainTokenStore {
-        let budget = WriteBudget(failures: failures)
-        return KeychainTokenStore(
-            service: "com.mercury.tokens.tests.fake",
-            calls: KeychainCalls(
-                // No existing item, so every save takes the add path.
-                update: { _, _ in errSecItemNotFound },
-                add: { _ in budget.add() },
-                delete: { _ in errSecSuccess }))
-    }
-
-    /// `persistValidatedServer` writes UserDefaults: restore what was there.
-    /// The body runs on the main actor like the tests themselves, and returns
-    /// nothing, so no value crosses isolation (Swift 6.1 rejects that).
-    private func preservingDefaults(_ body: @MainActor () async -> Void) async {
-        let prior = ["lastServer", "savedServers"].map {
-            ($0, UserDefaults.standard.object(forKey: $0))
-        }
-        defer {
-            for (key, value) in prior {
-                if let value {
-                    UserDefaults.standard.set(value, forKey: key)
-                } else {
-                    UserDefaults.standard.removeObject(forKey: key)
-                }
-            }
-        }
-        await body()
+    private func calls(_ budget: WriteBudget) -> KeychainCalls {
+        KeychainCalls(
+            // No existing item, so every save takes the add path.
+            update: { _, _ in errSecItemNotFound },
+            add: { _ in budget.add() },
+            delete: { _ in errSecSuccess })
     }
 
     private func tokenServer() async throws -> HermesTestServer {
@@ -80,29 +61,31 @@ struct AppModelKeychainAdoptionTests {
         defer { server.stop() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
 
-        await preservingDefaults {
-            let model = AppModel(tokenStore: store(failingWrites: failures))
-            defer { model.disconnect() }
-            await model.connect(endpoint: endpoint, credentials: .sessionToken("tok"))
+        let budget = WriteBudget(failures: failures)
+        let fixture = LoginFixture([endpoint], calls: calls(budget))
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        await model.connect(endpoint: endpoint, credentials: .sessionToken("tok"))
 
-            let ready = await eventually { model.phase == .ready(isReconnect: false) }
-            #expect(ready, "connection never reached ready: \(model.phase)")
-            // The phase is published before the ready-time save runs (it
-            // awaits the authenticator first), so wait for the save itself:
-            // it adds the server to this model's list right after the write
-            // and the notice. (Not `lastServer`: parallel tests share it.)
-            let saved = await eventually {
-                model.savedServers.contains { $0.urlString == endpoint.key }
-            }
-            #expect(saved, "the ready-time save never ran")
-            #expect((model.keychainNotice != nil) == expectNotice)
+        let ready = await eventually { model.phase == .ready(isReconnect: false) }
+        try #require(ready, "connection never reached ready: \(model.phase)")
+        // The phase is published before the ready-time save runs (it
+        // awaits the authenticator first), so wait for the save itself:
+        // it adds the server to this model's list right after the write
+        // and the notice.
+        let saved = await eventually {
+            model.savedServers.contains { $0.urlString == endpoint.key }
         }
+        try #require(saved, "the ready-time save never ran")
+        #expect(budget.count == 1)
+        #expect((model.keychainNotice != nil) == expectNotice)
     }
 
     /// A token rotation during the connect probe. Only the first write (the
     /// rotation) fails; the later ready-time save succeeds, so the notice can
     /// only come from the rotation path.
     @Test func aFailedSaveOfRotatedTokensShowsTheNotice() async throws {
+        let ticket = RequestHold()
         let server = try await HermesTestServer.start { request in
             switch (request.method, request.path) {
             case ("GET", "/api/status"):
@@ -114,28 +97,35 @@ struct AppModelKeychainAdoptionTests {
                 return TestHTTPResponse(
                     200, #"{"access_token": "fresh-at", "refresh_token": "fresh-rt", "expires_at": 99}"#)
             case ("POST", "/api/auth/ws-ticket"):
+                ticket.wait()
                 return TestHTTPResponse(200, #"{"ticket": "tik-1"}"#)
             default:
                 return TestHTTPResponse(404)
             }
         }
         defer { server.stop() }
+        defer { ticket.release() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
 
-        await preservingDefaults {
-            let model = AppModel(tokenStore: store(failingWrites: 1))
-            defer { model.disconnect() }
-            await model.connect(
-                endpoint: endpoint,
-                credentials: .password(
-                    PasswordSession(
-                        provider: "nous", username: "spencer",
-                        accessToken: "stale-at", refreshToken: "stale-rt", expiresAt: 0)))
+        let budget = WriteBudget(failures: 1)
+        let fixture = LoginFixture([endpoint], calls: calls(budget))
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        await model.connect(
+            endpoint: endpoint,
+            credentials: .password(
+                PasswordSession(
+                    provider: "nous", username: "spencer",
+                    accessToken: "stale-at", refreshToken: "stale-rt", expiresAt: 0)))
 
-            let ready = await eventually { model.phase == .ready(isReconnect: false) }
-            #expect(ready, "connection never reached ready: \(model.phase)")
-            // The rotation path sets the notice from a hop to the main actor.
-            #expect(await eventually { model.keychainNotice != nil })
-        }
+        try #require(await ticket.reached.wait())
+        try #require(budget.count == 1)
+        #expect(model.savedServers.isEmpty)
+        try #require(await eventually(within: 5) { model.keychainNotice != nil })
+        ticket.release()
+        try #require(await eventually { model.savedServers.contains { $0.urlString == endpoint.key } })
+        #expect(model.phase == .ready(isReconnect: false))
+        #expect(budget.count == 2)
+        #expect(model.keychainNotice != nil)
     }
 }

@@ -96,11 +96,13 @@ struct AgentControlRowsTests {
         #expect(byID["delegation:d:0"]?.isSelectable == false)
     }
 
-    @Test func errorComesFromFailedDelegationsOnly() {
+    @Test func errorComesFromFailedDelegationsOnly() throws {
         let rows = SubagentRows.rows(roster(
             subagents: [subagent("a")],
             delegations: [delegation("d", error: "boom")]))
-        #expect(rows.first { $0.id == "a" }?.error == nil)
+        let live = try #require(rows.first { $0.id == "a" })
+        #expect(live.isLive)
+        #expect(live.error == nil)
         #expect(rows.first { $0.id == "delegation:d:0" }?.error == "boom")
     }
 
@@ -176,7 +178,8 @@ struct AgentControlRowsTests {
         #expect(SubagentStopCopy.result(
             found: false, subagentID: "a", roster: roster(subagents: [subagent("a", status: "completed")]))
             == "It had already finished.")
-        #expect(SubagentStopCopy.result(found: false, subagentID: "a", roster: nil) == "It had already finished.")
+        #expect(SubagentStopCopy.result(found: false, subagentID: "a", roster: nil)
+            == "Couldn’t verify whether the subagent stopped.")
     }
 
     // MARK: Restore copy

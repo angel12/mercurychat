@@ -32,15 +32,10 @@ struct BotRow: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if let preview = bot.preview, !preview.isEmpty {
-                        Text(preview)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else if let description = bot.metaDescription ?? bot.profileDescription,
-                        !description.isEmpty
-                    {
-                        Text(description)
+                    let subtitle = bot.preview.flatMap { $0.isEmpty ? nil : $0 }
+                        ?? bot.metaDescription ?? bot.profileDescription
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -138,7 +133,6 @@ struct BotAvatarView: View {
         case "pill": AnyShape(Capsule())
         case "triangle": AnyShape(TriangleShape())
         case "hexagon": AnyShape(HexagonShape())
-        case "cloud", "drop": AnyShape(Circle())  // no native analogue; keep the color
         default: AnyShape(Circle())
         }
     }

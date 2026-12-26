@@ -65,6 +65,7 @@ targets:
       - path: Mercury/Voice/HotKey/VoiceHotKey.swift
       - path: Mercury/Voice/HotKey/VoiceHotKeyController.swift
       - path: MercuryTests
+      - path: Packages/MercuryCore/Tests/GadgetCoreTests/RelayFakes.swift
     dependencies:
       - package: MercuryKit
         product: MercuryKit

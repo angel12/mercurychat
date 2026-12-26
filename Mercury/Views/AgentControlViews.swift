@@ -254,7 +254,7 @@ struct SubagentDetailView: View {
                 switch try await controller.steerSubagent(subagentID, text: text) {
                 case .queued:
                     steerFeedback = "Steer sent. The subagent reads it after its current step."
-                    steerText = ""
+                    if steerText == text { steerText = "" }
                 case .rejected:
                     steerFeedback = "The subagent isn't taking steering right now."
                 }

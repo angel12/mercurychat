@@ -24,7 +24,38 @@ struct MarkdownBlocksTests {
         #expect(MarkdownBlocks.parse("# Hi\r\nthere\r\n") == [.heading(level: 1, text: "Hi"), .prose("there")])
     }
 
+    @Test(arguments: ["> ", "- [ ] ", "> [!NOTE] "])
+    func deepNestingPreservesRemainder(marker: String) {
+        let count = 5_000
+        var blocks = MarkdownBlocks.parse(String(repeating: marker, count: count) + "end")
+        for _ in 0..<16 {
+            switch blocks.first {
+            case .quote(let inner), .callout(_, let inner):
+                blocks = inner
+            case .list(let list):
+                blocks = list.items[0].blocks
+            default:
+                Issue.record("Unexpected nesting depth")
+                return
+            }
+        }
+        #expect(blocks == [.prose(String(repeating: marker, count: count - 16) + "end")])
+    }
+
     // MARK: Code
+
+    @Test func fencedMakefilePreservesTabs() {
+        let code = "build:\n\t@echo\tdone\n\t"
+        #expect(MarkdownBlocks.parse("```make\n\(code)\n```") == [.code(code, language: "make")])
+        #expect(MarkdownBlocks.parse("~~~\n\(code)") == [.code(code, language: nil)])
+    }
+
+    @Test func nestedFenceStripsOnlyContainerIndentation() {
+        let blocks = MarkdownBlocks.parse("> - ```\n>   \tbuild\n>   \t\n>   a\tb\n>   ```")
+        let code = Block.code("\tbuild\n\t\na\tb", language: nil)
+        #expect(blocks == [.quote([.list(MarkdownList(start: nil, items: [item(code)]))])])
+    }
+
 
     @Test func fencedCodeSplitsOut() {
         let blocks = MarkdownBlocks.parse("before\n```swift\nlet x = 1\n```\nafter")
@@ -205,6 +236,17 @@ struct MarkdownBlocksTests {
     }
 
     // MARK: Images and math
+
+    @Test func remoteImagesRequireConsentForEachURL() throws {
+        let first = try #require(URL(string: "https://example.com/one"))
+        let second = try #require(URL(string: "https://example.com/two"))
+        var consent = MarkdownImageConsent()
+        #expect(consent.loadURL(for: first) == nil)
+        consent.approve(first)
+        #expect(consent.loadURL(for: first) == first)
+        #expect(consent.loadURL(for: second) == nil)
+        #expect(MarkdownImageConsent().loadURL(for: first) == nil)
+    }
 
     @Test func standaloneRemoteImageIsImageBlock() {
         #expect(

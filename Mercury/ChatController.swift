@@ -4,6 +4,38 @@ import MercuryKit
 import Observation
 import os
 
+/// Legacy attachments are consumed by the next submit on the runtime,
+/// including sends from another window or Voice. The authority uses explicit paths.
+@MainActor
+enum RuntimeSubmissionQueue {
+    private struct Runtime: Hashable {
+        let connection: ObjectIdentifier
+        let id: String
+    }
+    private static var waiters: [Runtime: [CheckedContinuation<Void, Never>]] = [:]
+
+    static func perform<T: Sendable>(
+        on connection: HermesConnection, runtimeID: String,
+        _ operation: @MainActor () async throws -> T
+    ) async rethrows -> T {
+        if await connection.isSessionAuthority { return try await operation() }
+        let key = Runtime(connection: ObjectIdentifier(connection), id: runtimeID)
+        if waiters[key] == nil {
+            waiters[key] = []
+        } else {
+            await withCheckedContinuation { waiters[key]?.append($0) }
+        }
+        defer {
+            if waiters[key]?.isEmpty == true {
+                waiters[key] = nil
+            } else {
+                waiters[key]?.removeFirst().resume()
+            }
+        }
+        return try await operation()
+    }
+}
+
 /// Owns one open session on the shared connection: create/resume, transcript
 /// hydration, live event routing into the `TranscriptStore`, prompt
 /// submission, and blocking-prompt responses.
@@ -25,14 +57,13 @@ final class ChatController: Identifiable {
 
     let id = UUID()
     let store = TranscriptStore()
-    /// Background processes and (later) subagents/todos/goal for the
-    /// composer status stack.
     let status: SessionStatusStore
     @ObservationIgnored private let processMonitor: BackgroundProcessMonitor
 
     /// The composer holds text the user hasn't sent. Kept current by ChatView;
     /// a push tap for another server asks before discarding it.
     var hasUnsentDraft = false
+    let attachments = ComposerAttachments()
 
     /// Runtime id — what RPCs take; recycled on backend restart.
     private(set) var runtimeID: String?
@@ -426,24 +457,8 @@ final class ChatController: Identifiable {
                         connection, storedID: reanchored, offset: 0, profile: profile)
                     guard generation == beginGeneration else { return }
                 }
-                switch page {
-                case .success(let page):
-                    store.hydrate(page.messages)
-                    loadedOffset = page.messages.count
-                    olderCursor = page.nextCursor
-                    canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
-                    historyError = nil
-                case .failure(let error):
-                    // The session opened (resume succeeded) but persisted
-                    // history didn't load: the chat would silently show
-                    // only the live turn. Keep a visible retry path — and
-                    // reset paging so a retry hydrates from the top.
-                    loadedOffset = 0
-                    olderCursor = nil
-                    canLoadOlder = false
-                    historyError =
-                        "Couldn't load this session's history: \(Self.describe(error))"
-                }
+                applyFirstPage(page, replacingLive: false)
+                if case .success = page { historyError = nil }
                 applyResumeExtras(handle)
                 refetchWhenTurnEnds = store.running && handle.raw["inflight"]?.objectValue == nil
                 refreshForkPoint()
@@ -547,12 +562,14 @@ final class ChatController: Identifiable {
             connection, storedID: storedID, offset: 0,
             profile: effectiveProfile ?? profile)
         guard generation == beginGeneration, history == historyGeneration else { return }
+        // Preserve live rows if a turn started during the rewind or fetch.
+        applyFirstPage(page, replacingLive: replacingLive && !store.running)
+    }
+
+    private func applyFirstPage(_ page: Result<TranscriptPage, Error>, replacingLive: Bool) {
         switch page {
         case .success(let page):
-            // A turn may have started during the restore RPC or this fetch
-            // (another device, a released queue row): its live rows are
-            // not in the page, so keep them and merge as usual.
-            store.hydrate(page.messages, replacingLive: replacingLive && !store.running)
+            store.hydrate(page.messages, replacingLive: replacingLive)
             loadedOffset = page.messages.count
             olderCursor = page.nextCursor
             canLoadOlder = page.hasMore ?? (page.returned == (page.limit ?? Self.pageSize))
@@ -774,6 +791,8 @@ final class ChatController: Identifiable {
         guard let knownEpoch = heldSessionEpoch ?? replayEpoch else { return false }
         beginGeneration += 1
         let generation = beginGeneration
+        // The earlier generation no longer owns paging or its loading flag.
+        isLoading = false
         replayGeneration = generation
         defer {
             if replayGeneration == generation {
@@ -796,9 +815,18 @@ final class ChatController: Identifiable {
                 return false
             }
 
-            let page = try await connection.sessionEventsSince(
+            var page = try await connection.sessionEventsSince(
                 sessionID: previousRuntimeID, lastSeen: watermark, replayEpoch: heldSessionEpoch)
             guard generation == beginGeneration else { return true }
+            // The one-shot client.hello cache can predate resume. On disagreement
+            // ask again after consuming it, so the final snapshot is a fresh RPC.
+            if Self.replaysOpenRequests(handle), !page.malformed, !page.truncated,
+                ServerRequest.openRequests(in: handle.raw) != page.openRequests
+            {
+                page = try await connection.sessionEventsSince(
+                    sessionID: previousRuntimeID, lastSeen: watermark, replayEpoch: heldSessionEpoch)
+                guard generation == beginGeneration else { return true }
+            }
             // The batch is applied INSTEAD of a re-hydrate, so it must be
             // provably every event after the watermark (#93): not truncated
             // or malformed, same epoch, contiguous seqs for this session only,
@@ -812,6 +840,14 @@ final class ChatController: Identifiable {
                 return false
             }
             for event in page.events { applyDeduped(event) }
+            // An empty replay can't carry the running transition; take the
+            // resume result's word for it then — BEFORE draining live events
+            // that arrived during the fetch, which postdate the resume
+            // snapshot. (A non-empty replay carries its own session.info
+            // frames — the resume flag predates them, so it is skipped.)
+            if page.events.isEmpty {
+                applyResumeExtras(handle)
+            }
             // Requests opened while the socket was down aren't in the ring.
             // A lossless page's list is readable, but the typed batch reads
             // an absent field as `[]` (#94): it is the whole open set only
@@ -821,14 +857,6 @@ final class ChatController: Identifiable {
                 reconcileOpenRequests(page.openRequests)
             }
             restoreOpenRequests(page.openRequests)
-            // An empty replay can't carry the running transition; take the
-            // resume result's word for it then — BEFORE draining live events
-            // that arrived during the fetch, which postdate the resume
-            // snapshot. (A non-empty replay carries its own session.info
-            // frames — the resume flag predates them, so it is skipped.)
-            if page.events.isEmpty {
-                applyResumeExtras(handle)
-            }
             drainReplayBuffer()
             Self.logger.info(
                 "replayed \(page.events.count) events after reconnect (seq \(watermark) → \(self.lastSeenSeq ?? watermark))"
@@ -918,17 +946,9 @@ final class ChatController: Identifiable {
 
     /// Route one gateway event; events for other sessions are ignored.
     ///
-    /// Streaming text deltas are BATCHED (~12Hz) instead of applied per
-    /// event: every store mutation runs a full SwiftUI transaction, and while
-    /// the viewport sits over the LazyVStack's *estimated* (un-materialized)
-    /// region — reader scrolled up, reply growing below — each transaction
-    /// re-runs the lazy item-phase pass for the whole transcript. At the
-    /// per-token WS cadence those passes arrive faster than the device can
-    /// retire them and the main thread livelocks for the entire turn (the
-    /// "window freezes when I send while scrolled up" report; 84s Severe
-    /// Hang, 100% Running inside LazyLayoutViewCache.updateItemPhases, traced
-    /// on an iPhone 17 Pro Max). Structural events still apply immediately,
-    /// flushing buffered text first so ordering is preserved.
+    /// Batch streaming text at roughly 12 Hz to limit SwiftUI updates.
+    /// Structural events flush buffered text first so prompts appear
+    /// immediately and events stay in order.
     func handle(event: GatewayEvent) {
         // Replay-epoch bookkeeping rides on gateway.ready: a changed epoch
         // means the gateway restarted — its seq counters reset to 1, so a
@@ -948,7 +968,9 @@ final class ChatController: Identifiable {
             resumeBarrierBuffer.append(event)
             return
         }
-        if replayGeneration == beginGeneration, event.seq != nil {
+        if replayGeneration == beginGeneration,
+            event.seq != nil || event.type == GatewayEvent.Kind.serverRequest || event.type == GatewayEvent.Kind.requestCancel
+        {
             // A replay fetch is in flight: gap events must land first. This
             // live frame drains right after them (seq dedupe drops it if the
             // replay page already carried it).
@@ -958,16 +980,10 @@ final class ChatController: Identifiable {
         applyDeduped(event)
     }
 
-    /// The reader is away from the bottom while a reply streams: STOP
-    /// mutating the transcript. Every store mutation runs a LazyVStack
-    /// item-phase pass over the whole transcript, and with the viewport over
-    /// the lazy container's estimated span one pass costs more than a frame —
-    /// even the 80ms-batched cadence saturated the main thread the moment
-    /// the user scrolled around mid-stream (traced: 95s Severe Hang inside
-    /// LazyLayoutViewCache.updateItemPhases). None of the held content is
-    /// visible anyway; it replays in order when the reader returns to the
-    /// bottom or the turn ends. Blocking prompts, usage, and title events
-    /// stay live — they render outside the transcript.
+    /// While the reader is scrolled up, hold offscreen transcript changes
+    /// to avoid relayout during scrolling. Replay them in order on return
+    /// to the bottom or at turn end. Blocking prompts, usage and titles
+    /// stay live because they render outside the transcript.
     func setTranscriptHold(_ hold: Bool) {
         guard hold != transcriptHoldActive else { return }
         transcriptHoldActive = hold
@@ -985,6 +1001,10 @@ final class ChatController: Identifiable {
         GatewayEvent.Kind.sessionsChanged,
         GatewayEvent.Kind.statusUpdate,
         GatewayEvent.Kind.notificationClear,
+        GatewayEvent.Kind.approvalRequest,
+        GatewayEvent.Kind.approvalSettled,
+        GatewayEvent.Kind.clarifyRequest,
+        GatewayEvent.Kind.clarifySettled,
         GatewayEvent.Kind.serverRequest,
         GatewayEvent.Kind.requestCancel,
         GatewayEvent.Kind.connectionRequest,
@@ -1089,14 +1109,6 @@ final class ChatController: Identifiable {
 
     func submit(_ text: String, attachments: [PendingAttachment] = []) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // /new, /reset, /compact in a canonical Bot Chat run REAL compression
-        // via session.compress — prompt.submit treats slash text as an
-        // ordinary message, so submitting "/compact" would only send those
-        // characters to the model while claiming a fresh context.
-        if isCanonicalBotChat, attachments.isEmpty, BotChatPolicy.isCompactCommand(trimmed) {
-            await runCanonicalCompact()
-            return
-        }
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if attachments.isEmpty, let command = SlashCommand(trimmed) {
             await runSlash(command)
@@ -1173,6 +1185,16 @@ final class ChatController: Identifiable {
             store.setUserMessageState(id: echoID, .failed)
             return
         }
+        await RuntimeSubmissionQueue.perform(on: connection, runtimeID: runtimeID) {
+            await self.send(text: text, echoID: echoID, runtimeID: runtimeID)
+        }
+    }
+
+    private func send(text: String, echoID: String, runtimeID: String) async {
+        guard self.runtimeID == runtimeID, !isInvalidated else {
+            store.setUserMessageState(id: echoID, .failed)
+            return
+        }
         let attachments = pendingUploads[echoID] ?? []
         let submissionID = submissionIDs[echoID] ?? UUID().uuidString.lowercased()
         submissionIDs[echoID] = submissionID
@@ -1198,6 +1220,15 @@ final class ChatController: Identifiable {
                 // leave the MainActor — they touch nothing but the connection
                 // actor and the values captured here.
                 attach: { @Sendable [connection] attachment in
+                    func uploadFile() async throws -> StagedAttachment {
+                        let result = try await connection.attachFile(
+                            sessionID: runtimeID,
+                            dataURL: FileAttachmentWire.dataURL(
+                                attachment.data, filename: attachment.filename),
+                            name: attachment.filename)
+                        return StagedAttachment(detachPaths: [], refText: result.refText)
+                    }
+
                     switch attachment.kind {
                     case .image:
                         let result = try await connection.attachImageBytes(
@@ -1224,20 +1255,10 @@ final class ChatController: Identifiable {
                         {
                             // No poppler on the gateway (or a pre-pdf.attach backend):
                             // degrade to a workspace file the agent reads with its tools.
-                            let result = try await connection.attachFile(
-                                sessionID: runtimeID,
-                                dataURL: FileAttachmentWire.dataURL(
-                                    attachment.data, filename: attachment.filename),
-                                name: attachment.filename)
-                            return StagedAttachment(detachPaths: [], refText: result.refText)
+                            return try await uploadFile()
                         }
                     case .file:
-                        let result = try await connection.attachFile(
-                            sessionID: runtimeID,
-                            dataURL: FileAttachmentWire.dataURL(
-                                attachment.data, filename: attachment.filename),
-                            name: attachment.filename)
-                        return StagedAttachment(detachPaths: [], refText: result.refText)
+                        return try await uploadFile()
                     case .audio, .video:
                         do {
                             // Staged like an image: the next submit takes it,
@@ -1252,12 +1273,7 @@ final class ChatController: Identifiable {
                         } catch let error as HermesError where error.isMethodNotFound {
                             // A backend before v1.0.4: send the clip as a
                             // workspace file the agent opens with its tools.
-                            let result = try await connection.attachFile(
-                                sessionID: runtimeID,
-                                dataURL: FileAttachmentWire.dataURL(
-                                    attachment.data, filename: attachment.filename),
-                                name: attachment.filename)
-                            return StagedAttachment(detachPaths: [], refText: result.refText)
+                            return try await uploadFile()
                         }
                     }
                 },
@@ -1288,6 +1304,7 @@ final class ChatController: Identifiable {
             if hasSharedQueue, let admission = receipt.admissionID {
                 store.bindEcho(echoID, admissionID: admission)
             }
+            submissionIDs[echoID] = nil
             pendingUploads.removeValue(forKey: echoID)
             promptTextForEcho.removeValue(forKey: echoID)
             // The DB row exists after the first prompt; a created session
@@ -1317,6 +1334,7 @@ final class ChatController: Identifiable {
             // The owning gateway may have queued it already: no retry, or a
             // second copy would run. The server's message says to check.
             store.setUserMessageState(id: echoID, .unconfirmed)
+            submissionIDs[echoID] = nil
             pendingUploads.removeValue(forKey: echoID)
             promptTextForEcho.removeValue(forKey: echoID)
             errorMessage = Self.describe(error)
@@ -1334,6 +1352,11 @@ final class ChatController: Identifiable {
     /// `slash.exec`, falling back to `command.dispatch`, and act on the
     /// directive it returns. A few commands are the client's job.
     private func runSlash(_ command: SlashCommand, aliasDepth: Int = 0) async {
+        // Apply the same policy to typed commands and expanded aliases.
+        if isCanonicalBotChat, BotChatPolicy.isCompactCommand(command) {
+            await runCanonicalCompact()
+            return
+        }
         switch command.name {
         case "new", "reset":
             // Over this socket the slash worker can't start a session (it
@@ -1694,19 +1717,11 @@ final class ChatController: Identifiable {
         guard let id = request.serverRequestID else {
             return await respondAuthorityApproval(request, choice: choice)
         }
-        do {
-            // Delivered or expired, the card is done; an expired approval
-            // gets the same transcript notice as any late answer.
-            _ = settlePrompt(
-                try await connection.answerServerRequest(
-                    id: id, result: ServerRequestResult.approval(choice: choice)),
-                requestID: id, what: "choice",
-                clear: { self.store.clearApproval(matching: request) })
-            return true
-        } catch {
-            errorMessage = Self.describe(error)
-            return false
-        }
+        // Expired choices also close the card.
+        let outcome = await deliver(
+            id, ServerRequestResult.approval(choice: choice), what: "choice",
+            clear: { self.store.clearApproval(matching: request) })
+        return outcome != .failed
     }
 
     /// Skip a connection card. Chat has no in-app MCP install, connector
@@ -1797,8 +1812,6 @@ final class ChatController: Identifiable {
             clear: { self.store.clearSecret(requestID: requestID) })
     }
 
-    /// `request.answer` for clarify, sudo and secret: their `requestID` is
-    /// the server request's id.
     /// A session authority raised this approval as an event: answer it by
     /// `prompt_id` and the generation it was raised in.
     private func respondAuthorityApproval(_ request: ApprovalRequest, choice: String) async -> Bool {
@@ -1899,11 +1912,11 @@ final class ChatController: Identifiable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "A queued prompt can't be empty." }
         do {
-            let receipt = try await connection.replaceQueued(
-                sessionID: runtimeID, admissionID: row.admissionID, text: trimmed,
-                submissionID: UUID().uuidString.lowercased())
-            if let echoID = store.echoID(forAdmission: row.admissionID) {
-                store.replaceEcho(echoID, text: trimmed, admissionID: receipt.admissionID)
+            try await store.editQueuedEcho(admissionID: row.admissionID, text: trimmed) {
+                let receipt = try await connection.replaceQueued(
+                    sessionID: runtimeID, admissionID: row.admissionID, text: trimmed,
+                    submissionID: UUID().uuidString.lowercased())
+                return receipt.admissionID
             }
             return nil
         } catch {
@@ -1958,26 +1971,16 @@ enum ApprovalChoiceCopy {
     }
 
     static func label(for choice: String, kind: ApprovalKind) -> String {
-        if case .command = kind {} else {
-            switch choice {
-            case "once": return "Allow"
-            case "session": return "Allow for this chat"
-            case "always": return "Always allow"
-            default: break
-            }
-        }
         switch choice {
-        case "once": return "Allow Once"
-        case "session": return "Allow This Session"
-        case "always": return "Always Allow"
+        case "once": return kind == .command ? "Allow Once" : "Allow"
+        case "session": return kind == .command ? "Allow This Session" : "Allow for this chat"
+        case "always": return kind == .command ? "Always Allow" : "Always allow"
         case "deny": return "Deny"
         default: return choice.capitalized
         }
     }
 }
 
-/// A session tool was already hidden (the server answered -32601 before),
-/// so the call wasn't sent.
 /// Why a clip can't be played.
 enum ClipPlaybackError: LocalizedError, Equatable {
     /// The row has neither a local copy nor a server path.

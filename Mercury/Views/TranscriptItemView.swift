@@ -76,17 +76,19 @@ struct ForkMarkerRow: View {
     }
 }
 
-/// Opens a branch's parent chat from the fork marker, by the parent's
-/// stored id. Set once per chat by `ChatContentView`; Equatable by the chat
-/// it belongs to, like `BranchAction`.
-struct OpenForkParentAction: Equatable {
+/// A chat's callbacks stay equivalent across body updates so streaming
+/// tokens don't invalidate unchanged bubbles.
+struct ChatAction<Input>: Equatable {
     let chatID: UUID
-    let perform: @MainActor (String) -> Void
+    let perform: @MainActor (Input) -> Void
 
-    @MainActor func callAsFunction(_ parentID: String) { perform(parentID) }
+    @MainActor func callAsFunction(_ input: Input) { perform(input) }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
 }
+
+/// Opens the parent chat by its stored ID.
+typealias OpenForkParentAction = ChatAction<String>
 
 private struct OpenForkParentKey: EnvironmentKey {
     static let defaultValue: OpenForkParentAction? = nil
@@ -99,17 +101,8 @@ extension EnvironmentValues {
     }
 }
 
-/// "Branch in new chat" from a reply, through the given persisted row id.
-/// Set once per chat by `ChatContentView`; Equatable by the chat it belongs
-/// to, so re-setting it on each body pass doesn't invalidate the bubbles.
-struct BranchAction: Equatable {
-    let chatID: UUID
-    let perform: @MainActor (Int) -> Void
-
-    @MainActor func callAsFunction(_ rowID: Int) { perform(rowID) }
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.chatID == rhs.chatID }
-}
+/// Branches from a persisted reply row ID.
+typealias BranchAction = ChatAction<Int>
 
 private struct BranchActionKey: EnvironmentKey {
     static let defaultValue: BranchAction? = nil
@@ -273,7 +266,7 @@ private struct AssistantBubble: View {
         // Attached only where Branch is offered: everywhere else the bubble
         // keeps the text-selection behavior.
         Button {
-            copyToPasteboard(message.text)
+            Clipboard.copy(message.text)
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
@@ -289,15 +282,6 @@ private struct AssistantBubble: View {
                 Text(reason)
             }
         }
-    }
-
-    private func copyToPasteboard(_ string: String) {
-        #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(string, forType: .string)
-        #else
-            UIPasteboard.general.string = string
-        #endif
     }
 
     private var thinkingSection: some View {
@@ -331,8 +315,9 @@ private struct ToolRow: View {
                     if tool.isRunning {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: "checkmark.circle")
-                            .foregroundStyle(.green)
+                        Image(systemName: "stop.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Finished")
                             .font(.callout)
                     }
                     if let label = tool.subagentLabel {

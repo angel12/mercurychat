@@ -7,7 +7,6 @@ import SwiftUI
 /// drift. Hidden while everything is healthy.
 struct ConnectionBannerView: View {
     @Environment(AppModel.self) private var model
-    @State private var noticeVisible = true
 
     var body: some View {
         if case .unreachable = model.phase {
@@ -39,7 +38,11 @@ struct ConnectionBannerView: View {
     private var banner: some View {
         if let text = bannerText {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                if case .refused = model.phase {
+                    Image(systemName: "exclamationmark.triangle")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
                 // Hard cap: a verbose close reason must never take over the
                 // screen — the full text lives in Settings > Diagnostics.
                 Text(text).font(.callout).lineLimit(2)
@@ -49,17 +52,16 @@ struct ConnectionBannerView: View {
             .background(.thinMaterial, in: Capsule())
             .padding(.bottom, 72)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if let notice = model.contractNotice ?? model.keychainNotice, noticeVisible {
-            Text(notice)
-                .font(.caption)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(.yellow.opacity(0.9), in: Capsule())
-                .padding(.bottom, 72)
-                .task {
-                    try? await Task.sleep(for: .seconds(8))
-                    withAnimation { noticeVisible = false }
+        } else {
+            VStack(spacing: 6) {
+                if let notice = model.keychainNotice {
+                    TimedNotice(text: notice).id(notice)
                 }
+                if let notice = model.contractNotice {
+                    TimedNotice(text: notice).id(notice)
+                }
+            }
+            .padding(.bottom, 72)
         }
     }
 
@@ -78,6 +80,29 @@ struct ConnectionBannerView: View {
             return reason.map { "Refused: \($0)" } ?? "The server refused this connection."
         default:
             return nil
+        }
+    }
+}
+
+/// Each notice owns its dismissal timer, even when both arrive together.
+private struct TimedNotice: View {
+    let text: String
+    @State private var visible = true
+
+    var body: some View {
+        if visible {
+            Text(text)
+                .font(.caption)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.yellow.opacity(0.9), in: RoundedRectangle(cornerRadius: 12))
+                .task {
+                    do {
+                        try await Task.sleep(for: .seconds(8))
+                        guard !Task.isCancelled else { return }
+                        withAnimation { visible = false }
+                    } catch { return }
+                }
         }
     }
 }

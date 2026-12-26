@@ -83,7 +83,11 @@ struct AttachmentUploadTests {
                 return staged("")
             },
             detach: { _ in Issue.record("detach must not be called") },
-            submit: { _, _ in "queued" })
+            submit: { text, uploads in
+                #expect(text == "hi")
+                #expect(uploads.isEmpty)
+                return "queued"
+            })
         #expect(status == "queued")
     }
 
@@ -161,7 +165,10 @@ struct AttachmentUploadTests {
                 return "queued"
             })
         #expect(await named.text == "both\n@file:/w/notes.txt")
-        #expect(await named.uploads.map(\.path) == ["/s/a.png", "/s/b.wav"])
+        #expect(await named.uploads == [
+            StagedUpload(path: "/s/a.png", mime: "x/a.png"),
+            StagedUpload(path: "/s/b.wav", mime: "x/b.wav"),
+        ])
     }
 }
 

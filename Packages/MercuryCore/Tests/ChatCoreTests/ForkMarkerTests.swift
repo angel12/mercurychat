@@ -13,12 +13,6 @@ private func rows(_ ids: ClosedRange<Int>) -> [TranscriptMessage] {
     }
 }
 
-private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
-    GatewayEvent(
-        type: type, sessionID: "ab12cd34",
-        payload: try! JSONDecoder().decode(JSONValue.self, from: Data(payload.utf8)))
-}
-
 /// The "Branched from …" divider: before the first item past the fork
 /// boundary, anchored after the item before it so appends never move it.
 @MainActor

@@ -31,7 +31,10 @@ struct SessionSettingsView: View {
                         }
                     }
                     Picker("Reasoning", selection: reasoningBinding) {
-                        Text("Default").tag(String?.none)
+                        // The server accepts explicit levels only.
+                        if reasoningBinding.wrappedValue == nil {
+                            Text("Select a level…").tag(String?.none).disabled(true)
+                        }
                         ForEach(ReasoningLevels.all, id: \.self) { level in
                             Text(level.capitalized).tag(String?.some(level))
                         }
@@ -230,7 +233,7 @@ private struct ModelPickerView: View {
                                         Text(model)
                                             .foregroundStyle(provider.authenticated ? .primary : .secondary)
                                         Spacer()
-                                        if isCurrent(model, provider: provider) {
+                                        if isCurrent(model, provider: provider, in: options) {
                                             Image(systemName: "checkmark").foregroundStyle(.tint)
                                         }
                                     }
@@ -324,10 +327,6 @@ private struct ModelPickerView: View {
         return model == current && (currentProvider == nil || currentProvider == provider.slug)
     }
 
-    private func isCurrent(_ model: String, provider: ModelOptions.Provider) -> Bool {
-        options.map { isCurrent(model, provider: provider, in: $0) } ?? false
-    }
-
     /// The provider's featured short list first, like Desktop; every model
     /// once the user asks, and always the current one.
     private func visibleModels(_ provider: ModelOptions.Provider) -> [String] {
@@ -351,15 +350,14 @@ private struct ModelPickerView: View {
         switching = true
         switchError = nil
         Task {
-            switch await controller.switchModel(model, provider: provider, confirmed: confirmed) {
+            let result = await controller.switchModel(model, provider: provider, confirmed: confirmed)
+            switching = false
+            switch result {
             case .switched:
-                switching = false
                 dismiss()
             case .needsConfirmation(let message):
-                switching = false
                 confirming = (model, provider, message)
             case .failed(let message):
-                switching = false
                 switchError = message
             }
         }

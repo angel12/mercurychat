@@ -95,16 +95,10 @@ struct BotProfileDraftTests {
         #expect(!draft.hasChanges)
     }
 
-    @Test func anExplicitPinIsEditable() throws {
+    @Test(arguments: [true, false])
+    func enabledToolsetsAreEditableRegardlessOfPin(pinned: Bool) throws {
         var profile = try original(toolsetsEnabled: [true, false])
-        profile.toolsetsPinned = true
-        let draft = BotProfileDraft(profile)
-        #expect(draft.toolsetsEditable)
-    }
-
-    @Test func anUnpinnedProfileIsEditable() throws {
-        var profile = try original(toolsetsEnabled: [true, false])
-        profile.toolsetsPinned = false
+        profile.toolsetsPinned = pinned
         let draft = BotProfileDraft(profile)
         #expect(draft.toolsetsEditable)
     }

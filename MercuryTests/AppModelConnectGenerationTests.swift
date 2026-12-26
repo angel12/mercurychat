@@ -2,33 +2,10 @@ import Foundation
 import MercuryKit
 import Testing
 
-/// Issue #50: `connect()` suspends three times — the status probe, the token
-/// validation, and the WS dial — and republishes model state after each. A
-/// `disconnect()`, or a second saved-server tap, can land in any of those
-/// windows, so every resumption point re-checks `connectGeneration` before
-/// publishing anything.
-///
-/// Those guards had no coverage at all: deleting one changed nothing any
-/// suite noticed, while in the app it lets an abandoned connect overwrite the
-/// live one — publishing a dead server's status, or installing its connection
-/// over the connection the user is actually using.
+/// A superseded connect must discard its status probe and token validation results.
 @Suite("AppModel connect generation", .timeLimit(.minutes(1)))
 @MainActor
 struct AppModelConnectGenerationTests {
-    /// Holds one scripted request open until the test releases it, so the
-    /// test's disconnect or second connect lands while that request is in
-    /// flight however slowly the runner schedules it — a fixed sleep could
-    /// expire first on a loaded machine and test the wrong ordering.
-    final class RequestHold: @unchecked Sendable {
-        let reached = TestLatch()
-        private let released = DispatchSemaphore(value: 0)
-        func release() { released.signal() }
-        func wait() {
-            reached.signal()
-            _ = released.wait(timeout: .now() + 10)
-        }
-    }
-
     /// A disconnect while the status probe is still in flight. The probe's
     /// answer belongs to a connect the user has already abandoned, so none of
     /// it may reach the model.
@@ -53,7 +30,7 @@ struct AppModelConnectGenerationTests {
         defer { model.disconnect() }
         let connecting = Task { await model.connect(endpoint: endpoint, credentials: nil) }
 
-        #expect(await probe.reached.wait(), "the status probe never reached the server")
+        try #require(await probe.reached.wait(), "the status probe never reached the server")
         model.disconnect()
         probe.release()
         await connecting.value
@@ -91,7 +68,7 @@ struct AppModelConnectGenerationTests {
         defer { model.disconnect() }
         let connecting = Task { await model.connect(endpoint: endpoint, credentials: nil) }
 
-        #expect(await validation.reached.wait(), "token validation never reached the server")
+        try #require(await validation.reached.wait(), "token validation never reached the server")
         model.disconnect()
         validation.release()
         await connecting.value
@@ -120,7 +97,7 @@ struct AppModelConnectGenerationTests {
         defer { model.disconnect() }
         let connecting = Task { await model.connect(endpoint: endpoint, credentials: nil) }
 
-        #expect(await probe.reached.wait(), "the status probe never reached the server")
+        try #require(await probe.reached.wait(), "the status probe never reached the server")
         model.disconnect()
         probe.release()
         await connecting.value
@@ -164,7 +141,7 @@ struct AppModelConnectGenerationTests {
         defer { model.disconnect() }
 
         let first = Task { await model.connect(endpoint: slowEndpoint, credentials: nil) }
-        #expect(await slowProbe.reached.wait(), "the first status probe never reached the server")
+        try #require(await slowProbe.reached.wait(), "the first status probe never reached the server")
 
         await model.connect(endpoint: fastEndpoint, credentials: nil)
         let live = model.connection

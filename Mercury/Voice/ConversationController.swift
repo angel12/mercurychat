@@ -20,18 +20,14 @@ final class ConversationController {
         case resume(storedID: String)
     }
 
-    /// The hardware-facing engine inputs, grouped behind one seam so an
-    /// app-level test can drive the real `begin()` — session open, the
-    /// torn-down interleaving, and `startVoiceLoop` itself — without arming
-    /// the microphone (issue #77). Production passes nil and gets
-    /// `liveAudioStack()`, which is the construction `startVoiceLoop` used
-    /// inline before; the engine, its callbacks and its clock are the same on
-    /// both paths.
+    /// Tests inject a hardware-free stack to exercise the real engine and
+    /// session lifecycle without opening the mic or playing cues (#77).
     struct AudioStack {
         var recorder: any VoiceRecording
         var bargeMonitor: any BargeMonitoring
         var transcriber: any Transcribing
         var microphone: any MicrophoneAuthorizing
+        var cues: ConversationCuePlayer? = nil
     }
 
     // MARK: Published state
@@ -95,13 +91,8 @@ final class ConversationController {
         }
     }
     var currentCredentialPrompt: CredentialPrompt? { credentialPrompts.first }
-    /// True while any prompt sheet holds the voice loop paused.
-    private var hasPrompt: Bool { approval != nil || clarify != nil || !credentialPrompts.isEmpty }
-    /// An approval, clarify or credential prompt is waiting on the user:
-    /// what the background bar shows instead of its usual status.
-    var needsInput: Bool { hasPrompt }
-    /// Ends the conversation view when the user speaks a stop word.
-    var didEndByStopWord = false
+    /// All prompt families pause the voice loop until answered.
+    var needsInput: Bool { approval != nil || clarify != nil || !credentialPrompts.isEmpty }
     /// Set by the host (`AppModel`): the user spoke a stop word. The
     /// conversation screen may not be showing (Voice tab, spec §1), so the
     /// host ends the conversation from here rather than from the view.
@@ -196,13 +187,7 @@ final class ConversationController {
     /// moves), so a lost race costs nothing and close never waits on a
     /// minutes-long cold load.
     let sttLeaseName = "mercury:voice-input:\(UUID().uuidString)"
-    /// Fire-and-forget handle for the acquire kicked off in `openSession`.
-    /// `closeSessionIfOpen` consumes this (sets it nil) so the release task
-    /// it spawns can await this exact acquire before sending `active:
-    /// false` — the acquire is slow by design (the backend preloads the TTS
-    /// model off-loop, which can take seconds), so ordering the release
-    /// after it must never block teardown/close itself. Also joined by
-    /// `diagnosticAwaitTTSLeaseAcquire()` in tests.
+    /// Release joins this acquire in its own task to avoid blocking teardown.
     private var ttsLeaseAcquireTask: Task<Void, Never>?
     /// Fire-and-forget handle for the release spawned by
     /// `closeSessionIfOpen`; joined only by
@@ -217,7 +202,6 @@ final class ConversationController {
     private let speech: any SpeechPlaying
     private let voiceStore: VoiceConfigStore
     private let capture: AudioCaptureService
-    private let cues = ConversationCuePlayer()
     private var stateTask: Task<Void, Never>?
 
     #if os(iOS) || os(visionOS)
@@ -255,29 +239,13 @@ final class ConversationController {
         private var _interruptDropped = false
 
         var runtimeID: String? {
-            get {
-                lock.lock()
-                defer { lock.unlock() }
-                return _runtimeID
-            }
-            set {
-                lock.lock()
-                _runtimeID = newValue
-                lock.unlock()
-            }
+            get { lock.withLock { _runtimeID } }
+            set { lock.withLock { _runtimeID = newValue } }
         }
 
         var storedID: String? {
-            get {
-                lock.lock()
-                defer { lock.unlock() }
-                return _storedID
-            }
-            set {
-                lock.lock()
-                _storedID = newValue
-                lock.unlock()
-            }
+            get { lock.withLock { _storedID } }
+            set { lock.withLock { _storedID = newValue } }
         }
 
         /// The controller's reattach-refusal recovery (issue #125), set once
@@ -460,9 +428,13 @@ final class ConversationController {
                     if let submitPrompt {
                         return try await submitPrompt(sid, text, interrupted, submissionID)
                     }
-                    return try await connection.submit(
-                        sessionID: sid, text: text, interrupted: interrupted,
-                        voiceTurn: true, submissionID: submissionID)
+                    return try await RuntimeSubmissionQueue.perform(on: connection, runtimeID: sid) {
+                        try Task.checkCancellation()
+                        guard box.runtimeID == sid else { throw HermesError.notConnected }
+                        return try await connection.submit(
+                            sessionID: sid, text: text, interrupted: interrupted,
+                            voiceTurn: true, submissionID: submissionID)
+                    }
                 }
                 let receipt: PromptSubmission
                 do {
@@ -536,20 +508,14 @@ final class ConversationController {
         trackerEventPump?.cancel()
     }
 
-    /// Diagnostic only: join the fire-and-forget TTS-lease acquire kicked
-    /// off by `openSession`, so a test can assert on it deterministically
-    /// instead of racing the detached task.
     func diagnosticAwaitTTSLeaseAcquire() async {
         await ttsLeaseAcquireTask?.value
     }
 
-    /// Diagnostic only: join the fire-and-forget TTS-lease release spawned
-    /// by `closeSessionIfOpen`.
     func diagnosticAwaitTTSLeaseRelease() async {
         await ttsLeaseReleaseTask?.value
     }
 
-    /// Diagnostic only: join the STT-lease release.
     func diagnosticAwaitSTTLeaseRelease() async {
         await sttLeaseReleaseTask?.value
     }
@@ -574,7 +540,7 @@ final class ConversationController {
         // starts with no subagents running, whatever the old runtime last
         // reported — otherwise a dropped subagent.complete would leak a
         // stuck "Delegating: …" ticker across the reset.
-        runningSubagents.removeAll()
+        resetSubagents()
         let id = UUID()
         let resets = trackerResets
         let completion = resets.register(id)
@@ -716,26 +682,9 @@ final class ConversationController {
 
     // MARK: Shared capture level meter
 
-    /// The controller that currently owns the shared mic-level meter.
-    ///
-    /// `AudioCaptureService.shared.setLevelHandler` is process-global and
-    /// last-writer-wins, and a superseded controller's `teardown()` is
-    /// asynchronous — so an unconditional clear there can in principle land
-    /// after the replacement has already installed its handler and leave the
-    /// live conversation's meter dead. The launch path happens to enqueue the
-    /// outgoing teardown before the replacement can install, but that is
-    /// scheduler behaviour, not a contract, so ownership is checked rather
-    /// than assumed (issue #77).
-    ///
-    /// One isolation boundary: this static and both operations below are
-    /// main-actor state on a `@MainActor` type, and every install and clear in
-    /// the app goes through them, so no ordering between two teardowns can
-    /// take the meter from its owner.
-    ///
-    /// Weak: the owner is always the controller `AppModel.conversation` holds,
-    /// and that is only released after a teardown which clears this, so it does
-    /// not dangle in practice — weak just guarantees the static can never keep
-    /// a dead controller alive.
+    /// The shared mic meter has one process-wide handler. A superseded
+    /// controller may finish teardown after its replacement installed a
+    /// handler, so only the current owner may clear it.
     private(set) static weak var levelMeterOwner: ConversationController?
 
     private func takeLevelMeter() {
@@ -763,7 +712,8 @@ final class ConversationController {
             transcriber: RestTranscriber(
                 rest: connection.rest, profile: profile, voiceConfig: voiceStore,
                 sttLease: sttLeaseName, liveCapture: capture),
-            microphone: SystemMicrophoneAuthorization())
+            microphone: SystemMicrophoneAuthorization(),
+            cues: ConversationCuePlayer())
     }
 
     private func startVoiceLoop() async {
@@ -779,7 +729,6 @@ final class ConversationController {
                 onStopWord: { [weak self] in
                     Task { @MainActor in
                         guard let self else { return }
-                        self.didEndByStopWord = true
                         // A superseded controller's late stop word must not
                         // end whatever conversation replaced it.
                         guard !self.isTornDown else { return }
@@ -792,8 +741,8 @@ final class ConversationController {
                 onNotice: { [weak self] message in
                     Task { @MainActor in self?.setNotice(message) }
                 },
-                onTurnCaptured: { [cues] in cues.playTurnCaptured() },
-                onThinkingTick: { [cues] in cues.playThinkingTick() },
+                onTurnCaptured: { [cues = audio.cues] in cues?.playTurnCaptured() },
+                onThinkingTick: { [cues = audio.cues] in cues?.playThinkingTick() },
                 micFailureIsFatal: { @MainActor [weak self] in
                     // Background / interruption refusals are transient
                     // (issue #31); real device or permission problems in the
@@ -822,6 +771,33 @@ final class ConversationController {
         // before arming handlers, keepalive, or the mic.
         guard !isTornDown else { return }
 
+        takeLevelMeter()
+        // A CallKit call's audio session must be active before the mic arms
+        // (sub-project 3); the host's hook returns at once without a call.
+        if let audioReady {
+            await audioReady()
+            guard !isTornDown else { return }
+        }
+        #if os(iOS) || os(visionOS)
+            observeAudioInterruptions()
+        #endif
+
+        // MercuryKit start() resets mute. Start paused so the recorder cannot
+        // arm even briefly before a pending CallKit or button request applies.
+        await engine.setPaused(true)
+        guard !isTornDown else { return }
+        await engine.start()
+        var appliedMute = false
+        while !isTornDown, appliedMute != requestedMute {
+            await engine.toggleMute()
+            appliedMute.toggle()
+        }
+        guard !isTornDown else { return }
+        audioStarted = true
+        #if os(iOS) || os(visionOS)
+            startAudioKeepalive()
+        #endif
+
         stateTask = Task { [weak self] in
             for await state in await engine.uiStates() {
                 guard let self else { return }
@@ -835,25 +811,12 @@ final class ConversationController {
                 }
             }
         }
-        takeLevelMeter()
-        // A CallKit call's audio session must be active before the mic arms
-        // (sub-project 3); the host's hook returns at once without a call.
-        if let audioReady {
-            await audioReady()
-            guard !isTornDown else { return }
-        }
+        // Preserve pauses owned by a replayed prompt or an interruption.
+        guard !needsInput else { return }
         #if os(iOS) || os(visionOS)
-            startAudioKeepalive()
-            observeAudioInterruptions()
+            guard !audioInterrupted else { return }
         #endif
-
-        // A prompt replayed from the resume payload arrived before the engine
-        // existed, so present() couldn't pause it — park the loop before the
-        // mic ever arms; answering the prompt unpauses via resumeIfUnprompted.
-        if hasPrompt {
-            await engine.setPaused(true)
-        }
-        await engine.start()
+        await engine.setPaused(false)
     }
 
     func teardown() async {
@@ -862,9 +825,6 @@ final class ConversationController {
         stateTask?.cancel()
         muteTask?.cancel()
         muteTask = nil
-        approvalAnnouncement?.cancel()
-        clarifyAnnouncement?.cancel()
-        credentialAnnouncement?.cancel()
         releaseLevelMeterIfOwned()
         #if os(iOS) || os(visionOS)
             stopAudioKeepalive()
@@ -963,7 +923,7 @@ final class ConversationController {
 
     #if os(iOS) || os(visionOS)
         private func startAudioKeepalive() {
-            guard keepaliveStreamID == nil,
+            guard audioStarted, !requestedMute, !isTornDown, keepaliveStreamID == nil,
                 let opened = try? capture.openStream()
             else { return }
             keepaliveStreamID = opened.id
@@ -1042,12 +1002,7 @@ final class ConversationController {
 
         /// Every system call is over — the reliable stand-in for the
         /// unreliable interruption `.ended`. Same recovery as foregrounding.
-        ///
-        /// Internal rather than private only because `CXCall` cannot be
-        /// constructed in a test, so the superseded-controller coverage has to
-        /// invoke this entry point directly. The interruption path next door
-        /// needs no such hook — a real `AVAudioSession` notification reaches
-        /// it (issue #77).
+        /// Internal for direct tests because CXCall cannot be constructed in a test.
         func systemCallsEnded() {
             guard !isTornDown else { return }
             audioInterrupted = false
@@ -1092,13 +1047,13 @@ final class ConversationController {
     /// an id are otherwise indistinguishable). Drives the "Delegating: …"
     /// ticker while non-empty; reset wherever turn state resets so a
     /// dropped `subagent.complete` can't leak a stuck ticker forever.
-    private var runningSubagents: Set<String> = []
-    /// The newest "Delegating: …" text `subagent.start` set, so a
-    /// `tool.complete` landing mid-delegation can hand the ticker back to it
-    /// instead of blanking it (PR #126 review). Only read while
-    /// `runningSubagents` is non-empty, and every insert rewrites it, so a
-    /// stale value from an earlier delegation is never shown.
-    private var delegatingTicker: String?
+    private var runningSubagents: [(id: String, ticker: String)] = []
+
+    private func resetSubagents() {
+        runningSubagents.removeAll()
+        if toolTicker?.hasPrefix("Delegating: ") == true { toolTicker = nil }
+    }
+
     /// While a reconnect-resume is deciding between event replay and a tracker
     /// reset, live events are parked here so replayed frames can't interleave
     /// out of order with them; the seq gate dedups any overlap on drain.
@@ -1204,14 +1159,14 @@ final class ConversationController {
                 // Our prompt will never run. Same FIFO enqueue as
                 // `resetTracker`, without its acknowledgement wait: events
                 // after this one must land behind the reset.
-                runningSubagents.removeAll()
+                resetSubagents()
                 trackerEventContinuation?.yield(.reset(busy: false, id: UUID()))
                 setNotice("Your message was removed from the queue.")
                 return
             case .ownTurnAlreadyOver:
                 // Steered into a turn that has already ended: nothing of ours
                 // is left to say.
-                runningSubagents.removeAll()
+                resetSubagents()
                 trackerEventContinuation?.yield(.reset(busy: false, id: UUID()))
                 return
             }
@@ -1229,7 +1184,7 @@ final class ConversationController {
                 appendDevMessage(
                     role: "assistant", text: event.payload["text"]?.stringValue ?? "")
                 toolTicker = nil
-                runningSubagents.removeAll()
+                resetSubagents()
                 // End-of-turn usage is authoritative; the server guarantees no
                 // stale session.usage tick lands after this event.
                 if let complete = event.payload["usage"].flatMap(SessionUsage.init(json:)) {
@@ -1249,7 +1204,7 @@ final class ConversationController {
         case GatewayEvent.Kind.toolComplete:
             // A delegating parent runs tools of its own; once one finishes,
             // the delegation still in progress owns the ticker again.
-            toolTicker = runningSubagents.isEmpty ? nil : delegatingTicker
+            toolTicker = runningSubagents.last?.ticker
 
         case GatewayEvent.Kind.approvalRequest:
             if let request = ApprovalRequest(event: event) {
@@ -1404,17 +1359,16 @@ final class ConversationController {
 
         case GatewayEvent.Kind.subagentStart:
             let goal = event.payload["goal"]?.stringValue ?? "subtask"
-            runningSubagents.insert(subagentKey(for: event))
-            delegatingTicker = "Delegating: \(Self.truncatedGoal(goal))…"
-            toolTicker = delegatingTicker
+            let id = subagentKey(for: event)
+            runningSubagents.removeAll { $0.id == id }
+            runningSubagents.append((id, "Delegating: \(Self.truncatedGoal(goal))…"))
+            toolTicker = runningSubagents.last?.ticker
 
         case GatewayEvent.Kind.subagentComplete:
-            runningSubagents.remove(subagentKey(for: event))
-            // Only retire the ticker once every child is done, and only if
-            // it's still the delegating ticker this family set — a tool
-            // ticker started since (or another family's) must survive.
-            if runningSubagents.isEmpty, toolTicker?.hasPrefix("Delegating: ") == true {
-                toolTicker = nil
+            let id = subagentKey(for: event)
+            runningSubagents.removeAll { $0.id == id }
+            if toolTicker?.hasPrefix("Delegating: ") == true {
+                toolTicker = runningSubagents.last?.ticker
             }
 
         case GatewayEvent.Kind.approvalCancelled:
@@ -1425,12 +1379,7 @@ final class ConversationController {
             // ids are the approval queue's own `request_id`s, so a cancelled
             // id never clears a newer approval; no ids at all clears the
             // session's approval wholesale, as the desktop does.
-            let runtime = event.payload["session_id"]?.stringValue
-            let stored = event.payload["stored_session_id"]?.stringValue
-            let isOurs =
-                (runtime != nil && runtime == sessionBox.runtimeID)
-                || (stored != nil && stored == sessionBox.storedID)
-            guard isOurs, let current = approval else { break }
+            guard ownsBroadcast(event), let current = approval else { break }
             let ids = (event.payload["request_ids"]?.arrayValue ?? [])
                 .compactMap(\.stringValue).filter { !$0.isEmpty }
             let matches = ids.isEmpty || current.requestID.map(ids.contains) == true
@@ -1445,12 +1394,7 @@ final class ConversationController {
             // session out from under its client — idle TTL, LRU cap, or the
             // WS-orphan reap. Without this, the next prompt just fails
             // against an id the backend has forgotten.
-            let runtime = event.payload["session_id"]?.stringValue
-            let stored = event.payload["stored_session_id"]?.stringValue
-            let isOurs =
-                (runtime != nil && runtime == sessionBox.runtimeID)
-                || (stored != nil && stored == sessionBox.storedID)
-            if isOurs {
+            if ownsBroadcast(event) {
                 let reason = event.payload["reason"]?.stringValue ?? "reclaimed"
                 setupError =
                     "The backend reclaimed this session (\(reason)). Go back and resume it to continue."
@@ -1459,6 +1403,13 @@ final class ConversationController {
         default:
             break
         }
+    }
+
+    private func ownsBroadcast(_ event: GatewayEvent) -> Bool {
+        let runtime = event.payload["session_id"]?.stringValue
+        let stored = event.payload["stored_session_id"]?.stringValue
+        return (runtime != nil && runtime == sessionBox.runtimeID)
+            || (stored != nil && stored == sessionBox.storedID)
     }
 
     /// Identifies one child of a `subagent.start`/`subagent.complete` pair
@@ -1474,8 +1425,8 @@ final class ConversationController {
     /// multi-line or long delegation goal can't blow out the status line.
     private static func truncatedGoal(_ goal: String) -> String {
         let firstLine = goal.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? goal
-        guard firstLine.count > 60 else { return firstLine }
-        return String(firstLine.prefix(60)) + "…"
+        let prefix = String(firstLine.prefix(60))
+        return prefix.hasSuffix("…") ? String(prefix.dropLast()) : prefix
     }
 
     /// Bumped each time an approval sheet is presented. Approvals are
@@ -1562,7 +1513,7 @@ final class ConversationController {
         clarify = request
         promptSendError = nil
         announce(
-            .clarify(requestID: request.requestID, remainingQuestions: remaining, isBatch: isBatch)
+            .clarify(requestID: request.requestID, remainingQuestions: remaining)
         )
     }
 
@@ -1582,20 +1533,16 @@ final class ConversationController {
     /// clarify by its request id.
     private enum PromptNotice {
         case approval(epoch: Int)
-        /// `isBatch` distinguishes a `questions`-carrying request, whose
-        /// wording counts its unlocked questions, from a single legacy/srq
-        /// clarify. One remaining question is always "a question": upstream
-        /// sends even a lone question as a one-entry batch (5eea87882a).
-        /// `remainingQuestions` is the unlocked count.
-        case clarify(requestID: String, remainingQuestions: Int, isBatch: Bool)
+        /// Count only unlocked questions. A legacy request has one.
+        case clarify(requestID: String, remainingQuestions: Int)
         /// The front credential prompt, by srq id. Fixed text only.
         case credential(id: String, text: String)
 
         var text: String {
             switch self {
             case .approval: "Hermes is asking for approval to run a command."
-            case .clarify(_, let remaining, let isBatch):
-                isBatch && remaining > 1
+            case .clarify(_, let remaining):
+                remaining > 1
                     ? "Hermes has \(remaining) questions for you."
                     : "Hermes has a question for you."
             case .credential(_, let text): text
@@ -1603,17 +1550,12 @@ final class ConversationController {
         }
     }
 
-    /// The newest notice for each sheet. Every notice one of these replaced
-    /// was cancelled and is then awaited by its successor, so these two
-    /// handles are the whole of the outstanding notice work: cancelling them
-    /// at teardown reaches all of it, and so does awaiting them.
+    /// Each prompt family cancels and awaits its own previous announcement,
+    /// so joining these three handles also joins every superseded notice.
     private var approvalAnnouncement: Task<Void, Never>?
     private var clarifyAnnouncement: Task<Void, Never>?
     private var credentialAnnouncement: Task<Void, Never>?
 
-    /// A notice is only ever replaced by the next notice for the *same*
-    /// sheet. The two sheets are independent state — a payload can carry both
-    /// — and neither retires the other.
     private func announce(_ notice: PromptNotice) {
         switch notice {
         case .approval:
@@ -1678,7 +1620,7 @@ final class ConversationController {
         guard !isTornDown, !Task.isCancelled else { return false }
         switch notice {
         case .approval(let epoch): return approval != nil && approvalEpoch == epoch
-        case .clarify(let requestID, _, _): return clarify?.requestID == requestID
+        case .clarify(let requestID, _): return clarify?.requestID == requestID
         case .credential(let id, _): return currentCredentialPrompt?.id == id
         }
     }
@@ -1713,15 +1655,8 @@ final class ConversationController {
     /// field is the fallback only when no usable entry of that family exists
     /// — the contract-6 case. Entries are taken oldest first, as the gateway
     /// lists them, matching `pending_approval`'s oldest-unresolved choice.
-    ///
-    /// Entries of any other method (sudo, secret, vault.*, …) are ignored,
-    /// deliberately *not* refused — as `GatewayClient` also drops such a
-    /// live frame: the first response to a server request settles it
-    /// for every surface, and another attached client (the desktop) may
-    /// still answer it through `request.answer` or its own response frame.
-    /// If the phone is the only client, the request waits out its
-    /// server-side deadline (upstream `_ask`); instant failure while another
-    /// advertising client may be attached would need an upstream change.
+    /// Unknown methods stay unanswered so another attached client can
+    /// respond. The first reply would settle the request for every client.
     private func adoptPendingPrompts(
         sessionID: String,
         approvalPayload: JSONValue?,
@@ -1834,6 +1769,8 @@ final class ConversationController {
     /// Legacy requests can resolve silently. If an ask overlaps the read,
     /// recheck the registry once after receiving it. Only the buffered prefix
     /// before that check is covered. Later events still drain normally.
+    @ObservationIgnored private(set) var socketWaiters = 0
+
     func connectionBecameReady(isReconnect: Bool) async {
         guard !isTornDown else { return }
         connectionHealthy = true
@@ -1845,6 +1782,8 @@ final class ConversationController {
         // socket still resumes afterwards — the recovery's attach may have
         // gone to the socket this one replaced.
         if let inFlight = reconnectResume {
+            socketWaiters += 1
+            defer { socketWaiters -= 1 }
             _ = await inFlight.value
             guard !isTornDown, !Task.isCancelled else { return }
         }
@@ -1914,7 +1853,11 @@ final class ConversationController {
                 if handle.runtimeID == previousRuntimeID {
                     await closeSessionIfOpen()
                 } else {
-                    await sessionService.closeSession(sessionID: handle.runtimeID)
+                    var claims: Set<ChatController.SessionClaim> = [.runtime(handle.runtimeID), .stored(storedID)]
+                    if let stored = handle.storedID { claims.insert(.stored(stored)) }
+                    if isHeldElsewhere?(claims) != true {
+                        await sessionService.closeSession(sessionID: handle.runtimeID)
+                    }
                 }
                 return false
             }
@@ -1926,7 +1869,8 @@ final class ConversationController {
             // The authority's snapshot lists the shared queue: re-derive
             // whether our prompt still waits before any replayed turn event.
             // A claim buffered when the socket dropped is decided here too.
-            for buffered in turnAttribution.noteResume(queue: QueuedPrompt.list(from: handle.raw)) {
+            let resumedQueue = QueuedPrompt.list(from: handle.raw)
+            for buffered in turnAttribution.noteResume(queue: resumedQueue) {
                 trackerEventContinuation?.yield(.event(buffered))
             }
             let currentEpoch = await sessionService.replayEpoch
@@ -2018,7 +1962,8 @@ final class ConversationController {
                 let running = handle.raw["running"]?.truthy ?? false
                 // Whose turn the snapshot's `running` is: on an authority,
                 // only one of ours keeps the tracker busy.
-                let followsRunning = turnAttribution.noteTrackerReset(running: running)
+                let followsRunning = turnAttribution.noteTrackerReset(
+                    running: running, idleQueue: handle.raw["running"] == .bool(false) ? resumedQueue : nil)
                 // A submit still awaiting its ACK (a 4007 recovery's retry)
                 // owns a turn the snapshot cannot show yet; clearing `busy`
                 // under it would make the engine skip the reply.
@@ -2143,7 +2088,7 @@ final class ConversationController {
     // MARK: User controls
 
     func toggleMute() {
-        Task { await engine?.toggleMute() }
+        setMuted(!requestedMute)
     }
 
     // MARK: Prompt identity and push activity (sub-project 3)
@@ -2209,40 +2154,37 @@ final class ConversationController {
     /// Set by the host: a new setup error appeared.
     @ObservationIgnored var onSetupError: ((String) -> Void)?
 
-    /// Idempotent mute for the system call UI; `toggleMute` stays for buttons.
-    ///
-    /// Calls are chained so they act in order, and each compares against the
-    /// engine's own state: `voiceState` lags it by the async UI stream.
+    @ObservationIgnored private var audioStarted = false
+    @ObservationIgnored private var requestedMute = false
+    @ObservationIgnored private(set) var muteTask: Task<Void, Never>?
+
+    /// Remember the target synchronously, including while opening the session
+    /// or waiting for CallKit. The engine's state stream can lag a second tap.
     func setMuted(_ muted: Bool) {
+        guard !isTornDown, muted != requestedMute else { return }
+        requestedMute = muted
+        guard audioStarted, let engine else {
+            voiceState.muted = muted
+            onMuteChanged?(muted)
+            return
+        }
         let previous = muteTask
         muteTask = Task { [weak self] in
             await previous?.value
-            guard let self, !Task.isCancelled, let engine = self.engine else { return }
+            guard let self, !self.isTornDown, !Task.isCancelled else { return }
             if await engine.uiState.muted != muted {
                 await engine.toggleMute()
             }
         }
     }
 
-    @ObservationIgnored private var muteTask: Task<Void, Never>?
-
-    /// Mute for Shortcuts and the macOS hotkey: `target` nil toggles.
-    /// Chained with `setMuted`, and the answer is the engine's own state
-    /// afterward; nil while the engine isn't built yet. The change reaches
-    /// the system call through `onMuteChanged` like any other.
+    /// Shortcuts and the macOS hotkey share the same ordered mute requests.
     func applyMute(_ target: Bool?) async -> Bool? {
-        let previous = muteTask
-        let change = Task { [weak self] () -> Bool? in
-            await previous?.value
-            guard let self, !Task.isCancelled, let engine = self.engine else { return nil }
-            let current = await engine.uiState.muted
-            if current != (target ?? !current) {
-                await engine.toggleMute()
-            }
-            return await engine.uiState.muted
-        }
-        muteTask = Task { _ = await change.value }
-        return await change.value
+        guard !isTornDown else { return nil }
+        setMuted(target ?? !requestedMute)
+        guard audioStarted, let engine else { return requestedMute }
+        await muteTask?.value
+        return await engine.uiState.muted
     }
 
     /// The call's audio session was taken (another call, hold): pause like
@@ -2277,13 +2219,14 @@ final class ConversationController {
     /// the interruption state, revive the capture engine if the system
     /// killed it, unpause, and re-arm.
     func listenNow() {
+        guard audioStarted else { return }
         #if os(iOS) || os(visionOS)
             audioInterrupted = false
             capture.ensureRunning()
         #endif
         Task {
             guard let engine else { return }
-            if !hasPrompt {
+            if !needsInput {
                 await engine.setPaused(false)
             }
             await engine.listenNow()
@@ -2299,7 +2242,8 @@ final class ConversationController {
     /// Non-nil after a response failed to send; shown inside the prompt sheet.
     private(set) var promptSendError: String?
 
-    func respondApproval(choice: String) {
+    func respondApproval(choice: String, displayedKey: String? = nil) {
+        if let displayedKey, displayedKey != frontPrompt?.key { return }
         guard let request = approval, !promptResponseInFlight else { return }
         let epoch = approvalEpoch
         sendPromptResponse(settling: request.serverRequestID) {
@@ -2451,7 +2395,6 @@ final class ConversationController {
                 if let serverRequestID, let runtimeID {
                     serverRequestSettled?(serverRequestID, runtimeID)
                 }
-                if applyError() { promptSendError = nil }
                 resumeIfUnprompted()
             } catch {
                 guard applyError() else { return }
@@ -2462,7 +2405,7 @@ final class ConversationController {
     }
 
     private func resumeIfUnprompted() {
-        guard !hasPrompt else { return }
+        guard audioStarted, !needsInput else { return }
         #if os(iOS) || os(visionOS)
             guard !audioInterrupted else { return }
         #endif
@@ -2473,11 +2416,6 @@ final class ConversationController {
         setNotice(nil)
     }
 
-    /// Show an out-of-band notice from outside the engine (the Live
-    /// Activity controller reports a failed request this way).
-    func showNotice(_ message: String) {
-        setNotice(message)
-    }
 
     /// The one place `notice` is written. `key` is the `notification.show`
     /// key this notice can be withdrawn by (nil for every other source), so
@@ -2491,7 +2429,10 @@ final class ConversationController {
     /// have flipped the switch in system settings). `start()` clears the
     /// denied state and re-runs the permission check before arming.
     func retryMicrophone() {
-        Task { await engine?.start() }
+        Task {
+            guard audioStarted, !isTornDown, !requestedMute else { return }
+            await engine?.start()
+        }
     }
 
     func clearSetupError() {

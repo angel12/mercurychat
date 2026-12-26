@@ -30,7 +30,6 @@ enum VoiceIntentError: Error, Equatable, LocalizedError {
 /// The app side of the voice intents (AppModel in the app, a fake in tests).
 @MainActor
 protocol VoiceIntentActions: AnyObject {
-    var isVoiceActive: Bool { get }
     func intentStartVoice(_ request: VoiceStartRequest) async throws
     /// `target` nil toggles. Returns the muted state afterward.
     func intentSetMute(_ target: Bool?) async throws -> Bool
@@ -44,36 +43,24 @@ protocol VoiceIntentActions: AnyObject {
 enum VoiceIntentBridge {
     static var shared: (any VoiceIntentActions)?
 
-    static func start(_ request: VoiceStartRequest) async throws {
-        try await start(request, on: shared)
-    }
-
-    static func setMute(_ action: VoiceMuteAction) async throws -> Bool {
-        try await setMute(action, on: shared)
-    }
-
-    static func end() throws {
-        try end(on: shared)
-    }
-
     static func sessionChoices() -> [VoiceSessionEntity] { shared?.voiceSessionChoices() ?? [] }
     static func profileChoices() -> [VoiceProfileEntity] { shared?.voiceProfileChoices() ?? [] }
 
-    static func start(_ request: VoiceStartRequest, on actions: (any VoiceIntentActions)?)
+    static func start(_ request: VoiceStartRequest, on actions: (any VoiceIntentActions)? = shared)
         async throws
     {
         guard let actions else { throw VoiceIntentError.appNotReady }
         try await actions.intentStartVoice(request)
     }
 
-    static func setMute(_ action: VoiceMuteAction, on actions: (any VoiceIntentActions)?)
+    static func setMute(_ action: VoiceMuteAction, on actions: (any VoiceIntentActions)? = shared)
         async throws -> Bool
     {
         guard let actions else { throw VoiceIntentError.appNotReady }
         return try await actions.intentSetMute(action.target)
     }
 
-    static func end(on actions: (any VoiceIntentActions)?) throws {
+    static func end(on actions: (any VoiceIntentActions)? = shared) throws {
         guard let actions else { throw VoiceIntentError.appNotReady }
         try actions.intentEndVoice()
     }

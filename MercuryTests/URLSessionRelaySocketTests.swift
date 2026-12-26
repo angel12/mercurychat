@@ -16,7 +16,8 @@ final class EchoServer: @unchecked Sendable {
         }
         let params = NWParameters.tcp
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
-        listener = try NWListener(using: params, on: .any)
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: params)
         listener.newConnectionHandler = { connection in
             connection.start(queue: .main)
             Self.echo(connection)
@@ -66,49 +67,41 @@ final class EchoServer: @unchecked Sendable {
 }
 
 @MainActor
-final class EventLog {
-    private(set) var items: [String] = []
+private final class EventLog {
+    var opened = false
+    var texts: [String] = []
+    var binaries: [Data] = []
+    var closes: [String] = []
 
-    func add(_ item: String) { items.append(item) }
-
-    /// 30 s like `eventually`: the whole target shares the main actor, and
-    /// `EchoServer` runs on the main queue too, so on a loaded CI runner an
-    /// event can wait well past 5 s behind other suites. A hit returns at once.
-    func wait(for prefix: String, timeout: Duration = .seconds(30)) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while !items.contains(where: { $0.hasPrefix(prefix) }) {
-            guard ContinuousClock.now < deadline else { throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+    init(_ socket: URLSessionRelaySocket) {
+        socket.onOpen = { self.opened = true }
+        socket.onText = { self.texts.append($0) }
+        socket.onBinary = { self.binaries.append($0) }
+        socket.onClose = { self.closes.append($0) }
     }
 }
 
 @MainActor
 @Suite("relay socket", .serialized)
 struct URLSessionRelaySocketTests {
-    private func wire(_ socket: URLSessionRelaySocket, _ log: EventLog) {
-        socket.onOpen = { log.add("open") }
-        socket.onText = { log.add("text \($0)") }
-        socket.onBinary = { log.add("binary \($0.count)") }
-        socket.onClose = { log.add("close \($0)") }
-    }
-
     @Test func opensWithTheSubprotocolAndPassesMessages() async throws {
         let server = try EchoServer(subprotocol: "hermes-gadget.v1")
         let url = try await server.start()
         defer { server.stop() }
         let socket = URLSessionRelaySocket()
-        let log = EventLog()
-        wire(socket, log)
+        let log = EventLog(socket)
         socket.open(url: url, subprotocol: "hermes-gadget.v1")
-        try await log.wait(for: "open")
+        try #require(await eventually { log.opened })
         socket.send(text: "hello")
-        try await log.wait(for: "text hello")
-        socket.send(binary: Data(count: 1_000))
-        try await log.wait(for: "binary 1000")
+        try #require(await eventually { !log.texts.isEmpty })
+        #expect(log.texts == ["hello"])
+        let payload = Data((0..<1_000).map { UInt8(truncatingIfNeeded: $0) })
+        socket.send(binary: payload)
+        try #require(await eventually { !log.binaries.isEmpty })
+        #expect(log.binaries == [payload])
         socket.close()
         try await Task.sleep(for: .milliseconds(200))
-        #expect(!log.items.contains { $0.hasPrefix("close") })  // close() is silent
+        #expect(log.closes.isEmpty)  // close() is silent
     }
 
     @Test func aServerCloseIsReportedOnce() async throws {
@@ -116,14 +109,13 @@ struct URLSessionRelaySocketTests {
         let url = try await server.start()
         defer { server.stop() }
         let socket = URLSessionRelaySocket()
-        let log = EventLog()
-        wire(socket, log)
+        let log = EventLog(socket)
         socket.open(url: url, subprotocol: "hermes-gadget.v1")
-        try await log.wait(for: "open")
+        try #require(await eventually { log.opened })
         socket.send(text: "bye")
-        try await log.wait(for: "close")
+        try #require(await eventually { !log.closes.isEmpty })
         try await Task.sleep(for: .milliseconds(300))
-        #expect(log.items.filter { $0.hasPrefix("close") }.count == 1)
+        #expect(log.closes.count == 1)
     }
 
     /// Refused by `HermesTestServer`, which closes once its answer is sent.
@@ -133,11 +125,10 @@ struct URLSessionRelaySocketTests {
         let server = try await HermesTestServer.start { _ in TestHTTPResponse(401) }
         defer { server.stop() }
         let socket = URLSessionRelaySocket()
-        let log = EventLog()
-        wire(socket, log)
+        let log = EventLog(socket)
         socket.open(
             url: URL(string: "ws://127.0.0.1:\(server.port)/gadget")!, subprotocol: "hermes-gadget.v1")
-        try await log.wait(for: "close")
-        #expect(!log.items.contains("open"))
+        try #require(await eventually { !log.closes.isEmpty })
+        #expect(!log.opened)
     }
 }

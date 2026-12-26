@@ -133,18 +133,6 @@ struct MultiWindowChatTests {
 
     // MARK: Event routing
 
-    /// The original bug: the second window's open took the first's events.
-    @Test func openingASecondChatKeepsTheFirstReceiving() async throws {
-        let (model, server, cleanup) = try await connectedModel(Script())
-        defer { cleanup() }
-
-        let first = try await resumedChat(model, "stored-a")
-        _ = try await resumedChat(model, "stored-b")
-
-        pushTitle(server, "rt-a", "A1")
-        #expect(await eventually { first.store.title == "A1" }, "the first window went deaf")
-    }
-
     @Test func twoChatsEachReceiveTheirOwnEventsAndSurviveTheOthersClose() async throws {
         let (model, server, cleanup) = try await connectedModel(Script())
         defer { cleanup() }
@@ -354,6 +342,8 @@ struct MultiWindowChatTests {
         let deleted = try session("stored-a")
         let showingIt = WindowNavigation(route: .session(deleted))
         let alsoShowingIt = WindowNavigation(route: .session(deleted))
+        let otherProfile = WindowNavigation(route: .session(deleted.scoped(to: "other")))
+        model.register(otherProfile)
         let showingAnother = WindowNavigation(route: .session(try session("stored-b")))
         let creating = WindowNavigation(route: .newSession(cwd: nil, request: UUID()))
         for window in [showingIt, alsoShowingIt, showingAnother, creating] {
@@ -363,6 +353,7 @@ struct MultiWindowChatTests {
         await model.deleteSession(deleted)
         #expect(model.browseError == nil)
         #expect(showingIt.route == nil && alsoShowingIt.route == nil)
+        #expect(otherProfile.route == .session(deleted.scoped(to: "other")))
         #expect(showingAnother.route == .session(try session("stored-b")))
         guard case .newSession = creating.route else {
             Issue.record("the new-session window lost its route: \(String(describing: creating.route))")
@@ -373,7 +364,6 @@ struct MultiWindowChatTests {
     @Test func newSessionInOneWindowLeavesTheOthersAlone() async throws {
         let (model, _, cleanup) = try await connectedModel(Script())
         defer { cleanup() }
-        try #require(await eventually { model.isConnected })
 
         let shown = try session("stored-a")
         let other = WindowNavigation(route: .session(shown))

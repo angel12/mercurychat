@@ -34,6 +34,17 @@ struct OpusPacketTests {
         #expect(OpusPacket.sampleCount(Data([toc(config: 3, code: 3), 0x03]), sampleRate: 16_000) == nil)
     }
 
+    @Test func hybridFramesWithDifferentLengths() {
+        let packet = Data([toc(config: 13, code: 2), 1, 0xAA, 0xBB, 0xCC])
+        #expect(OpusPacket.sampleCount(packet, sampleRate: 16_000) == 640)
+    }
+
+    @Test func readsFrameCountRelativeToSliceStart() {
+        let packet = Data([0xEE, toc(config: 1, code: 3), 0x83]).dropFirst()
+        #expect(packet.startIndex != 0)
+        #expect(OpusPacket.sampleCount(packet, sampleRate: 16_000) == 960)
+    }
+
     @Test func worksOnASlice() {
         let packet = Data([0xEE, toc(config: 10, code: 0), 0x00]).dropFirst()
         #expect(OpusPacket.sampleCount(packet, sampleRate: 16_000) == 640)

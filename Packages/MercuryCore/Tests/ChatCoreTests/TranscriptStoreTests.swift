@@ -4,16 +4,6 @@ import MercuryKit
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func event(_ type: String, _ payload: String = "{}", session: String = "ab12cd34")
-    -> GatewayEvent
-{
-    GatewayEvent(type: type, sessionID: session, payload: json(payload))
-}
-
 private func serverRequest(_ id: String, _ method: String, _ params: String, session: String = "ab12cd34")
     -> GatewayEvent
 {
@@ -179,17 +169,14 @@ struct TranscriptStoreTests {
         #expect(bubble.text == "answer")
     }
 
-    @Test func interimSealsAndNextDeltaOpensNewBubble() {
+    @Test func interimSealsAndNextDeltaOpensNewBubble() throws {
         let store = TranscriptStore()
         store.apply(event("message.start"))
         store.apply(event("message.delta", #"{"text": "first"}"#))
         store.apply(event("message.interim", #"{"text": "first", "already_streamed": true}"#))
         store.apply(event("message.delta", #"{"text": "second"}"#))
-        let bubbles = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
-        #expect(bubbles.count == 2)
+        let bubbles = replies(store)
+        try #require(bubbles.count == 2)
         #expect(bubbles[0].text == "first")
         #expect(bubbles[0].isInterim)
         #expect(!bubbles[0].isStreaming)
@@ -571,6 +558,13 @@ struct TranscriptStoreTests {
             event(
                 "subagent.tool",
                 #"{"subagent_id": "sa1", "tool_name": "web", "tool_preview": "GET /docs"}"#))
+        guard case .tool(let progress) = store.items.last else {
+            Issue.record("missing subagent progress")
+            return
+        }
+        #expect(progress.id == row.id)
+        #expect(progress.context == "web: GET /docs")
+        #expect(progress.isRunning)
         store.apply(
             event(
                 "subagent.complete",
@@ -603,14 +597,10 @@ struct TranscriptStoreTests {
 @MainActor
 @Suite("TranscriptStore hydration")
 struct TranscriptHydrationTests {
-    private func rows(_ text: String) -> [TranscriptMessage] {
-        json(text).arrayValue!.compactMap(TranscriptMessage.init(json:))
-    }
-
     @Test func hydratesBasicTranscript() {
         let store = TranscriptStore()
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "hi"},
                  {"id": 2, "role": "assistant", "content": "hello", "reasoning": "greet"},
@@ -632,7 +622,7 @@ struct TranscriptHydrationTests {
     /// hydrate keeps that live turn, as it always has.
     @Test func replacingHydrateDropsTheLiveTurnButKeepsUnsentPrompts() {
         func liveTurn(_ store: TranscriptStore) {
-            store.hydrate(rows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#))
+            store.hydrate(transcriptRows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#))
             store.appendUserMessage("second ask")
             store.apply(event("message.start", #"{"turn_id": "t2"}"#))
             store.apply(event("tool.start", #"{"tool_id": "c1", "name": "terminal", "context": "ls"}"#))
@@ -642,7 +632,7 @@ struct TranscriptHydrationTests {
             store.apply(event("session.info", #"{"running": false}"#))
             store.appendUserMessage("never sent", state: .failed)
         }
-        let rewound = rows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#)
+        let rewound = transcriptRows(#"[{"id": 1, "role": "user", "content": "first ask"}, {"id": 2, "role": "assistant", "content": "first reply"}]"#)
         func texts(_ store: TranscriptStore) -> [String] {
             store.items.compactMap { item in
                 switch item {
@@ -679,7 +669,7 @@ struct TranscriptHydrationTests {
         // A later default hydrate still reconciles against the new prefix.
         replaced.apply(event("message.complete", #"{"text": "third", "status": "complete"}"#))
         replaced.apply(event("session.info", #"{"running": false}"#))
-        replaced.hydrate(rewound + rows(#"[{"id": 3, "role": "assistant", "content": "third"}]"#))
+        replaced.hydrate(rewound + transcriptRows(#"[{"id": 3, "role": "assistant", "content": "third"}]"#))
         #expect(texts(replaced) == ["u:first ask", "a:first reply", "a:third", "u:never sent"])
     }
 
@@ -691,7 +681,7 @@ struct TranscriptHydrationTests {
 
         // Re-hydration after reconnect: the user row is now persisted, the
         // assistant turn is still inflight.
-        store.hydrate(rows(#"[{"id": 1, "role": "user", "content": "hi"}]"#))
+        store.hydrate(transcriptRows(#"[{"id": 1, "role": "user", "content": "hi"}]"#))
 
         #expect(store.items.count == 2)
         guard case .user(let user) = store.items[0] else {
@@ -717,9 +707,9 @@ struct TranscriptHydrationTests {
 
     @Test func prependOlderPagesAndDedupes() {
         let store = TranscriptStore()
-        store.hydrate(rows(#"[{"id": 10, "role": "user", "content": "recent"}]"#))
+        store.hydrate(transcriptRows(#"[{"id": 10, "role": "user", "content": "recent"}]"#))
         store.prependOlder(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 8, "role": "user", "content": "older"},
                  {"id": 10, "role": "user", "content": "recent"}]
@@ -741,7 +731,7 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "working on"}"#))
 
         // Reconnect: the user row persisted server-side; the turn is inflight.
-        store.hydrate(rows(#"[{"id": 1, "role": "user", "content": "do the thing"}]"#))
+        store.hydrate(transcriptRows(#"[{"id": 1, "role": "user", "content": "do the thing"}]"#))
         store.restoreInflight(
             user: "do the thing", assistant: "working on it", streaming: true)
 
@@ -780,17 +770,14 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "final ans"}"#))
 
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "question"},
                  {"id": 2, "role": "assistant", "content": "final answer"}]
                 """))
         store.setRunning(false)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.count == 1)
         #expect(assistants[0].text == "final answer")
         #expect(!assistants[0].isStreaming)
@@ -803,12 +790,12 @@ struct TranscriptHydrationTests {
         let store = TranscriptStore()
         store.apply(event("message.start"))
         store.apply(event("message.delta", #"{"text": "some other tangent"}"#))
-        store.hydrate(rows(#"[{"id": 2, "role": "assistant", "content": "final answer"}]"#))
+        store.hydrate(transcriptRows(#"[{"id": 2, "role": "assistant", "content": "final answer"}]"#))
         store.setRunning(false)
 
-        for item in store.items {
-            if case .assistant(let m) = item { #expect(!m.isStreaming) }
-        }
+        let sealed = replies(store)
+        #expect(sealed.map(\.text) == ["final answer", "some other tangent"])
+        #expect(sealed.map(\.isStreaming) == [false, false])
         #expect(!store.running)
     }
 
@@ -820,7 +807,7 @@ struct TranscriptHydrationTests {
         store.apply(event("message.start"))
         store.apply(event("message.delta", #"{"text": "working"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(
             user: "question", assistant: "working while offline", streaming: true)
 
@@ -844,14 +831,11 @@ struct TranscriptHydrationTests {
         store.apply(event("tool.complete", #"{"tool_id": "t1", "summary": "ran"}"#))
         store.apply(event("message.delta", #"{"text": "second"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(
             user: "go", assistant: "first. second half", streaming: true)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["first. ", "second half"])
         #expect(assistants.last?.isStreaming == true)
     }
@@ -876,10 +860,7 @@ struct TranscriptHydrationTests {
             user: "base", corrections: ["same correction", "same correction"],
             assistant: "", streaming: true)
 
-        let userTexts = store.items.compactMap { item -> String? in
-            if case .user(let m) = item { return m.text }
-            return nil
-        }
+        let userTexts = users(store).map(\.text)
         #expect(userTexts == ["base", "same correction"])
     }
 
@@ -893,14 +874,11 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "done"}"#))
         store.apply(event("message.complete", #"{"text": "done", "status": "ok"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(
             user: "hi", assistant: "done", streaming: false, error: "provider died")
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.count == 1)
         #expect(assistants[0].error == "provider died")
         #expect(store.lastError == "provider died")
@@ -913,15 +891,12 @@ struct TranscriptHydrationTests {
         store.apply(event("message.start"))
         store.apply(event("message.delta", #"{"text": "ok"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(
             user: "do the thing", corrections: ["actually use option B"],
             assistant: "ok", streaming: true)
 
-        let userTexts = store.items.compactMap { item -> String? in
-            if case .user(let m) = item { return m.text }
-            return nil
-        }
+        let userTexts = users(store).map(\.text)
         #expect(userTexts == ["do the thing", "actually use option B"])
         #expect(store.items.count == 3)
     }
@@ -929,7 +904,7 @@ struct TranscriptHydrationTests {
     @Test func freshRestoreStillAppendsInflightTurn() {
         // App relaunch: nothing on screen yet — restore must build the turn.
         let store = TranscriptStore()
-        store.hydrate(rows(#"[{"id": 1, "role": "user", "content": "earlier"}]"#))
+        store.hydrate(transcriptRows(#"[{"id": 1, "role": "user", "content": "earlier"}]"#))
         store.restoreInflight(
             user: "new prompt", assistant: "partial reply", streaming: true)
 
@@ -951,7 +926,7 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "done"}"#))
         store.apply(event("message.complete", #"{"text": "done", "status": "ok"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(user: "hi", assistant: "done", streaming: false)
 
         let bubbles = store.items.filter {
@@ -972,13 +947,10 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "first"}"#))
         store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(user: "go", assistant: "first", streaming: true)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["first"])
 
         // A post-tool delta still opens a fresh bubble below the tool row.
@@ -1000,13 +972,10 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "first"}"#))
         store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(user: "go", assistant: "firstsecond", streaming: true)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["first", "second"])
         #expect(assistants.last?.isStreaming == true)
         guard case .tool = store.items[2] else {
@@ -1023,7 +992,7 @@ struct TranscriptHydrationTests {
         // (#5: "my message appears again under the latest response").
         let store = TranscriptStore()
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "build it"},
                  {"id": 2, "role": "assistant", "content": "part one. "},
@@ -1033,16 +1002,10 @@ struct TranscriptHydrationTests {
             user: "build it", corrections: ["use option B"],
             assistant: "part one. part two", streaming: true)
 
-        let userTexts = store.items.compactMap { item -> String? in
-            if case .user(let m) = item { return m.text }
-            return nil
-        }
+        let userTexts = users(store).map(\.text)
         #expect(userTexts == ["build it", "use option B"])
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["part one. ", "part two"])
         // The suffix renders BELOW the correction, matching emission order.
         guard case .assistant(let last) = store.items.last else {
@@ -1058,7 +1021,7 @@ struct TranscriptHydrationTests {
         // at an interim/tool boundary, correction echo last): no append.
         let store = TranscriptStore()
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "build it"},
                  {"id": 2, "role": "assistant", "content": "part one"},
@@ -1080,13 +1043,10 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "tangent"}"#))
         store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
 
-        store.hydrate(rows("[]"))
+        store.hydrate(transcriptRows("[]"))
         store.restoreInflight(user: "go", assistant: "different text", streaming: true)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["tangent"])
     }
 
@@ -1101,7 +1061,7 @@ struct TranscriptHydrationTests {
         store.apply(event("message.delta", #"{"text": "part one"}"#))
 
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "build it"},
                  {"id": 2, "role": "assistant", "content": "part one"},
@@ -1110,10 +1070,7 @@ struct TranscriptHydrationTests {
                 """))
         store.setRunning(false)
 
-        let assistants = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let assistants = replies(store)
         #expect(assistants.map(\.text) == ["part one", "part two final"])
         #expect(store.items.count == 4)
     }
@@ -1129,7 +1086,7 @@ struct TranscriptHydrationTests {
         store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
 
         store.hydrate(
-            rows(
+            transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "go"},
                  {"id": 2, "role": "tool", "tool_name": "terminal",
@@ -1146,10 +1103,12 @@ struct TranscriptHydrationTests {
         #expect(tools[0].resultText == "ran fine")
     }
 
-    @Test func idleWithoutPersistedRowStillSealsRunningTool() {
+    @Test(arguments: [false, true])
+    func idleWithoutPersistedRowStillSealsRunningTool(started: Bool) throws {
         // The completion event was lost AND the row isn't persisted (or has
         // no matching id): end-of-turn cleanup must still stop the spinner.
         let store = TranscriptStore()
+        if started { store.apply(event("message.start", #"{"turn_id":"first"}"#)) }
         store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
         store.apply(
             event(
@@ -1158,17 +1117,58 @@ struct TranscriptHydrationTests {
             ))
         store.setRunning(false)
 
-        for item in store.items {
-            if case .tool(let t) = item { #expect(!t.isRunning) }
+        func tools() -> [ToolActivity] {
+            store.items.compactMap {
+                if case .tool(let row) = $0 { return row }
+                return nil
+            }
         }
-
-        // A late completion for the sealed row must not crash or revive it.
+        let original = tools()
+        try #require(original.count == 2)
+        #expect(original.allSatisfy { !$0.isRunning })
         store.apply(event("tool.complete", #"{"tool_id": "t1", "summary": "late"}"#))
-        let tools = store.items.compactMap { item -> ToolActivity? in
-            if case .tool(let t) = item { return t }
+        #expect(tools().map(\.id) == original.map(\.id))
+        #expect(tools().filter { $0.toolID == "t1" }.map(\.summary) == ["late"])
+        #expect(tools().allSatisfy { !$0.isRunning })
+
+        // A second, metadata-only completion must preserve the first result.
+        store.apply(event("tool.complete", #"{"tool_id":"t1","result_text":"output"}"#))
+        store.apply(event("tool.complete", #"{"tool_id":"t1","duration_s":1}"#))
+        #expect(tools().first { $0.toolID == "t1" }?.resultText == "output")
+
+        store.apply(event("message.start", #"{"turn_id":"second"}"#))
+        store.apply(event("tool.complete", #"{"tool_id": "t1", "summary": "new"}"#))
+        #expect(tools().filter { $0.toolID == "t1" }.map(\.summary) == ["late", "new"])
+    }
+
+    @Test func progressReadsGatewayMessage() throws {
+        let store = TranscriptStore()
+        store.apply(event("tool.start", #"{"tool_id":"t","name":"terminal","context":"initial"}"#))
+        store.apply(event("tool.progress", #"{"tool_id":"t","message":"Downloading 43%"}"#))
+        guard case .tool(let row) = store.items.last else {
+            Issue.record("Expected progress on the tool row")
+            return
+        }
+        #expect(row.context == "Downloading 43%")
+    }
+
+    @Test(arguments: [true, false])
+    func repeatedPromptInCompletedHistoryCannotConsumeInflightOrQueuedText(running: Bool) {
+        let store = TranscriptStore()
+        store.hydrate(transcriptRows(#"[{"id":1,"role":"user","content":"again"},{"id":2,"role":"assistant","content":"old"}]"#))
+        store.setRunning(running)
+        store.restoreInflight(user: "again", assistant: "fresh", streaming: true)
+        store.restoreQueuedPrompt("again")
+        let states = store.items.compactMap { item -> UserMessage.SendState? in
+            if case .user(let user) = item { return user.sendState }
             return nil
         }
-        #expect(tools.allSatisfy { !$0.isRunning })
+        let answers = store.items.compactMap { item -> String? in
+            if case .assistant(let reply) = item { return reply.text }
+            return nil
+        }
+        #expect(states == [.sent, .sent, .queued])
+        #expect(answers == ["old", "fresh"])
     }
 
     @Test func subagentIdentitySurvivesHydrationAndPagination() {
@@ -1181,8 +1181,8 @@ struct TranscriptHydrationTests {
                 "subagent.start",
                 #"{"subagent_id": "sa1", "goal": "explore", "task_index": 0, "task_count": 2}"#
             ))
-        store.hydrate(rows("[]"))
-        store.prependOlder(rows(#"[{"id": 1, "role": "user", "content": "earlier"}]"#))
+        store.hydrate(transcriptRows("[]"))
+        store.prependOlder(transcriptRows(#"[{"id": 1, "role": "user", "content": "earlier"}]"#))
 
         store.apply(
             event("subagent.complete", #"{"subagent_id": "sa1", "summary": "found it"}"#))
@@ -1205,10 +1205,7 @@ struct TranscriptHydrationTests {
         store.setUserMessageState(id: first, .failed)
         store.setUserMessageState(id: second, .sent)
 
-        let states = store.items.compactMap { item -> UserMessage.SendState? in
-            if case .user(let m) = item { return m.sendState }
-            return nil
-        }
+        let states = users(store).map(\.sendState)
         #expect(states == [.failed, .sent])
     }
 
@@ -1231,10 +1228,7 @@ struct TranscriptHydrationTests {
 
         // Its turn starting drains the queue: the chip settles to sent.
         store.apply(event("message.start"))
-        let states = store.items.compactMap { item -> UserMessage.SendState? in
-            if case .user(let m) = item { return m.sendState }
-            return nil
-        }
+        let states = users(store).map(\.sendState)
         #expect(!states.contains(.queued))
     }
 
@@ -1245,17 +1239,14 @@ struct TranscriptHydrationTests {
         store.appendUserMessage("do it next", state: .queued)
         store.restoreQueuedPrompt("do it next")
 
-        let userTexts = store.items.compactMap { item -> String? in
-            if case .user(let m) = item { return m.text }
-            return nil
-        }
+        let userTexts = users(store).map(\.text)
         #expect(userTexts == ["do it next"])
     }
 
     @Test func hiddenRowsAreSkipped() {
         let store = TranscriptStore()
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"id": 1, "role": "assistant", "content": "x", "display_kind": "hidden"}]"#))
         #expect(store.items.isEmpty)
     }
@@ -1321,7 +1312,7 @@ struct TranscriptHydrationTests {
         // …and an EARLIER persisted text-only row with the same caption. The
         // attachment count is what tells them apart ("u:look#0" vs
         // "u:look#1"); a text-only key would drop the echo and its image.
-        store.hydrate(rows(#"[{"role": "user", "id": 10, "content": "look"}]"#))
+        store.hydrate(transcriptRows(#"[{"role": "user", "id": 10, "content": "look"}]"#))
         let userRows = store.items.filter { if case .user = $0 { true } else { false } }
         #expect(userRows.count == 2)
     }
@@ -1340,7 +1331,7 @@ struct TranscriptHydrationTests {
         // without the PDF fallback pass the echo survives NEXT TO the
         // hydrated row and the bubble is duplicated.
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"role": "user", "id": 40, "content": "summarize this\n@image:/img/pdf_p1.png\n@image:/img/pdf_p2.png\n@image:/img/pdf_p3.png"}]"#
             ))
         let userRows = store.items.filter { if case .user = $0 { true } else { false } }
@@ -1370,13 +1361,10 @@ struct TranscriptHydrationTests {
         // If the PDF echo may claim on the count it eats the image's row
         // oldest-first, leaving the image echo beside its own hydrated row.
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"role": "user", "id": 50, "content": "@image:/img/pdf_p1.png\n@image:/img/pdf_p2.png\n@image:/img/pdf_p3.png"}, {"role": "user", "id": 51, "content": "@image:/tmp/shot.png"}]"#
             ))
-        let userRows = store.items.compactMap { item -> UserMessage? in
-            if case .user(let m) = item { return m }
-            return nil
-        }
+        let userRows = users(store)
         #expect(userRows.count == 2)
         // Both survivors are the HYDRATED rows (3 page chips, then 1 image
         // chip) — a surviving live echo would show up as a third row, or as a
@@ -1397,7 +1385,7 @@ struct TranscriptHydrationTests {
             ],
             state: .sent)
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"role": "user", "id": 52, "content": "summarize this\n@file:/docs/report.pdf"}]"#
             ))
         let userRows = store.items.filter { if case .user = $0 { true } else { false } }
@@ -1416,7 +1404,7 @@ struct TranscriptHydrationTests {
             ],
             state: .sending)
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"role": "user", "id": 41, "content": "look\n@file:/a.txt\n@file:/b.txt\n@file:/c.txt"}]"#
             ))
         let userRows = store.items.filter { if case .user = $0 { true } else { false } }
@@ -1430,13 +1418,10 @@ struct TranscriptHydrationTests {
         store.appendUserMessage("summarize this", attachments: [pdf], state: .sent)
         store.appendUserMessage("summarize this", attachments: [pdf], state: .sending)
         store.hydrate(
-            rows(
+            transcriptRows(
                 #"[{"role": "user", "id": 42, "content": "summarize this\n@image:/img/pdf_p1.png\n@image:/img/pdf_p2.png"}]"#
             ))
-        let userRows = store.items.compactMap { item -> UserMessage? in
-            if case .user(let m) = item { return m }
-            return nil
-        }
+        let userRows = users(store)
         // The fallback stays one-to-one: the in-flight send survives with its
         // retry affordance intact.
         #expect(userRows.count == 2)
@@ -1444,14 +1429,8 @@ struct TranscriptHydrationTests {
     }
 
     @Test func hydrationRendersTwoImageOnlyRows() {
-        // Two DIFFERENT image-only messages share the dedupe key ("u:#1") —
-        // that key only filters the live suffix, so both hydrated rows must
-        // still render. (Known residual: a live UNPERSISTED image-only echo
-        // is dropped when any hydrated image-only row with the same
-        // attachment count exists — a narrow mid-send-reconnect race we
-        // accept; losing the echo beats duplicating a persisted row, and
-        // filenames can't disambiguate because native-vision rows hydrate
-        // as "Image".)
+        // Both persisted images share the same key. Only live echoes
+        // compete for newly persisted rows during reconciliation.
         let store = TranscriptStore()
         let rows = [
             TranscriptMessage(
@@ -1478,10 +1457,7 @@ struct TranscriptHydrationTests {
         let row = TranscriptMessage(
             json: json(#"{"role": "user", "id": 20, "content": "@image:/tmp/a.png"}"#))!
         store.hydrate([row])
-        let userRows = store.items.compactMap { item -> UserMessage? in
-            if case .user(let m) = item { return m }
-            return nil
-        }
+        let userRows = users(store)
         // One hydrated row consumes ONE echo; the in-flight send survives
         // with its retry affordance intact.
         #expect(userRows.count == 2)
@@ -1498,10 +1474,7 @@ struct TranscriptHydrationTests {
         let row = TranscriptMessage(
             json: json(#"{"role": "user", "id": 30, "content": "@image:/tmp/a.png"}"#))!
         store.hydrate([row])
-        let userRows = store.items.compactMap { item -> UserMessage? in
-            if case .user(let m) = item { return m }
-            return nil
-        }
+        let userRows = users(store)
         // The persisted row replaces the SENT echo; the failed echo keeps
         // its retry control.
         #expect(userRows.count == 2)
@@ -1521,10 +1494,7 @@ struct TranscriptHydrationTests {
         let row = TranscriptMessage(
             json: json(#"{"role": "user", "id": 40, "content": "@image:/tmp/a.png"}"#))!
         store.hydrate([row])
-        let userRows = store.items.compactMap { item -> UserMessage? in
-            if case .user(let m) = item { return m }
-            return nil
-        }
+        let userRows = users(store)
         // Oldest-first within one `.sending`/`.failed` class would consume the
         // FAILED echo here, dropping its retry control and leaving the live
         // echo to settle into a duplicate of the row it already matches.
@@ -1575,10 +1545,6 @@ struct ToolInterleaveTests {
 @MainActor
 @Suite("TranscriptStore tool details (issue #76)")
 struct TranscriptToolDetailTests {
-    private func rows(_ text: String) -> [TranscriptMessage] {
-        json(text).arrayValue!.compactMap(TranscriptMessage.init(json:))
-    }
-
     // Non-verbose gateway sessions (Mercury never enables verbose) send the
     // full arguments as a JSON object under `args`, never `args_text`.
     @Test func toolStartFallsBackToArgsObjectForArgsText() {
@@ -1659,10 +1625,10 @@ struct TranscriptToolDetailTests {
 
     // Stored transcripts keep the call arguments on the ASSISTANT row's
     // `tool_calls`, keyed to the following tool row by `tool_call_id`.
-    @Test func hydrationAttachesToolCallArgumentsToToolRows() {
+    @Test(arguments: [0, 1, 2, 3])
+    func hydrationAttachesToolCallArgumentsToToolRows(older: Int) {
         let store = TranscriptStore()
-        store.hydrate(
-            rows(
+        let history = transcriptRows(
                 """
                 [{"id": 1, "role": "user", "content": "list files"},
                  {"id": 2, "role": "assistant", "content": "",
@@ -1670,7 +1636,9 @@ struct TranscriptToolDetailTests {
                                   "function": {"name": "terminal", "arguments": "{\\"cmd\\": \\"ls\\"}"}}]},
                  {"id": 3, "role": "tool", "tool_name": "terminal", "tool_call_id": "call_1", "content": "a b"},
                  {"id": 4, "role": "assistant", "content": "two files"}]
-                """))
+                """)
+        store.hydrate(Array(history.dropFirst(older)))
+        store.prependOlder(Array(history.prefix(older)))
         guard case .tool(let row) = store.items[1] else {
             Issue.record("expected tool row second; got \(store.items)")
             return
@@ -1730,6 +1698,17 @@ struct TranscriptToolDetailTests {
         #expect(store.pendingClarify == nil)
     }
 
+    @Test func remoteMatchCannotConsumeWaitingAdmission() throws {
+        let store = TranscriptStore()
+        let id = store.appendUserMessage("same", state: .queued)
+        store.bindEcho(id, admissionID: "local")
+        store.apply(event("session.info", #"{"pending":[{"admission_id":"local","status":"queued","text":"same","sequence":1}]}"#))
+        try #require(store.waitingRow(forEcho: id) != nil)
+        store.hydrate(transcriptRows(#"[{"id":7,"role":"user","content":"same"}]"#))
+        #expect(store.items.count == 2)
+        #expect(user(store, id)?.sendState == .queued)
+    }
+
     @Test func queuedEchoesFollowTheSharedQueue() {
         let store = TranscriptStore()
         let first = store.appendUserMessage("one", state: .sending)
@@ -1753,15 +1732,67 @@ struct TranscriptToolDetailTests {
         #expect(store.running)
     }
 
-    @Test func aReplacedPromptKeepsItsEchoWithTheNewText() {
+    @Test(arguments: [true, false])
+    func aReplacedPromptKeepsItsEchoWithTheNewText(cancelFirst: Bool) async {
         let store = TranscriptStore()
         let echo = store.appendUserMessage("draft", state: .sending)
         store.bindEcho(echo, admissionID: "a1")
         store.apply(event("session.info", #"{"pending": [{"admission_id": "a1", "sequence": 1, "status": "queued", "text": "draft", "controls": ["replace"]}]}"#))
-        store.replaceEcho(echo, text: "final", admissionID: "a9")
-        store.apply(event("message.complete", #"{"admission_id": "a1", "outcome": "cancelled", "status": "complete"}"#))
+        let cancellation = event("message.complete", #"{"admission_id": "a1", "outcome": "cancelled", "status": "complete"}"#)
+        await store.editQueuedEcho(admissionID: "a1", text: "final") {
+            if cancelFirst { store.apply(cancellation) }
+            return "a9"
+        }
+        if !cancelFirst { store.apply(cancellation) }
         #expect(user(store, echo)?.text == "final")
         #expect(store.admissionID(forEcho: echo) == "a9")
+    }
+
+    @Test(arguments: [true, false])
+    func failedEditOnlyRetiresCancelledEcho(cancelled: Bool) async {
+        let store = TranscriptStore()
+        let echo = store.appendUserMessage("draft", state: .queued)
+        store.bindEcho(echo, admissionID: "a1")
+        store.apply(event("session.info", #"{"pending": [{"admission_id": "a1", "sequence": 1, "status": "queued", "text": "draft"}]}"#))
+        do {
+            try await store.editQueuedEcho(admissionID: "a1", text: "final") {
+                if cancelled {
+                    store.apply(event("message.complete", #"{"admission_id": "a1", "outcome": "cancelled"}"#))
+                }
+                throw CancellationError()
+            }
+            Issue.record("Expected edit failure")
+        } catch {
+            #expect(user(store, echo)?.text == (cancelled ? nil : "draft"))
+            #expect(store.echoID(forAdmission: "a1") == (cancelled ? nil : echo))
+        }
+    }
+
+    @Test func cancellationReindexesFollowingToolAndStreamingBubble() throws {
+        let store = TranscriptStore()
+        store.apply(event("message.start"))
+        let echo = store.appendUserMessage("later", state: .queued)
+        store.bindEcho(echo, admissionID: "a2")
+        store.apply(event("session.info", #"{"running": true, "pending": [{"admission_id": "a2", "sequence": 2, "status": "queued", "text": "later"}]}"#))
+        store.apply(event("tool.start", #"{"tool_id": "t1", "name": "terminal"}"#))
+        store.apply(event("message.delta", #"{"text": "still "}"#))
+        store.apply(event("message.complete", #"{"admission_id": "a2", "outcome": "cancelled"}"#))
+        try #require(user(store, echo) == nil)
+        store.apply(event("tool.complete", #"{"tool_id": "t1", "summary": "ran"}"#))
+        store.apply(event("message.delta", #"{"text": "going"}"#))
+        let tools = store.items.compactMap { item -> ToolActivity? in
+            if case .tool(let tool) = item { return tool }
+            return nil
+        }
+        #expect(tools.map(\.toolID) == ["t1"])
+        #expect(tools.first?.isRunning == false)
+        #expect(tools.first?.summary == "ran")
+        guard case .assistant(let bubble) = store.items.last else {
+            Issue.record("Missing active bubble")
+            return
+        }
+        #expect(bubble.text == "still going")
+        #expect(bubble.isStreaming)
     }
 
     @Test func aCancellationReportedAfterTheRowLeftStillRetiresTheEcho() {
@@ -1797,10 +1828,7 @@ struct TranscriptToolDetailTests {
         store.apply(event("message.complete", #"{"admission_id": "a2", "outcome": "steered", "status": "complete", "text": "also this"}"#))
         store.apply(event("message.delta", #"{"text": "turn"}"#))
 
-        let bubbles = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let bubbles = replies(store)
         #expect(bubbles.map(\.text) == ["first", "second turn"])
         #expect(bubbles.last?.isStreaming == true)
         #expect(user(store, steer)?.text == "also this")
@@ -1813,11 +1841,10 @@ struct TranscriptToolDetailTests {
         store.apply(event("message.start"))
         store.apply(event("message.delta", #"{"text": "answer"}"#))
         store.apply(event("message.complete", #"{"status": "complete", "text": "answer"}"#))
+        store.apply(event("session.info", #"{"running":false}"#))
+        #expect(!store.running)
         store.apply(event("message.complete", #"{"admission_id": "a2", "outcome": "steered", "status": "complete", "text": "steered text"}"#))
-        let texts = store.items.compactMap { item -> String? in
-            if case .assistant(let m) = item { return m.text }
-            return nil
-        }
+        let texts = replies(store).map(\.text)
         #expect(texts == ["answer"])
     }
 
@@ -1830,10 +1857,7 @@ struct TranscriptToolDetailTests {
         store.apply(event("message.complete", #"{"admission_id": "a2", "outcome": "cancelled", "status": "complete"}"#))
         store.apply(event("message.delta", #"{"text": "going"}"#))
 
-        let bubbles = store.items.compactMap { item -> AssistantMessage? in
-            if case .assistant(let m) = item { return m }
-            return nil
-        }
+        let bubbles = replies(store)
         #expect(bubbles.map(\.text) == ["still going"])
         #expect(bubbles.last?.isStreaming == true)
 

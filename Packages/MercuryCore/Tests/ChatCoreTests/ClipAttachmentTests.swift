@@ -4,15 +4,11 @@ import Testing
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
 /// Serialized: two tests read or set `MediaClipCache.directoryOverride`.
 @Suite("Clip attachments", .serialized)
 struct ClipAttachmentTests {
     /// The row a v1.0.4 owner stored for a text-mode audio send (probed live).
-    @Test func ownerNoteBecomesAnAudioChipWithItsServerPath() {
+    @Test func ownerNoteBecomesAnAudioChipWithItsServerPath() throws {
         let path = "/h/cache/documents/native-inputs/56d4/clip_pg.wav"
         let text =
             "[The user sent an audio file attachment: 'clip_pg.wav'. It is saved at: \(path). "
@@ -22,7 +18,7 @@ struct ClipAttachmentTests {
             + "what to do with it if their intent is genuinely unclear.]\n\nsummarize this"
         let parsed = AttachmentMarkers.parse(text: text, rawContent: nil)
         #expect(parsed.text == "summarize this")
-        #expect(parsed.attachments.count == 1)
+        try #require(parsed.attachments.count == 1)
         let clip = parsed.attachments[0]
         #expect(clip.kind == .audio)
         #expect(clip.serverPath == path)
@@ -84,6 +80,29 @@ struct ClipAttachmentTests {
         #expect(parsed.attachments.map(\.kind) == [.video])
     }
 
+    @Test func onlyImagesOutsideUnhintedFrameGroupsBecomeChips() {
+        let raw: JSONValue = [
+            ["type": "image_url", "image_url": ["url": "before"]],
+            ["type": "text", "text": "[Video frames from /h/v.mp4 | 1 fps]"],
+            ["type": "image_url", "image_url": ["url": "frame"]],
+            ["type": "text", "text": "after the frames"],
+            ["type": "image_url", "image_url": ["url": "after"]],
+        ]
+        let parsed = AttachmentMarkers.parse(text: "", rawContent: raw)
+        #expect(parsed.text == "after the frames")
+        #expect(parsed.attachments.map(\.kind) == [.image, .image])
+    }
+
+    @Test func audioHintDoesNotHideAnUnreferencedImage() {
+        let raw: JSONValue = [
+            ["type": "text", "text": "[Audio attached at: /h/a.wav]"],
+            ["type": "image_url", "image_url": ["url": "photo"]],
+        ]
+        let parsed = AttachmentMarkers.parse(text: "", rawContent: raw)
+        #expect(parsed.attachments.map(\.kind) == [.audio, .image])
+        #expect(parsed.attachments.map(\.id) == ["hydrated-0", "hydrated-1"])
+    }
+
     @Test func storedCopyKeepsTheNameInItsOwnFolder() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipcache-\(UUID().uuidString)")
@@ -104,6 +123,8 @@ struct ClipAttachmentTests {
         let a = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://a:1")
         let b = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://b:1")
         #expect(a.lastPathComponent != b.lastPathComponent)
+        let c = MediaClipCache.downloadURL(forServerPath: "/other/clip.MOV", server: "http://a:1")
+        #expect(a.lastPathComponent != c.lastPathComponent)
         #expect(a.pathExtension == "mov")
         let again = MediaClipCache.downloadURL(forServerPath: "/h/clip.MOV", server: "http://a:1")
         #expect(a.lastPathComponent == again.lastPathComponent)
@@ -113,5 +134,43 @@ struct ClipAttachmentTests {
         #expect(MediaClipCache.safeName("../../etc/x.wav") == "x.wav")
         #expect(MediaClipCache.safeName(".hidden.mp3") == "hidden.mp3")
         #expect(MediaClipCache.safeName("...") == "clip")
+    }
+
+    @MainActor @Test func dismissedRetryCannotDeliverALatePlaybackURL() async {
+        let request = ClipPlaybackRequest()
+        var deliveries = 0
+        await request.start {
+            throw URLError(.timedOut)
+        } completion: { _ in
+            deliveries += 1
+        }.value
+        #expect(deliveries == 1)
+
+        // Simulate dismissal during a loader that ignores cancellation.
+        await request.start {
+            request.cancel()
+            return URL(fileURLWithPath: "/late.mov")
+        } completion: { _ in
+            deliveries += 1
+        }.value
+        #expect(deliveries == 1)
+    }
+
+    @MainActor @Test func abandonedDraftRemovesOnlyItsOwnFolder() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        MediaClipCache.directoryOverride = root
+        defer {
+            MediaClipCache.directoryOverride = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+        var draft = MediaClipCache.DraftCopy(Data([1]), filename: "memo.m4a")
+        let folder = try #require(draft?.url.deletingLastPathComponent())
+        var sent = MediaClipCache.DraftCopy(Data([2]), filename: "memo.m4a")
+        let sentURL = try #require(sent?.url)
+        sent?.keepForPlayback()
+        sent = nil
+        draft = nil
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(try Data(contentsOf: sentURL) == Data([2]))
     }
 }

@@ -91,10 +91,11 @@ struct AbandonedCreateTests {
     ) async throws -> ChatController {
         let chat = try #require(model.openChat(profile: nil))
         let beginning = Task { await chat.begin(mode) }
-        #expect(await gate.reached.wait(), "the gated RPC never arrived")
-        model.closeChat(chat)
+        try #require(await gate.reached.wait(), "the gated RPC never arrived")
+        let teardown = try #require(model.closeChat(chat))
         gate.open()
         await beginning.value
+        await teardown.value
         return chat
     }
 
@@ -151,8 +152,7 @@ struct AbandonedCreateTests {
         let chat = try await abandon(.resume(session), gate: gate, model: model)
 
         // A resume can alias a runtime a successor also holds (#60) — the
-        // superseded one must leave it alone. Give a stray close time to land.
-        try await Task.sleep(for: .milliseconds(500))
+        // superseded one must leave it alone after both begin and teardown finish.
         #expect(closes(server, "rt-resumed") == 0)
         #expect(chat.runtimeID == nil)
     }

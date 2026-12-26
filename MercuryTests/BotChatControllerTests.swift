@@ -57,6 +57,8 @@ struct BotChatControllerTests {
                     "inflight": running && !writer
                         ? ["user": "hi", "assistant": "Hel", "streaming": true] : .null,
                 ])
+            case "slash.exec":
+                return ["type": "alias", "target": "reset"]
             case "session.compress":
                 return .object(["status": .string("pending")])
             default:
@@ -78,7 +80,7 @@ struct BotChatControllerTests {
             let count = lock.withLock { requests += 1; return requests }
             guard count == 2 else { return }
             reached.signal()
-            _ = released.wait(timeout: .now() + 10)
+            waitForRelease(released)
         }
         func release() { released.signal() }
     }
@@ -148,10 +150,15 @@ struct BotChatControllerTests {
         await chat.begin(.bot(profile: "researcher", expectCanonical: true))
         #expect(chat.runtimeID == "rt-resumed")
 
-        await chat.submit("/new")
+        var forked = false
+        chat.onNewChatRequested = { forked = true }
+        for command in ["/new", "/new\tmore", "/reset\nnow", "/fresh"] {
+            await chat.submit(command)
+        }
 
         let methods = rpcMethods(server)
-        #expect(methods.contains("session.compress"))
+        #expect(!forked)
+        #expect(methods.filter { $0 == "session.compress" }.count == 4)
         #expect(!methods.contains("prompt.submit"))
     }
 
@@ -212,7 +219,7 @@ struct BotChatControllerTests {
         let resuming = Task {
             await reopened.begin(.bot(profile: "researcher", expectCanonical: true))
         }
-        #expect(await history.reached.wait())
+        try #require(await history.reached.wait())
         try #require(await eventually { reopened.runtimeID == "rt-resumed" })
         #expect(reopened !== a)
         #expect(reopened.store.items.isEmpty)
@@ -262,7 +269,15 @@ struct BotChatControllerTests {
         chat.isCanonicalBotChat = true
         await chat.begin(.bot(profile: "researcher", expectCanonical: true))
 
+        try #require(chat.runtimeID == "rt-resumed")
+        try #require(chat.isCanonicalBotChat)
         await chat.rename("Notes")
+        guard case .notice(let refusal) = chat.store.items.last else {
+            Issue.record("Expected a canonical rename refusal")
+            return
+        }
+        #expect(refusal.level == .error)
+        #expect(refusal.text.contains("canonical Bot Chat"))
 
         #expect(!rpcMethods(server).contains("session.title"))
     }

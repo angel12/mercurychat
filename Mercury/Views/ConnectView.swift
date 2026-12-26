@@ -11,8 +11,6 @@ struct ConnectView: View {
     /// Server + token, with the token bound to the server it was entered
     /// for so it can never be sent to a different one (#104).
     @State private var form = ConnectFormState()
-    @State private var username = ""
-    @State private var password = ""
     @State private var connecting = false
     @State private var showHelp = false
     #if os(iOS)
@@ -25,7 +23,8 @@ struct ConnectView: View {
                 header
 
                 if let pending = model.pendingPasswordLogin {
-                    passwordForm(pending)
+                    PasswordForm(pending: pending)
+                        .id(pending.endpoint.key)
                 } else if let oauth = model.pendingOAuthLogin {
                     oauthForm(oauth)
                 } else {
@@ -142,42 +141,6 @@ struct ConnectView: View {
         }
     }
 
-    private func passwordForm(_ pending: AppModel.PendingPasswordLogin) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("This server uses \(pending.providerDisplayName) authentication.")
-                .font(.callout)
-
-            TextField("Username", text: $username)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-                #if !os(macOS)
-                    .textInputAutocapitalization(.never)
-                #endif
-                .onAppear {
-                    if username.isEmpty { username = pending.prefillUsername }
-                }
-
-            SecureField("Password", text: $password)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(signIn)
-
-            HStack {
-                Button("Back") { model.cancelPasswordLogin() }
-                    .buttonStyle(.borderless)
-                Spacer()
-                Button(action: signIn) {
-                    if connecting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Sign In")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(username.isEmpty || password.isEmpty || connecting)
-            }
-        }
-    }
-
     @Environment(\.openURL) private var openURL
 
     private func oauthForm(_ pending: AppModel.PendingOAuthLogin) -> some View {
@@ -192,10 +155,7 @@ struct ConnectView: View {
                     .buttonStyle(.borderless)
                 Spacer()
                 Button {
-                    Task {
-                        await model.signInWithBrowser()
-                        if let url = model.oauthBrowserURL { openURL(url) }
-                    }
+                    model.signInWithBrowser { url in openURL(url) }
                 } label: {
                     Label("Sign In with Browser", systemImage: "safari")
                 }
@@ -273,12 +233,59 @@ struct ConnectView: View {
             await model.connect(input: server, token: token)
         }
     }
+}
+
+private struct PasswordForm: View {
+    @Environment(AppModel.self) private var model
+    let pending: AppModel.PendingPasswordLogin
+    @State private var username: String
+    @State private var password = ""
+    @State private var connecting = false
+
+    init(pending: AppModel.PendingPasswordLogin) {
+        self.pending = pending
+        _username = State(initialValue: pending.prefillUsername)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("This server uses \(pending.providerDisplayName) authentication.")
+                .font(.callout)
+
+            TextField("Username", text: $username)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                #if !os(macOS)
+                    .textInputAutocapitalization(.never)
+                #endif
+
+            SecureField("Password", text: $password)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(signIn)
+
+            HStack {
+                Button("Back") { model.cancelPasswordLogin() }
+                    .buttonStyle(.borderless)
+                Spacer()
+                Button(action: signIn) {
+                    if connecting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Sign In")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(username.isEmpty || password.isEmpty || connecting)
+            }
+        }
+    }
 
     private func signIn() {
         guard !username.isEmpty, !password.isEmpty, !connecting else { return }
+        connecting = true
         Task {
-            connecting = true
             defer { connecting = false }
+            guard model.pendingPasswordLogin == pending else { return }
             await model.signIn(username: username, password: password)
             password = ""
         }

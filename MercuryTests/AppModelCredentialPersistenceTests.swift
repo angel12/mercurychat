@@ -11,10 +11,23 @@ import Testing
 @Suite("AppModel credential persistence", .timeLimit(.minutes(1)))
 @MainActor
 struct AppModelCredentialPersistenceTests {
+    private final class RefreshCount: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func increment() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+    }
+
     @Test func readyPersistsRotatedTokensNotTheStalePair() async throws {
         // A gated server where the stored access token has lapsed: validation
         // 401s, the refresh rotates to a fresh pair, and everything after
         // authenticates only with the fresh access token.
+        let refreshes = RefreshCount()
         let server = try await HermesTestServer.start { request in
             switch (request.method, request.path) {
             case ("GET", "/api/status"):
@@ -26,7 +39,7 @@ struct AppModelCredentialPersistenceTests {
                 return TestHTTPResponse(200, "{}")
             case ("POST", "/auth/native/refresh"):
                 let body = try? JSONDecoder().decode(JSONValue.self, from: request.body)
-                guard body?["refresh_token"]?.stringValue == "stale-rt" else {
+                guard refreshes.increment() == 1, body?["refresh_token"]?.stringValue == "stale-rt" else {
                     // A replayed (already-rotated) refresh token is exactly
                     // the Nous failure mode — reject it like the portal does.
                     return TestHTTPResponse(401)
@@ -47,27 +60,9 @@ struct AppModelCredentialPersistenceTests {
         defer { server.stop() }
 
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
-        // Isolated keychain service — fixtures never touch the real
-        // `com.mercury.tokens` items.
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
-        defer { try? store.deleteToken(for: endpoint) }
-        // persistValidatedServer writes UserDefaults: snapshot and restore
-        // whatever this domain held rather than blindly removing the keys.
-        let priorDefaults = ["lastServer", "savedServers"].map {
-            ($0, UserDefaults.standard.object(forKey: $0))
-        }
-        defer {
-            for (key, value) in priorDefaults {
-                if let value {
-                    UserDefaults.standard.set(value, forKey: key)
-                } else {
-                    UserDefaults.standard.removeObject(forKey: key)
-                }
-            }
-        }
-
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         await model.connect(
             endpoint: endpoint,
             credentials: .password(
@@ -76,36 +71,69 @@ struct AppModelCredentialPersistenceTests {
                     accessToken: "stale-at", refreshToken: "stale-rt", expiresAt: 0)))
 
         let becameReady = await eventually { model.phase == .ready(isReconnect: false) }
-        #expect(becameReady, "connection never reached ready: \(model.phase)")
+        try #require(becameReady, "connection never reached ready: \(model.phase)")
         // The phase is published before the ready-time save runs (it awaits
         // the authenticator's live credentials first), so wait for the save
         // itself: it adds the server to this model's list right after the
-        // Keychain write. (Not `lastServer`: parallel tests share it.)
+        // Keychain write.
         let persisted = await eventually {
             model.savedServers.contains { $0.urlString == endpoint.key }
         }
-        #expect(persisted, "the ready-time save never ran")
+        try #require(persisted, "the ready-time save never ran")
 
-        // The keychain verdict is final now. It must hold the ROTATED pair — persisting the stale one strands next launch on a
-        // refresh token the server has already burned.
-        guard case .password(let saved)? = store.credentials(for: endpoint) else {
+        #expect(fixture.defaults.string(forKey: "lastServer") == endpoint.key)
+        let data = try #require(fixture.defaults.data(forKey: "savedServers"))
+        let servers = try JSONDecoder().decode([AppModel.SavedServer].self, from: data)
+        #expect(servers == model.savedServers)
+
+        // Reuse the exact endpoint while the first fixture is still alive.
+        let other = LoginFixture([endpoint])
+        defer { other.cleanUp() }
+        #expect(other.model.savedServers.isEmpty)
+        #expect(other.defaults.string(forKey: "lastServer") == nil)
+        #expect(other.model.savedCredentials(for: endpoint) == nil)
+
+        // Persisting the stale pair strands next launch on a burned refresh token.
+        guard case .password(let saved)? = model.savedCredentials(for: endpoint) else {
             Issue.record("no password credentials were persisted")
             return
         }
+        #expect(refreshes.value == 1)
         #expect(saved.accessToken == "fresh-at")
         #expect(saved.refreshToken == "fresh-rt")
     }
+}
 
-    /// Poll until the condition holds (socket callbacks land on background
-    /// queues).
-    private func eventually(
-        _ condition: @MainActor () -> Bool, within seconds: TimeInterval = 30
-    ) async -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return condition()
+/// Each suspended test owns its defaults, token service and push state.
+/// Reusing a loopback port cannot expose a different test's credentials.
+@MainActor
+struct LoginFixture {
+    let model: AppModel
+    private let suite: String
+    let defaults: UserDefaults
+    private let store: KeychainTokenStore
+    private let endpoints: [ServerEndpoint]
+
+    init(_ endpoints: [ServerEndpoint], calls: KeychainCalls = .live) {
+        let suite = "com.mercury.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let store = KeychainTokenStore(service: suite, calls: calls)
+        let keychain = InMemoryPushKeychain()
+        let push = PushCoordinator(
+            pairing: PushPairing(
+                store: PushPairingStore(service: suite, calls: keychain.calls, read: keychain.read),
+                bundleID: "com.spencermcguire.mercurychat", environment: .sandbox),
+            system: FakePushSystem(), settingsStore: PushSettingsStore(defaults: defaults))
+        self.suite = suite
+        self.defaults = defaults
+        self.store = store
+        self.endpoints = endpoints
+        model = AppModel(tokenStore: store, push: push, defaults: defaults)
+    }
+
+    func cleanUp() {
+        model.disconnect()
+        for endpoint in endpoints { try? store.deleteToken(for: endpoint) }
+        defaults.removePersistentDomain(forName: suite)
     }
 }

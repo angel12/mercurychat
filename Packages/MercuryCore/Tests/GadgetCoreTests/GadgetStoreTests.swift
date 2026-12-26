@@ -17,6 +17,9 @@ struct GadgetStoreTests {
 
     @Test func corruptDataLoadsEmpty() throws {
         let defaults = try #require(UserDefaults(suiteName: "GadgetStoreTests-\(UUID())"))
+        let gadget = KnownGadget(peripheralID: UUID(), deviceID: "hg-1", name: "Desk")
+        defaults.set(try JSONEncoder().encode([gadget]), forKey: "knownGadgets")
+        #expect(GadgetStore(defaults: defaults).load() == [gadget])
         defaults.set(Data("nope".utf8), forKey: "knownGadgets")
         #expect(GadgetStore(defaults: defaults).load().isEmpty)
     }

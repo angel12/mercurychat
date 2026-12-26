@@ -6,7 +6,6 @@ import SwiftUI
 // pass closures that deliver the answer and report what happened.
 
 struct SudoSheet: View {
-    let request: SudoRequest
     let submit: (String) async -> CredentialSubmitOutcome
     let decline: () async -> CredentialSubmitOutcome
     @Environment(\.dismiss) private var dismiss

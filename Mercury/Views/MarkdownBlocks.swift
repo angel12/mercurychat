@@ -55,8 +55,8 @@ enum MarkdownBlocks {
     static func parse(_ text: String) -> [Block] {
         // isNewline, not "\n": "\r\n" is a single Character in Swift.
         let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .map { $0.replacingOccurrences(of: "\t", with: "    ") }
-        return parse(lines: lines)
+            .map(String.init)
+        return parse(lines: lines, depth: 0)
     }
 
     /// Inline-text cleanup applied before AttributedString parsing: models
@@ -66,8 +66,10 @@ enum MarkdownBlocks {
             of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
     }
 
-    private static func parse(lines: [String]) -> [Block] {
-        var parser = Parser(lines: lines)
+    private static func parse(lines: [String], depth: Int) -> [Block] {
+        // Bound both the parser stack and the nested SwiftUI view tree.
+        guard depth < 16 else { return [.prose(lines.joined(separator: "\n"))] }
+        var parser = Parser(lines: lines, depth: depth)
         return parser.run()
     }
 
@@ -75,15 +77,14 @@ enum MarkdownBlocks {
 
     private struct Parser {
         let lines: [String]
+        let depth: Int
         var i = 0
         var blocks: [Block] = []
         var paragraph: [String] = []
 
-        init(lines: [String]) { self.lines = lines }
-
         mutating func run() -> [Block] {
             while i < lines.count {
-                let line = lines[i]
+                let line = expanded(lines[i])
                 if isBlank(line) {
                     flushParagraph()
                     i += 1
@@ -141,7 +142,7 @@ enum MarkdownBlocks {
             while i < lines.count {
                 let line = lines[i]
                 i += 1
-                if fence.closes(line) {
+                if fence.closes(expanded(line)) {
                     break
                 }
                 code.append(String(line.dropFirst(min(indentation(line), fence.indent))))
@@ -209,7 +210,7 @@ enum MarkdownBlocks {
                 let line = lines[i]
                 if let content = quoteContent(line) {
                     inner.append(content)
-                } else if let last = inner.last, !isBlank(last), !isBlank(line), !startsBlock(line) {
+                } else if let last = inner.last, !isBlank(last), !isBlank(line), !startsBlock(expanded(line)) {
                     // Lazy continuation of the quote's paragraph.
                     inner.append(line)
                 } else {
@@ -218,9 +219,9 @@ enum MarkdownBlocks {
                 i += 1
             }
             if let (kind, rest) = callout(inner) {
-                blocks.append(.callout(kind, MarkdownBlocks.parse(lines: rest)))
+                blocks.append(.callout(kind, MarkdownBlocks.parse(lines: rest, depth: depth + 1)))
             } else {
-                blocks.append(.quote(MarkdownBlocks.parse(lines: inner)))
+                blocks.append(.quote(MarkdownBlocks.parse(lines: inner, depth: depth + 1)))
             }
         }
 
@@ -245,20 +246,22 @@ enum MarkdownBlocks {
                 var itemLines = [marker.content]
                 i += 1
                 while i < lines.count {
-                    let line = lines[i]
+                    let line = expanded(lines[i])
                     if isBlank(line) {
                         // Blank lines stay in the item only if indented content follows.
                         var next = i + 1
                         while next < lines.count, isBlank(lines[next]) { next += 1 }
-                        guard next < lines.count, indentation(lines[next]) >= marker.contentIndent
+                        guard next < lines.count, indentation(expanded(lines[next])) >= marker.contentIndent
                         else { break }
-                        itemLines += Array(repeating: "", count: next - i)
+                        for blank in lines[i..<next] {
+                            itemLines.append(removingIndent(marker.contentIndent, from: blank))
+                        }
                         i = next
                         continue
                     }
                     let indent = indentation(line)
                     if indent >= marker.contentIndent {
-                        itemLines.append(String(line.dropFirst(marker.contentIndent)))
+                        itemLines.append(removingIndent(marker.contentIndent, from: lines[i]))
                     } else if let sub = ListMarker(line), sub.indent > marker.indent, !isRule(line) {
                         // A sub-list indented short of the content column (two
                         // spaces under "1." is common model output).
@@ -276,8 +279,8 @@ enum MarkdownBlocks {
                 // A sibling marker (possibly after blank lines) continues the list.
                 var next = i
                 while next < lines.count, isBlank(lines[next]) { next += 1 }
-                guard next < lines.count, !isRule(lines[next]),
-                    let sibling = ListMarker(lines[next]), sibling.continues(first),
+                guard next < lines.count, !isRule(expanded(lines[next])),
+                    let sibling = ListMarker(expanded(lines[next])), sibling.continues(first),
                     sibling.indent < marker.contentIndent
                 else { break }
                 i = next
@@ -295,7 +298,7 @@ enum MarkdownBlocks {
                 checked = state
                 itemLines[0] = String(head.dropFirst(3).drop(while: { $0 == " " }))
             }
-            return MarkdownList.Item(checked: checked, blocks: MarkdownBlocks.parse(lines: itemLines))
+            return MarkdownList.Item(checked: checked, blocks: MarkdownBlocks.parse(lines: itemLines, depth: depth + 1))
         }
 
         // MARK: Line classification
@@ -345,7 +348,7 @@ enum MarkdownBlocks {
             let rest = line.drop(while: { $0 == " " })
             guard rest.first == ">" else { return nil }
             let content = rest.dropFirst()
-            return String(content.first == " " ? content.dropFirst() : content)
+            return removingIndent(1, from: String(content))
         }
 
         private func standaloneImage(_ text: String) -> Block? {
@@ -425,8 +428,7 @@ enum MarkdownBlocks {
             let info = rest.dropFirst(count).trimmingCharacters(in: .whitespaces)
             if first == "`" && info.contains("`") { return nil }
             char = first
-            let word = info.split(separator: " ").first.map(String.init)
-            language = word?.isEmpty == false ? word : nil
+            language = info.split(separator: " ").first.map(String.init)
         }
 
         func closes(_ line: String) -> Bool {
@@ -518,9 +520,39 @@ enum MarkdownBlocks {
 }
 
 private func isBlank(_ line: String) -> Bool {
-    line.allSatisfy { $0 == " " }
+    line.allSatisfy { $0 == " " || $0 == "\t" }
 }
 
 private func indentation(_ line: String) -> Int {
     line.prefix(while: { $0 == " " }).count
+}
+
+private func expanded(_ line: String) -> String {
+    line.replacingOccurrences(of: "\t", with: "    ")
+}
+
+/// Strip only the enclosing container's columns. Tabs in the body may be
+/// significant (e.g. a Makefile recipe), even on whitespace-only lines.
+private func removingIndent(_ columns: Int, from line: String) -> String {
+    var remaining = columns
+    var body = line[...]
+    while remaining > 0, let first = body.first, first == " " || first == "\t" {
+        remaining -= first == "\t" ? 4 : 1
+        body = body.dropFirst()
+    }
+    return String(repeating: " ", count: max(0, -remaining)) + body
+}
+
+/// SwiftUI can reuse a block's position while the response is streaming.
+/// A tap only authorizes the exact URL displayed at that moment.
+struct MarkdownImageConsent {
+    private var approved: URL?
+
+    mutating func approve(_ url: URL) {
+        approved = url
+    }
+
+    func loadURL(for url: URL) -> URL? {
+        approved == url ? url : nil
+    }
 }

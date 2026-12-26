@@ -2,6 +2,7 @@ import MercuryKit
 import Testing
 
 
+/// Controller ordering with injected submissions and events. R33 covers socket serialization.
 @Suite(.timeLimit(.minutes(1)))
 @MainActor
 struct R28ACKOrderingTests {

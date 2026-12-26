@@ -1,6 +1,7 @@
 import ChatCore
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 
 // NOTE: no `import Mercury` — the app has no module; this test bundle
 // compiles Mercury/ComposerAttachments.swift directly (project.yml).
@@ -12,6 +13,43 @@ private func staged(_ name: String = "a.png") -> PendingAttachment {
 @MainActor
 @Suite("Composer attachment staging")
 struct ComposerAttachmentsTests {
+    @Test func boundedReadHandlesShortReadsAndProbesOnlyOneExtraByte() {
+        var requested: [Int] = []
+        var chunks = [Data([1, 2]), Data([3]), Data([4])]
+        let overflow = ComposerAttachments.readBounded(maxBytes: 3) { count in
+            requested.append(count)
+            return chunks.removeFirst()
+        }
+        #expect(overflow == .failure(.tooLarge))
+        #expect(requested == [4, 2, 1])
+
+        var exact: Data? = Data([1, 2, 3])
+        let fit = ComposerAttachments.readBounded(maxBytes: 3) { _ in
+            defer { exact = nil }
+            return exact
+        }
+        #expect(fit == .success(Data([1, 2, 3])))
+    }
+
+    @Test(arguments: [UTType.fileURL, UTType.image])
+    func failedProviderReportsErrorAndReleasesSlot(type: UTType) async throws {
+        let composer = ComposerAttachments()
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: type.identifier, visibility: .all) {
+            completion in
+            completion(nil, CocoaError(.fileReadUnknown))
+            return nil
+        }
+        composer.loadProviders([provider])
+        let deadline = ContinuousClock.now + .seconds(3)
+        while composer.isBusyPreparing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(composer.availableSlots == ComposerAttachments.maxAttachments)
+        #expect(composer.error != nil)
+        #expect(composer.items.isEmpty)
+    }
+
     // MARK: Send gate / budget
 
     @Test func inFlightPreparationsShrinkTheAvailableBudget() {
@@ -148,13 +186,16 @@ struct ComposerAttachmentsTests {
     @Test func readRefusesFilesOverTheSourceCapWithoutReadingThem() throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("composer-cap-\(UUID().uuidString).bin")
-        try Data(repeating: 0x7f, count: 4096).write(to: url)
+        let bytes = Data(repeating: 0x7f, count: 4096)
+        try bytes.write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
 
         // The stat happens inside the security scope, alongside the read.
         #expect(ComposerAttachments.readSecurityScoped(url, maxBytes: 1024) == .failure(.tooLarge))
         switch ComposerAttachments.readSecurityScoped(url, maxBytes: 8192) {
-        case .success(let data): #expect(data.count == 4096)
+        case .success(let data):
+            #expect(data.count == 4096)
+            #expect(data == bytes)
         case .failure(let failure): Issue.record("expected bytes, got \(failure)")
         }
     }
@@ -219,7 +260,7 @@ struct ComposerAttachmentsTests {
         attachments.beginBatch()
         attachments.reserveSlots(1)
         await attachments.addReserved(contentsOf: url)
-        #expect(attachments.items.count == 1)
+        try #require(attachments.items.count == 1)
         let item = try #require(attachments.items.first)
         #expect(item.kind == .audio)
         #expect(item.data == Data("clip".utf8))
@@ -227,21 +268,31 @@ struct ComposerAttachmentsTests {
         let copy = try #require(item.localURL)
         #expect(copy.path.hasPrefix(root.path))
         #expect(try Data(contentsOf: copy) == Data("clip".utf8))
+
+        attachments.reserveSlots(1)
+        await attachments.addReserved(contentsOf: url)
+        let outgoing = try #require(attachments.items.last?.localURL)
+        attachments.items.removeAll { $0.id == item.id }
+        #expect(!FileManager.default.fileExists(atPath: copy.deletingLastPathComponent().path))
+        attachments.clear()
+        #expect(try Data(contentsOf: outgoing) == Data("clip".utf8))
+        #expect(try Data(contentsOf: url) == Data("clip".utf8))
     }
 
-    @MainActor @Test func nonImageFileStagesRawBytesWithoutImagePreparer() async {
+    @MainActor @Test func nonImageFileStagesRawBytesWithoutImagePreparer() async throws {
         let attachments = ComposerAttachments()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("notes-\(UUID().uuidString).txt")
-        try? Data("hello".utf8).write(to: url)
+        try Data("hello".utf8).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
         attachments.beginBatch()
         attachments.reserveSlots(1)
         await attachments.addReserved(contentsOf: url)
-        #expect(attachments.items.count == 1)
-        #expect(attachments.items[0].kind == .file)
-        #expect(attachments.items[0].data == Data("hello".utf8))
-        #expect(attachments.items[0].thumbnail == nil)
+        try #require(attachments.items.count == 1)
+        let item = attachments.items[0]
+        #expect(item.kind == .file)
+        #expect(item.data == Data("hello".utf8))
+        #expect(item.thumbnail == nil)
         #expect(attachments.error == nil)
     }
 
@@ -249,12 +300,12 @@ struct ComposerAttachmentsTests {
     /// branch — but ImageIO can't decode either, and surfacing "That doesn't
     /// look like an image." was a dead end for a file the user plainly meant
     /// to attach. An undecodable image-typed file falls back to `.file`.
-    @MainActor @Test func undecodableImageTypedFileFallsBackToAFileAttachment() async {
+    @MainActor @Test func undecodableImageTypedFileFallsBackToAFileAttachment() async throws {
         let attachments = ComposerAttachments()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("drawing-\(UUID().uuidString).svg")
         let bytes = Data(#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.utf8)
-        try? bytes.write(to: url)
+        try bytes.write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
         #expect(ComposerAttachments.kind(forFilename: url.lastPathComponent) == .image)
 
@@ -262,23 +313,24 @@ struct ComposerAttachmentsTests {
         attachments.reserveSlots(1)
         await attachments.addReserved(contentsOf: url)
 
-        #expect(attachments.items.count == 1)
-        #expect(attachments.items[0].kind == .file)
-        #expect(attachments.items[0].data == bytes)
-        #expect(attachments.items[0].filename == url.lastPathComponent)
-        #expect(attachments.items[0].thumbnail == nil)
+        try #require(attachments.items.count == 1)
+        let item = attachments.items[0]
+        #expect(item.kind == .file)
+        #expect(item.data == bytes)
+        #expect(item.filename == url.lastPathComponent)
+        #expect(item.thumbnail == nil)
         #expect(attachments.error == nil)
         // The reservation is still released exactly once.
         #expect(attachments.preparing == 0)
         #expect(attachments.availableSlots == ComposerAttachments.maxAttachments - 1)
     }
 
-    @MainActor @Test func oversizedPDFIsRejectedWithPDFError() async {
+    @MainActor @Test func oversizedPDFIsRejectedWithPDFError() async throws {
         let attachments = ComposerAttachments()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("big-\(UUID().uuidString).pdf")
-        // Sparse-ish: 50 MB + 1 of zeros written once; fine for a unit test.
-        try? Data(count: ComposerAttachments.maxPDFBytes + 1).write(to: url)
+        // Only the size gate matters here. No PDF decoding is required.
+        try Data(count: ComposerAttachments.maxPDFBytes + 1).write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
         attachments.beginBatch()
         attachments.reserveSlots(1)

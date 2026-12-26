@@ -4,23 +4,8 @@ import Testing
 
 @testable import MercuryVoiceEngine
 
-/// Audit finding R27 / issue #79 — the lifetime of a spoken prompt notice.
-///
-/// `present()` shows the approval/clarify sheet and then hands the spoken
-/// notice to an unstructured task that pauses the loop and speaks. Both of
-/// those are suspensions, and the reason the notice exists does not survive
-/// them: between the sheet going up and the clip coming out the conversation
-/// can be ended or superseded (issues #38, #77), the prompt can expire, be
-/// answered, be replaced, or be cleared by the post-reconnect prompt read, and
-/// playback can be stopped. The task re-checked none of it, and the
-/// `playFallback(text:)` convenience it called reads the speech generation at
-/// entry — i.e. *after* the pause — so it adopted the bump `end()` had just
-/// made and spoke into a conversation that was over.
-///
-/// Every wait here is a `CallGate` or a task value; nothing sleeps or polls.
-/// The barriers are placed at the three points the notice can be caught at:
-/// inside the engine pause, inside synthesis, and immediately before the clip
-/// plays.
+/// Gates at pause, synthesis and playback let the prompt expire or change
+/// before the announcement plays, without relying on task scheduling.
 ///
 /// Shares a serialized parent with R25 because both drive the real global
 /// meter. Every test awaits its controllers' teardown before yielding ownership.
@@ -357,6 +342,7 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
         let controller = await liveConversation(
             service: service, speech: speech, recorder: recorder)
 
+        let cancellationsBeforePrompt = recorder.cancelCalls
         let beforePlay = CallGate()
         speech.parkBeforePlay(at: beforePlay)
         controller.handle(event: approvalEvent(seq: 11, requestID: "a1"))
@@ -364,7 +350,7 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
         // The loop is parked before a word is spoken — the mic must not stay
         // armed through the sheet.
         await beforePlay.waitUntilEntered()
-        #expect(recorder.cancelCalls == 1)
+        #expect(recorder.cancelCalls == cancellationsBeforePrompt + 1)
 
         await beforePlay.release()
         await controller.awaitPromptAnnouncements()
@@ -414,7 +400,9 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
 
         await controller.awaitPromptAnnouncements()
 
-        #expect(Set(speech.spoken) == [Self.approvalNotice, Self.clarifyNotice])
+        let spoken = speech.spoken
+        #expect(spoken.count == 2)
+        #expect(Set(spoken) == [Self.approvalNotice, Self.clarifyNotice])
         #expect(speech.refused.isEmpty)
 
         await controller.teardown()
@@ -422,6 +410,14 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
 }
 
 // MARK: - Doubles
+
+private extension CallGate {
+    /// The recorder and playback doubles model work that can outlive task
+    /// cancellation. Keep it parked until the test releases it or the signal times out.
+    func arriveIgnoringCancellation(sourceLocation: SourceLocation = #_sourceLocation) async {
+        await Task { await arrive(sourceLocation: sourceLocation) }.value
+    }
+}
 
 /// A recorder whose next `cancel()` can be parked on demand.
 ///
@@ -432,18 +428,14 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
 /// recorder again and must not park behind the same gate.
 final class PausableRecorder: VoiceRecording, @unchecked Sendable {
     private let lock = NSLock()
-    private var _startCalls = 0
     private var _cancelCalls = 0
     private var nextGate: CallGate?
 
-    var startCalls: Int { lock.withLock { _startCalls } }
     var cancelCalls: Int { lock.withLock { _cancelCalls } }
 
     func parkNextCancel(at gate: CallGate) { lock.withLock { nextGate = gate } }
 
-    func start(vad: VADParameters, onAutoStop: @escaping @Sendable () -> Void) async throws {
-        lock.withLock { _startCalls += 1 }
-    }
+    func start(vad: VADParameters, onAutoStop: @escaping @Sendable () -> Void) async throws {}
 
     func stop() async -> RecordedUtterance? { nil }
 
@@ -453,7 +445,7 @@ final class PausableRecorder: VoiceRecording, @unchecked Sendable {
             defer { nextGate = nil }
             return nextGate
         }
-        await gate?.arrive()
+        await gate?.arriveIgnoringCancellation()
     }
 }
 
@@ -485,9 +477,9 @@ final class SequencedSpeech: SpeechPlaying, @unchecked Sendable {
 
     func playFallback(text: String, expectedSequence: Int) async -> Bool {
         guard accept(text, at: expectedSequence) else { return false }
-        await lock.withLock { synthesisGate }?.arrive()
+        await lock.withLock { synthesisGate }?.arriveIgnoringCancellation()
         guard accept(text, at: expectedSequence) else { return false }
-        await lock.withLock { beforePlayGate }?.arrive()
+        await lock.withLock { beforePlayGate }?.arriveIgnoringCancellation()
         lock.withLock { _spoken.append(text) }
         return true
     }
@@ -524,7 +516,7 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
         let speech = HermesSpeechOutput(
             rest: makeUndialedConnection().rest, profile: nil, voiceConfig: nil,
             synthesize: { _ in
-                if phase == "synthesis" { await gate.arrive() }
+                if phase == "synthesis" { await gate.arriveIgnoringCancellation() }
                 return Data([1])
             },
             makeFallbackPlayer: {
@@ -573,7 +565,7 @@ final class AnnouncementPlayer: FallbackClipPlaying, @unchecked Sendable {
     var isPlaying: Bool { false }
     func stop() { lock.withLock { stopped = true } }
     func play(data: Data) async -> ClipPlayback {
-        await gate?.arrive()
+        await gate?.arriveIgnoringCancellation()
         return lock.withLock {
             if stopped { return .neverStarted }
             ledger.start()
@@ -594,7 +586,7 @@ extension SharedMeterTests.R27PromptAnnouncementTests {
         let speech = HermesSpeechOutput(
             rest: makeUndialedConnection().rest, profile: nil, voiceConfig: nil,
             synthesize: { text in
-                if text == clarifyNotice, phase == "synthesis" { await oldGate.arrive() }
+                if text == clarifyNotice, phase == "synthesis" { await oldGate.arriveIgnoringCancellation() }
                 return Data(text.utf8)
             },
             makeFallbackPlayer: {
@@ -643,9 +635,9 @@ final class RoutedAnnouncementPlayer: FallbackClipPlaying, @unchecked Sendable {
     func stop() { lock.withLock { stopped = true } }
     func play(data: Data) async -> ClipPlayback {
         if String(decoding: data, as: UTF8.self) == "Unrelated reply" {
-            await newerGate.arrive()
+            await newerGate.arriveIgnoringCancellation()
         } else {
-            await oldGate?.arrive()
+            await oldGate?.arriveIgnoringCancellation()
         }
         return lock.withLock {
             if stopped { return .neverStarted }

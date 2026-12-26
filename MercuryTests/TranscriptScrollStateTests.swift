@@ -1,9 +1,6 @@
 import Foundation
 import Testing
 
-// NOTE: no `import Mercury` — the app has no module; this test bundle
-// compiles Mercury/Views/TranscriptScrollState.swift directly (project.yml).
-
 /// Pin bookkeeping, especially on the path WITHOUT a scroll-geometry source
 /// (#105): iOS 17 / macOS 14 have no `onScrollGeometryChange`, so
 /// `bottomDistance` is never written and must not be read as "at the bottom".

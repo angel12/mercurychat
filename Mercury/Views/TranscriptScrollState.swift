@@ -19,10 +19,7 @@ final class TranscriptScrollState {
     /// threshold re-pins anyone the auto-scroll just yanked down, which made
     /// the pin impossible to escape mid-stream.
     @ObservationIgnored static let unpinDistance: CGFloat = 80
-    /// "At the bottom" must clear the transcript content's 12pt bottom
-    /// padding: the scroll anchor sits INSIDE the padded LazyVStack, so a
-    /// perfect `scrollTo("bottom", anchor: .bottom)` landing reads ~12pt of
-    /// remaining distance, never 0.
+    /// Allow for bottom padding when the scroll anchor is visible.
     @ObservationIgnored static let repinDistance: CGFloat = 16
 
     private(set) var isPinnedToBottom = true
