@@ -1,6 +1,7 @@
 import Foundation
 import MercuryKit
 import MercuryVoiceEngine
+import Testing
 
 
 // Controllable stand-ins for the `ConversationController` seams (issue #75).
@@ -60,9 +61,7 @@ final class ScriptedSessionService: SessionServicing, @unchecked Sendable {
     /// test reads what else is true at the moment the close goes out.
     var onClose: (@Sendable (String) async -> Void)?
 
-    /// A prompt response the controller sent, in the shape it reached the
-    /// wire. `request.answer` is recorded as its full params object so a test
-    /// pins exactly what the gateway receives (`{id, result}`, nothing else).
+    /// Service calls. The fake constructs its own envelope. R33 checks the actual socket payload.
     enum PromptResponse: Equatable {
         case approvalRespond(sessionID: String, choice: String)
         case clarifyRespond(requestID: String, answer: String)
@@ -98,15 +97,13 @@ final class ScriptedSessionService: SessionServicing, @unchecked Sendable {
     func enqueueActivationFailure(_ error: any Error = HermesError.notConnected) {
         lock.withLock { activations.append(.failure(error)) }
     }
-    /// Script the next `request.answer` reply; unscripted replies 
-    /// `.accepted`.
+    /// Unscripted `request.answer` replies default to `.accepted`.
     func enqueueAnswerReply(_ reply: PromptResponseStatus) {
         lock.withLock { answerReplies.append(.success(reply)) }
     }
     func enqueueAnswerFailure(_ error: any Error = HermesError.notConnected) {
         lock.withLock { answerReplies.append(.failure(error)) }
     }
-    func setEpoch(_ epoch: String?) { lock.withLock { _epoch = epoch } }
     /// Whether the scripted socket speaks the session-authority wire.
     /// Defaults to the legacy wire.
     func setAuthority(_ authority: Bool) { lock.withLock { _authority = authority } }
@@ -132,7 +129,6 @@ final class ScriptedSessionService: SessionServicing, @unchecked Sendable {
     /// `requestID`) and the generation the kit echoes (Task 2A).
     var respondedApprovals: [ApprovalRequest] { lock.withLock { _respondedApprovals } }
     var respondedClarifies: [ClarifyRequest] { lock.withLock { _respondedClarifies } }
-    /// Every `ttsLease` call, in call order (issue #125, Task 9).
     var sttLeaseCalls: [(lease: String, active: Bool, profile: String?)] {
         lock.withLock { _sttLeaseCalls }
     }
@@ -344,7 +340,6 @@ final class ConversationRecorder {
         let service: ScriptedSessionService
         let recorder: SilentRecorder
         let bargeMonitor: SilentBargeMonitor
-        let speech: RecordingSpeech
         let profile: String?
     }
 
@@ -374,7 +369,7 @@ final class ConversationRecorder {
         launches.append(
             Launch(
                 controller: controller, service: service, recorder: recorder,
-                bargeMonitor: bargeMonitor, speech: speech, profile: profile))
+                bargeMonitor: bargeMonitor, profile: profile))
         return controller
     }
 }
@@ -403,10 +398,7 @@ func makeController(
 }
 
 enum Fixtures {
-    /// The envelope `_live_session_payload` always writes, shared by
-    /// `session.resume` and `session.activate`. Pending prompt keys 
-    /// added only when there is one, which is the backend's own encoding of
-    /// "nothing pending" — there is no null form to represent.
+    /// Resume and activation omit absent prompt keys instead of sending null.
     static func livePayload(
         runtimeID: String,
         sessionKey: String,
@@ -439,7 +431,6 @@ enum Fixtures {
     static func resumeResult(
         runtimeID: String,
         storedID: String,
-        startedAt: Double = 1_700_000_000,
         pendingApproval: JSONValue? = nil,
         pendingClarify: JSONValue? = nil,
         openRequests: [JSONValue]? = nil,
@@ -448,7 +439,6 @@ enum Fixtures {
         livePayload(
             runtimeID: runtimeID,
             sessionKey: storedID,
-            startedAt: startedAt,
             running: running,
             pendingApproval: pendingApproval,
             pendingClarify: pendingClarify,
@@ -525,10 +515,8 @@ enum Fixtures {
             payload: .object(["request_id": .string(requestID)]))
     }
 
-    /// A contract-7 server→client `approval` request in the shape both the
-    /// live `srq-` frame and an `open_requests` entry sh
-    /// (`ServerRequest.snapshot()`): `{id, method, params}`, with the
-    /// session id and the gateway's `request_id` inside `params`.
+    /// Live `srq-` frames and `open_requests` snapshots both put the
+    /// session ID and the gateway's `request_id` inside `params`.
     static func approvalServerRequest(
         id: String, sessionID: String, command: String, requestID: String? = nil
     ) -> JSONValue {

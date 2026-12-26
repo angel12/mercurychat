@@ -43,11 +43,11 @@ struct VoicePromptNotifierTests {
         return DeliveredNotification(id: id, push: PushPayload(userInfo: ["mercury": block]))
     }
 
-    @Test func postsFixedTextWhenInactive() async {
+    @Test func postsFixedTextWhenInactive() async throws {
         let center = FakeVoiceNotificationCenter()
         let notifier = VoicePromptNotifier(center: center, isAppActive: { false }, sleep: { _ in })
         notifier.promptChanged(approval, title: "Plan", storedSessionID: "s1")
-        #expect(await eventually { center.added.count == 1 })
+        try #require(await eventually { center.added.count == 1 })
         let posted = center.added[0]
         #expect(posted.id == "voice-prompt.approval-1")
         #expect(posted.title == "Plan")
@@ -56,11 +56,11 @@ struct VoicePromptNotifierTests {
         #expect(posted.promptKey == "approval-1")
     }
 
-    @Test func credentialHasNoActions() async {
+    @Test func credentialHasNoActions() async throws {
         let center = FakeVoiceNotificationCenter()
         let notifier = VoicePromptNotifier(center: center, isAppActive: { false }, sleep: { _ in })
         notifier.promptChanged(sudo, title: "Plan", storedSessionID: nil)
-        #expect(await eventually { center.added.count == 1 })
+        try #require(await eventually { center.added.count == 1 })
         #expect(center.added[0].categoryID == nil)
         #expect(center.added[0].body == "Hermes needs your sudo password.")
     }
@@ -156,39 +156,60 @@ struct VoicePromptNotifierTests {
 
     @Test func settlingInsideAddWindowLeavesNothingBehind() async {
         let center = FakeVoiceNotificationCenter()
-        let release = VoiceNotifierActiveFlag(false)
-        center.addGate = { while !release.value { try? await Task.sleep(for: .milliseconds(5)) } }
+        let gate = CallHooksGate()
+        center.addGate = { await gate.wait() }
+        defer { gate.open() }
         let notifier = VoicePromptNotifier(center: center, isAppActive: { false }, sleep: { _ in })
         notifier.promptChanged(sudo, title: "Plan", storedSessionID: nil)
         #expect(await eventually { center.added.count == 1 })
         notifier.promptChanged(nil, title: "Plan", storedSessionID: nil)
         try? await Task.sleep(for: .milliseconds(30))
         #expect(center.removed.isEmpty)  // remove waits for the add
-        release.value = true
+        gate.open()
         #expect(await eventually { center.removed == ["voice-prompt.credential-s1"] })
         #expect(center.deliveredNotes.isEmpty)
     }
 
+    @Test func backgroundRepostWaitsForAnEarlierWithdrawal() async throws {
+        let center = FakeVoiceNotificationCenter()
+        let gate = CallHooksGate()
+        center.addGate = { await gate.wait() }
+        let notifier = VoicePromptNotifier(center: center, isAppActive: { false })
+        notifier.promptChanged(sudo, title: "Plan", storedSessionID: nil)
+        defer { gate.open() }
+        try #require(await eventually { gate.entered })
+        notifier.appBecameActive()
+        notifier.appEnteredBackground()
+        gate.open()
+        try #require(await eventually {
+            center.added.count == 2 && center.removed.count == 1 && !center.deliveredNotes.isEmpty
+        })
+        #expect(center.deliveredNotes.map(\.id) == ["voice-prompt.credential-s1"])
+        notifier.conversationEnded()
+        #expect(await eventually { center.deliveredNotes.isEmpty })
+    }
+
     @Test func foregroundInsideAddWindowLeavesNothingBehind() async {
         let center = FakeVoiceNotificationCenter()
-        let release = VoiceNotifierActiveFlag(false)
-        center.addGate = { while !release.value { try? await Task.sleep(for: .milliseconds(5)) } }
+        let gate = CallHooksGate()
+        center.addGate = { await gate.wait() }
+        defer { gate.open() }
         let notifier = VoicePromptNotifier(center: center, isAppActive: { false }, sleep: { _ in })
         notifier.promptChanged(sudo, title: "Plan", storedSessionID: nil)
         #expect(await eventually { center.added.count == 1 })
         notifier.appBecameActive()
-        release.value = true
+        gate.open()
         #expect(await eventually { center.removed.contains("voice-prompt.credential-s1") })
         #expect(center.deliveredNotes.isEmpty)
     }
 
-    @Test func keyChangeWithdrawsOldAndPostsNew() async {
+    @Test func keyChangeWithdrawsOldAndPostsNew() async throws {
         let center = FakeVoiceNotificationCenter()
         let notifier = VoicePromptNotifier(center: center, isAppActive: { false }, sleep: { _ in })
         notifier.promptChanged(sudo, title: "Plan", storedSessionID: nil)
-        #expect(await eventually { center.added.count == 1 })
+        try #require(await eventually { center.added.count == 1 })
         notifier.promptChanged(approval, title: "Plan", storedSessionID: "s1")
-        #expect(await eventually { center.added.count == 2 && center.removed.contains("voice-prompt.credential-s1") })
+        try #require(await eventually { center.added.count == 2 && center.removed.contains("voice-prompt.credential-s1") })
         #expect(center.added[1].id == "voice-prompt.approval-1")
     }
 

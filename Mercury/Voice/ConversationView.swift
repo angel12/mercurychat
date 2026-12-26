@@ -19,7 +19,7 @@ struct ConversationView: View {
     /// pending at once, and prompts arrive while the dev sheet is open.
     /// Priority: approval > clarify > credential > dev.
     private enum ActiveSheet: Identifiable {
-        case approval(ApprovalRequest)
+        case approval(ApprovalRequest, String)
         case clarify(ClarifyRequest)
         case credential(CredentialPrompt)
         case dev
@@ -27,7 +27,7 @@ struct ConversationView: View {
 
         var id: String {
             switch self {
-            case .approval(let request): return "approval-\(request.sessionID)"
+            case .approval(_, let key): return key
             case .clarify(let request): return "clarify-\(request.requestID)"
             case .credential(let prompt): return "credential-\(prompt.id)"
             case .dev: return "dev"
@@ -39,7 +39,9 @@ struct ConversationView: View {
     private var activeSheet: Binding<ActiveSheet?> {
         Binding(
             get: {
-                if let approval = controller.approval { return .approval(approval) }
+                if let approval = controller.approval, let key = controller.frontPrompt?.key {
+                    return .approval(approval, key)
+                }
                 if let clarify = controller.clarify { return .clarify(clarify) }
                 if let credential = controller.currentCredentialPrompt {
                     return .credential(credential)
@@ -103,8 +105,8 @@ struct ConversationView: View {
         .background(backgroundGradient.ignoresSafeArea())
         .sheet(item: activeSheet) { sheet in
             switch sheet {
-            case .approval(let request):
-                ApprovalSheet(request: request, controller: controller)
+            case .approval(let request, let key):
+                ApprovalSheet(request: request, displayedKey: key, controller: controller)
                     .interactiveDismissDisabled()
             case .clarify(let request):
                 VoiceClarifySheet(request: request, controller: controller)
@@ -114,7 +116,6 @@ struct ConversationView: View {
             case .credential(.sudo(let request)):
                 let id = CredentialPrompt.sudo(request).id
                 SudoSheet(
-                    request: request,
                     submit: { await controller.answerCredential(id: id, $0) },
                     decline: { await controller.declineCredential(id: id) }
                 )
@@ -316,9 +317,7 @@ struct ConversationView: View {
     private var canListen: Bool {
         controller.voiceState.status == .idle
             && !controller.voiceState.muted
-            && controller.approval == nil
-            && controller.clarify == nil
-            && controller.currentCredentialPrompt == nil
+            && !controller.needsInput
     }
 
     private func contextTint(percent: Int) -> some ShapeStyle {
@@ -344,12 +343,14 @@ struct ConversationView: View {
 
     private var backgroundGradient: some View {
         LinearGradient(
-            colors: [statusColor.opacity(0.15), Color.clear],
+            colors: [controller.voiceState.status.tint.opacity(0.15), Color.clear],
             startPoint: .top, endPoint: .center)
     }
+}
 
-    private var statusColor: Color {
-        switch controller.voiceState.status {
+private extension ConversationStatus {
+    var tint: Color {
+        switch self {
         case .idle: return .gray
         case .listening: return .green
         case .transcribing: return .yellow
@@ -370,13 +371,7 @@ struct StatusOrb: View {
 
     private var color: Color {
         if muted { return .red }
-        switch status {
-        case .idle: return .gray
-        case .listening: return .green
-        case .transcribing: return .yellow
-        case .thinking: return .purple
-        case .speaking: return .blue
-        }
+        return status.tint
     }
 
     private var symbol: String {
@@ -440,11 +435,8 @@ struct ControlButton: View {
 
 struct ApprovalSheet: View {
     let request: ApprovalRequest
+    let displayedKey: String
     let controller: ConversationController
-
-    private func choiceLabel(_ choice: String) -> String {
-        ApprovalChoiceCopy.label(for: choice, kind: request.kind)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -460,9 +452,9 @@ struct ApprovalSheet: View {
             VStack(spacing: 8) {
                 ForEach(request.choices, id: \.self) { choice in
                     Button {
-                        controller.respondApproval(choice: choice)
+                        controller.respondApproval(choice: choice, displayedKey: displayedKey)
                     } label: {
-                        Text(choiceLabel(choice)).frame(maxWidth: .infinity)
+                        Text(ApprovalChoiceCopy.label(for: choice, kind: request.kind)).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(choice == "deny" ? .red : .accentColor)
@@ -506,11 +498,7 @@ struct PromptSendStatus: View {
 struct VoiceClarifySheet: View {
     let request: ClarifyRequest
     let controller: ConversationController
-    @State private var freeText = ""
-    @State private var selected: Set<String> = []
-    /// nil for a single-question request; `VoiceClarifySheet` never constructs
-    /// one in that case, and `submit` reaches straight for `respondClarify
-    /// (answer:)` instead of paging.
+    @State private var draft = ClarifyDraft()
     @State private var batch: ClarifyBatch?
 
     init(request: ClarifyRequest, controller: ConversationController) {
@@ -545,59 +533,12 @@ struct VoiceClarifySheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Hermes asks", systemImage: "questionmark.bubble")
                 .font(.title2.bold())
-            if let batch, !batch.isSingleQuestion {
-                Text("Question \(batch.questionNumber) of \(batch.totalQuestions)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Text(question)
-
-            if choices.isEmpty {
-                TextField("Your answer", text: $freeText)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { submit(freeText) }
-                Button("Send") { submit(freeText) }
+            if let batch, batch.current == nil {
+                Text("All questions answered")
+                Button("Send answers") { controller.respondClarify(answers: batch.answers) }
                     .buttonStyle(.borderedProminent)
-            } else if multiSelect {
-                ForEach(choices, id: \.self) { choice in
-                    Toggle(
-                        choice,
-                        isOn: Binding(
-                            get: { selected.contains(choice) },
-                            set: { on in
-                                if on { selected.insert(choice) } else { selected.remove(choice) }
-                            }))
-                }
-                Button("Send") { submit(picks: choices.filter(selected.contains)) }
-                .buttonStyle(.borderedProminent)
-                .disabled(selected.isEmpty)
             } else {
-                ForEach(choices, id: \.self) { choice in
-                    Button {
-                        submit(choice)
-                    } label: {
-                        Text(choice).frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-
-            if let batch, !batch.isSingleQuestion {
-                HStack {
-                    Button("Skip") { submit("") }
-                        .buttonStyle(.borderless)
-                    Spacer()
-                    Button("Skip all") { controller.respondClarify(answers: [:]) }
-                        .buttonStyle(.borderless)
-                }
-            } else if batch != nil {
-                // A one-question batch: Skip answers it "" (skipped), the
-                // same as skipping a page; no cancel-all.
-                Button("Skip") { submit("") }
-                    .buttonStyle(.borderless)
-            } else {
-                Button("Skip") { controller.respondClarify(answer: "") }
-                    .buttonStyle(.borderless)
+                questionControls.id(batch?.current?.qid)
             }
             PromptSendStatus(controller: controller)
         }
@@ -612,9 +553,9 @@ struct VoiceClarifySheet: View {
         // refreshes if the parent re-renders, and the parent's body reads
         // `controller.clarify` only inside the sheet binding's closure.
         // Reading it here makes this view observe the locks itself.
-        .onChange(of: liveLockedAnswers) { _, locked in
+        .onChange(of: liveLockedAnswers, initial: true) { _, locked in
             guard let locked, var batch else { return }
-            if let completed = batch.rebase(lockedAnswers: locked) {
+            if let completed = batch.rebase(lockedAnswers: locked, draft: &draft) {
                 controller.respondClarify(answers: completed)
             }
             self.batch = batch
@@ -625,6 +566,61 @@ struct VoiceClarifySheet: View {
         #else
             .presentationDetents([.medium])
         #endif
+    }
+
+    @ViewBuilder
+    private var questionControls: some View {
+        if let batch, !batch.isSingleQuestion {
+            Text("Question \(batch.questionNumber) of \(batch.totalQuestions)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        Text(question)
+
+        if choices.isEmpty {
+            TextField("Your answer", text: $draft.text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { submit(draft.text) }
+            Button("Send") { submit(draft.text) }
+                .buttonStyle(.borderedProminent)
+        } else if multiSelect {
+            ForEach(choices, id: \.self) { choice in
+                Toggle(
+                    choice,
+                    isOn: Binding(
+                        get: { draft.selected.contains(choice) },
+                        set: { on in
+                            if on != draft.selected.contains(choice) {
+                                draft.toggle(choice, multiSelect: true)
+                            }
+                        }))
+            }
+            Button("Send") { submit(picks: choices.filter(draft.selected.contains)) }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.selected.isEmpty)
+        } else {
+            ForEach(choices, id: \.self) { choice in
+                Button {
+                    submit(choice)
+                } label: {
+                    Text(choice).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+
+        if let batch, !batch.isSingleQuestion {
+            HStack {
+                Button("Skip") { submit("") }
+                    .buttonStyle(.borderless)
+                Spacer()
+                Button("Skip all") { controller.respondClarify(answers: [:]) }
+                    .buttonStyle(.borderless)
+            }
+        } else {
+            Button("Skip") { submit("") }
+                .buttonStyle(.borderless)
+        }
     }
 
     /// Records `answer` for the question on screen. Inside a batch this
@@ -642,8 +638,7 @@ struct VoiceClarifySheet: View {
 
     private func apply(_ step: ClarifySubmitStep) {
         if step.clearsInput {
-            freeText = ""
-            selected = []
+            draft = ClarifyDraft()
         }
         switch step {
         case .nextPage(let next): batch = next

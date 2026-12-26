@@ -17,11 +17,39 @@ extension SharedMeterTests {
             let gate = CallHooksGate()
             controller.audioReady = { await gate.wait() }
             let begin = Task { await controller.begin(mode: .create(cwd: nil, title: nil)) }
-            try await Task.sleep(for: .milliseconds(200))
+            #expect(await eventually { gate.entered })
             #expect(voices.launches[0].recorder.startCalls == 0)
             gate.open()
             await begin.value
             #expect(await eventually { voices.launches[0].recorder.startCalls > 0 })
+            await controller.teardown()
+        }
+
+        @Test(arguments: [true, false])
+        func startupMutePreventsEvenTheFirstRecording(beforeBegin: Bool) async {
+            let voices = ConversationRecorder()
+            voices.script = { _, service in
+                service.enqueueCreate(Fixtures.resumeResult(runtimeID: "rt-a", storedID: "stored-a"))
+            }
+            let controller = voices.make(connection: makeUndialedConnection(), profile: nil)
+            var reported: [Bool] = []
+            controller.onMuteChanged = { reported.append($0) }
+            if beforeBegin { controller.setMuted(true) }
+            let gate = CallHooksGate()
+            controller.audioReady = { await gate.wait() }
+            let begin = Task { await controller.begin(mode: .create(cwd: nil, title: nil)) }
+            #expect(await eventually { gate.entered })
+            if !beforeBegin { controller.toggleMute() }
+            #expect(controller.voiceState.muted)
+            gate.open()
+            await begin.value
+
+            #expect(await eventually { controller.voiceState.enabled && !controller.voiceState.paused })
+            #expect(controller.voiceState.muted)
+            #expect(voices.launches[0].recorder.startCalls == 0)
+            #expect(reported == [true])
+            #expect(await controller.applyMute(false) == false)
+            #expect(await eventually { voices.launches[0].recorder.startCalls == 1 && reported == [true, false] })
             await controller.teardown()
         }
 
@@ -37,7 +65,7 @@ extension SharedMeterTests {
             controller.setMuted(true)
             #expect(await eventually { controller.voiceState.muted })
             controller.setMuted(true)
-            try await Task.sleep(for: .milliseconds(100))
+            await controller.muteTask?.value
             #expect(controller.voiceState.muted)
             controller.setMuted(false)
             #expect(await eventually { !controller.voiceState.muted })
@@ -59,13 +87,13 @@ extension SharedMeterTests {
             controller.setMuted(true)
             controller.setMuted(true)
             #expect(await eventually { controller.voiceState.muted })
-            try await Task.sleep(for: .milliseconds(150))
+            await controller.muteTask?.value
             #expect(controller.voiceState.muted)
             #expect(reported == [true])
             controller.setMuted(true)
             controller.setMuted(false)
             #expect(await eventually { !controller.voiceState.muted })
-            try await Task.sleep(for: .milliseconds(150))
+            await controller.muteTask?.value
             #expect(!controller.voiceState.muted)
             await controller.teardown()
         }
@@ -93,15 +121,11 @@ extension SharedMeterTests {
 /// A one-shot gate a test opens by hand.
 @MainActor
 final class CallHooksGate {
+    private(set) var entered = false
     private var opened = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
     func wait() async {
-        if opened { return }
-        await withCheckedContinuation { waiters.append($0) }
+        entered = true
+        #expect(await eventually(within: 10) { self.opened || Task.isCancelled })
     }
-    func open() {
-        opened = true
-        waiters.forEach { $0.resume() }
-        waiters = []
-    }
+    func open() { opened = true }
 }

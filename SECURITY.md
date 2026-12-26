@@ -36,9 +36,12 @@ commit on `main` is supported. Fixes land there; there are no backports.
 
 ## Scope
 
-Mercury Chat is a client. It has no backend of its own, no developer-operated
-service, and no account system — it talks only to the Hermes Agent server the
-user points it at. The trust boundary this policy treats as load-bearing is
+Mercury Chat connects to a user-selected Hermes server. The developer operates
+the optional Mercury Push relay. Other connections can include OAuth endpoints,
+speech providers configured by the server, and image hosts when a user chooses
+to load a remote image. See the [privacy policy](PRIVACY.md) for details.
+
+The trust boundary this policy treats as load-bearing is
 **between the app and the user's device**: credentials the app holds must not
 leak to other apps, other devices, or the network in ways the user did not
 choose.

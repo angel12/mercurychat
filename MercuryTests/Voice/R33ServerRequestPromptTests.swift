@@ -152,6 +152,7 @@ struct R33ServerRequestPromptTests {
         await controller.awaitPromptResponse()
 
         #expect(controller.approval == nil)
+        #expect(controller.notice == ConversationController.expiredAnswerNotice)
         #expect(controller.promptSendError == nil)
         await controller.teardown()
     }
@@ -162,6 +163,7 @@ struct R33ServerRequestPromptTests {
         let controller = try await openedController(service: service)
         controller.handle(event: Fixtures.serverRequestEvent(srqClarify()))
 
+        try #require(controller.clarify != nil)
         controller.respondClarify(answer: "main")
         await controller.awaitPromptResponse()
 
@@ -366,7 +368,8 @@ struct R33ServerRequestPromptTests {
         let controller = try await openedController(
             service: service, speech: speech,
             pendingApproval: Fixtures.approvalPayload(command: "rm -rf /tmp/x", requestID: "a1"))
-        #expect(controller.approval?.serverRequestID == nil)
+        let visible = try #require(controller.approval)
+        #expect(visible.serverRequestID == nil)
 
         controller.handle(event: Fixtures.serverRequestEvent(srqApproval(id: "srq-X")))
         await controller.awaitPromptAnnouncements()
@@ -394,7 +397,8 @@ struct R33ServerRequestPromptTests {
                 Fixtures.approvalRequest(
                     sessionID: Self.runtimeID, seq: 11, command: "rm -rf /tmp/x",
                     requestID: "a1")))
-        #expect(controller.approval?.serverRequestID == nil)
+        let visible = try #require(controller.approval)
+        #expect(visible.serverRequestID == nil)
 
         controller.respondApproval(choice: "session")
         await controller.awaitPromptResponse()
@@ -514,6 +518,67 @@ struct R33ServerRequestPromptTests {
         await controller.teardown()
     }
 
+    /// Exercise MercuryKit serialization, including a rejected first RPC. The
+    /// fixture supplies the inbound prompt directly and never starts audio.
+    @Test func aFailedBatchAnswerRetriesTheSameWirePayload() async throws {
+        final class Answers: @unchecked Sendable {
+            private let lock = NSLock()
+            private var first = true
+            func reply() -> TestRPCReply {
+                lock.withLock {
+                    defer { first = false }
+                    return first ? .error(code: -32000, message: "try again") : .result(["status": "ok"])
+                }
+            }
+        }
+        let answers = Answers()
+        let server = try await HermesTestServer.start(rpcReply: { method, _ in
+            switch method {
+            case "session.resume": return .result(["session_id": "rt1", "stored_session_id": "st1"])
+            case "request.answer": return answers.reply()
+            default: return .result([:])
+            }
+        }) { _ in TestHTTPResponse(200, "{}") }
+        defer { server.stop() }
+        let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
+        let connection = HermesConnection(endpoint: endpoint, token: nil)
+        let controller = ConversationController(connection: connection, profile: nil, speech: RecordingSpeech())
+        await connection.start()
+        do {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while await connection.phase != .ready(isReconnect: false), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(await connection.phase == .ready(isReconnect: false))
+            try await controller.openSession(mode: .resume(storedID: Self.storedID))
+            controller.handle(event: Fixtures.serverRequestEvent(srqClarifyBatch(lockedAnswers: ["q1": "main"])))
+            let request = try #require(controller.clarify)
+            var batch = ClarifyBatch(request)
+            let finalAnswers = batch.recordAndAdvance("prod")
+            let completed = try #require(finalAnswers)
+            let expected = answerParams(id: "srq-b1", ["answers": ["q1": "main", "q2": "prod"]])
+            func sent() -> [JSONValue] {
+                server.rpcRequests.filter { $0.method == "request.answer" }.map(\.params)
+            }
+            controller.respondClarify(answers: completed)
+            await controller.awaitPromptResponse()
+            try #require(sent() == [expected])
+            try #require(controller.promptSendError != nil)
+            try #require(controller.clarify?.serverRequestID == "srq-b1")
+            controller.respondClarify(answers: batch.answers)
+            await controller.awaitPromptResponse()
+            #expect(sent() == [expected, expected])
+            #expect(controller.promptSendError == nil)
+            #expect(controller.clarify == nil)
+        } catch {
+            await controller.teardown()
+            await connection.stop()
+            throw error
+        }
+        await controller.teardown()
+        await connection.stop()
+    }
+
     @Test("pre-locked answers are included in the final submission without being re-asked")
     func lockedAnswersAreIncludedInFinalSubmission() async throws {
         let service = ScriptedSessionService()
@@ -521,10 +586,9 @@ struct R33ServerRequestPromptTests {
         controller.handle(
             event: Fixtures.serverRequestEvent(
                 srqClarifyBatch(lockedAnswers: ["q1": "main"])))
-        try #require(controller.clarify != nil)
-
-        // Only q2 is still open; the final submission must still carry q1.
-        controller.respondClarify(answers: ["q1": "main", "q2": "prod"])
+        let request = try #require(controller.clarify)
+        #expect(ClarifyBatch(request).pending.map(\.qid) == ["q2"])
+        controller.respondClarify(answers: ["q2": "prod"])
         await controller.awaitPromptResponse()
 
         #expect(
@@ -571,6 +635,7 @@ struct R33ServerRequestPromptTests {
         try #require(controller.clarify != nil)
 
         controller.respondClarify(answers: ["q1": "main"])
+        await controller.awaitPromptResponse()
 
         #expect(service.promptResponses.isEmpty)
         #expect(controller.clarify != nil)
@@ -681,6 +746,7 @@ struct R33ServerRequestPromptTests {
                     sessionID: Self.runtimeID, seq: 11, requestID: "q1",
                     question: "Which branch?")))
 
+        try #require(controller.clarify != nil)
         controller.respondClarify(answer: "main")
         await controller.awaitPromptResponse()
 

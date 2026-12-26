@@ -9,44 +9,50 @@ import Testing
 struct AppModelInboxTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
-        private var failList = false
-        func failLists() { lock.withLock { failList = true } }
-        var listFails: Bool { lock.withLock { failList } }
+        private var listError: Int?
+        func failLists(code: Int = -32000) { lock.withLock { listError = code } }
+        var listFailure: Int? { lock.withLock { listError } }
+        private var preview = "hi"
+        func updatePreview() { lock.withLock { preview = "updated" } }
+        var currentPreview: String { lock.withLock { preview } }
         private var failRead = false
         func failMarkRead() { lock.withLock { failRead = true } }
         var readFails: Bool { lock.withLock { failRead } }
     }
 
-    nonisolated static let page: JSONValue = .object([
-        "items": .array([
-            .object([
-                "session_id": "run-1", "job_id": "j1", "job_name": "Digest",
-                "delivered_at": 1_700_000_000, "preview": "hi", "unread": true, "running": false,
+    nonisolated static func page(preview: String) -> JSONValue {
+        .object([
+            "items": .array([
+                .object([
+                    "session_id": "run-1", "job_id": "j1", "job_name": "Digest",
+                    "delivered_at": 1_700_000_000, "preview": .string(preview), "unread": true, "running": false,
+                ]),
+                .object([
+                    "session_id": "run-2", "job_id": "j1", "job_name": "Digest",
+                    "delivered_at": 1_699_000_000, "preview": "old", "unread": false, "running": false,
+                ]),
             ]),
-            .object([
-                "session_id": "run-2", "job_id": "j1", "job_name": "Digest",
-                "delivered_at": 1_699_000_000, "preview": "old", "unread": false, "running": false,
-            ]),
-        ]),
-        "unread_count": 1,
-    ])
+            "unread_count": 1,
+        ])
+    }
 
     private func connected(
-        authority: Bool, script: Script = Script(), inboxMissing: Bool = false,
+        authority: Bool, script: Script = Script(),
         readGate: TestReplyGate? = nil
     ) async throws -> (AppModel, HermesTestServer, () -> Void) {
         let server = try await HermesTestServer.start(
             rpc: { method, _ in
                 switch method {
-                case "inbox.list": return Self.page
+                case "inbox.list": return Self.page(preview: script.currentPreview)
                 case "inbox.read": return .object(["unread": false])
                 case "session.list": return .object(["sessions": .array([])])
                 default: return .object([:])
                 }
             },
             rpcError: { method, _ in
-                if method == "inbox.list" && script.listFails { return (-32000, "offline") }
-                if method == "inbox.list" && inboxMissing { return (-32601, "method not found") }
+                if method == "inbox.list", let code = script.listFailure {
+                    return (code, code == -32601 ? "method not found" : "offline")
+                }
                 if method == "inbox.read" && script.readFails { return (-32601, "method not found") }
                 return nil
             },
@@ -102,34 +108,76 @@ struct AppModelInboxTests {
     }
 
     @Test func legacySocketHasNoInbox() async throws {
-        let (model, _, cleanup) = try await connected(authority: false)
+        let (model, server, cleanup) = try await connected(authority: false)
         defer { cleanup() }
         await model.refreshInbox()
         #expect(model.inbox == nil)
         #expect(!model.inboxAvailable)
+        #expect(!server.rpcRequests.contains { $0.method == "inbox.list" })
     }
 
-    @Test func markingReadUpdatesOptimisticallyAndSendsTheCall() async throws {
-        let (model, server, cleanup) = try await connected(authority: true)
+    @Test(arguments: [-32601, -32000])
+    func refreshHidesOnlyAnUnsupportedInbox(code: Int) async throws {
+        let script = Script()
+        let (model, server, cleanup) = try await connected(authority: true, script: script)
         defer { cleanup() }
+        try #require(await eventually { model.inbox?.items.count == 2 })
+        let original = try #require(model.inbox)
+        let before = server.rpcRequests.count
+        script.failLists(code: code)
+        await model.refreshInbox()
+        #expect(server.rpcRequests.dropFirst(before).contains { $0.method == "inbox.list" })
+        #expect(model.inbox == (code == -32601 ? nil : original))
+        #expect(model.inboxAvailable == (code != -32601))
+    }
+
+    @Test(arguments: [false, true])
+    func markingReadIsOptimisticAndRollsBackOnFailure(rejected: Bool) async throws {
+        let script = Script()
+        if rejected { script.failMarkRead() }
+        let gate = TestReplyGate()
+        let (model, server, cleanup) = try await connected(authority: true, script: script, readGate: gate)
+        defer { gate.open(); cleanup() }
         try #require(await eventually { model.inboxAvailable })
         let item = try #require(model.inbox?.items.first)
-        await model.setInboxRead(item, read: true, generation: model.inboxGeneration)
+        try #require(item.unread)
+        let generation = model.inboxGeneration
+        let write = Task { await model.setInboxRead(item, read: true, generation: generation) }
+        try #require(await gate.reached.wait())
         #expect(model.inbox?.items.first?.unread == false)
         #expect(model.inbox?.unreadCount == 0)
         let call = try #require(server.rpcRequests.last { $0.method == "inbox.read" })
         #expect(call.params["session_id"] == "run-1")
         #expect(call.params["read"] == true)
+        gate.open()
+        await write.value
+        #expect(model.inbox?.items.first?.unread == rejected)
+        #expect(model.inbox?.unreadCount == (rejected ? 1 : 0))
     }
 
-    @Test func aFailedMarkRollsBack() async throws {
+    @Test func twoRejectedTogglesRestoreTheLastConfirmedState() async throws {
         let script = Script()
-        let (model, _, cleanup) = try await connected(authority: true, script: script)
-        defer { cleanup() }
-        try #require(await eventually { model.inboxAvailable })
         script.failMarkRead()
+        let gate = TestReplyGate()
+        let (model, server, cleanup) = try await connected(authority: true, script: script, readGate: gate)
+        defer { gate.open(); gate.open(); cleanup() }
+        try #require(await eventually { model.inboxAvailable })
         let item = try #require(model.inbox?.items.first)
-        await model.setInboxRead(item, read: true, generation: model.inboxGeneration)
+        let generation = model.inboxGeneration
+        let first = Task { await model.setInboxRead(item, read: true, generation: generation) }
+        try #require(await gate.reached.wait())
+        #expect(model.inbox?.unreadCount == 0)
+        let second = Task { await model.setInboxRead(item, read: false, generation: generation) }
+        try #require(await eventually { model.inbox?.unreadCount == 1 })
+        #expect(server.rpcRequests.filter { $0.method == "inbox.read" }.count == 1)
+        gate.open()
+        await first.value
+        try #require(await eventually { server.rpcRequests.filter { $0.method == "inbox.read" }.count == 2 })
+        let calls = server.rpcRequests.filter { $0.method == "inbox.read" }
+        #expect(calls.map { $0.params["read"] } == [true, false])
+        #expect(model.inbox?.items.first?.unread == true)
+        gate.open()
+        await second.value
         #expect(model.inbox?.items.first?.unread == true)
         #expect(model.inbox?.unreadCount == 1)
     }
@@ -137,13 +185,20 @@ struct AppModelInboxTests {
     /// A refresh landing while the write is out must not flip the row back.
     @Test func aRefreshMidWriteKeepsTheOptimisticState() async throws {
         let gate = TestReplyGate()
-        let (model, _, cleanup) = try await connected(authority: true, readGate: gate)
-        defer { cleanup() }
+        let script = Script()
+        let (model, server, cleanup) = try await connected(authority: true, script: script, readGate: gate)
+        defer { gate.open(); cleanup() }
         try #require(await eventually { model.inboxAvailable })
         let item = try #require(model.inbox?.items.first)
         let write = Task { await model.setInboxRead(item, read: true, generation: model.inboxGeneration) }
-        try #require(await eventually { model.inbox?.items.first?.unread == false })
+        try #require(await gate.reached.wait())
+        try #require(model.inbox?.items.first?.unread == false)
+        try #require(item.preview == "hi")
+        let before = server.rpcRequests.count
+        script.updatePreview()
         await model.refreshInbox()  // server still says unread
+        #expect(server.rpcRequests.dropFirst(before).contains { $0.method == "inbox.list" })
+        try #require(model.inbox?.items.first?.preview == "updated")
         #expect(model.inbox?.items.first?.unread == false)
         #expect(model.inbox?.unreadCount == 0)
         gate.open()

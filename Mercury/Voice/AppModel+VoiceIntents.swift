@@ -5,8 +5,6 @@ import MercuryKit
 /// (sub-project 5). Mute goes through the controller, so on iOS it reaches
 /// CallKit by the same `onMuteChanged → syncMute` path as the mute button.
 extension AppModel: VoiceIntentActions {
-    var isVoiceActive: Bool { voiceConversation != nil }
-
     func intentStartVoice(_ request: VoiceStartRequest) async throws {
         guard await waitForConnection(timeout: voiceIntentConnectTimeout) else {
             throw VoiceIntentError.notConnected
@@ -44,7 +42,7 @@ extension AppModel: VoiceIntentActions {
     }
 
     func voiceProfileChoices() -> [VoiceProfileEntity] {
-        profiles.map { VoiceProfileEntity(name: $0.name, displayName: $0.displayName) }
+        profiles.map { VoiceProfileEntity(id: $0.name, displayName: $0.displayName) }
     }
 
     static func voiceTarget(for request: VoiceStartRequest) -> VoiceConversationHost.Target {

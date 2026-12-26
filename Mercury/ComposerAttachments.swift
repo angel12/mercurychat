@@ -24,7 +24,15 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class ComposerAttachments {
-    var items: [PendingAttachment] = []
+    @ObservationIgnored private var draftClips: [URL: MediaClipCache.DraftCopy] = [:]
+    var items: [PendingAttachment] = [] {
+        didSet {
+            // The tray removes chips directly through its binding. Keep a copy
+            // while any chip uses it, even if the tray is reordered.
+            let retained = Set(items.compactMap(\.localURL))
+            draftClips = draftClips.filter { retained.contains($0.key) }
+        }
+    }
     var error: String?
 
     /// In-flight preparations (read + decode/resize/encode), counted on the
@@ -40,20 +48,10 @@ final class ComposerAttachments {
     /// tray count, so the two can't drift.
     static let maxAttachments = 5
 
-    /// Ceiling on bytes pulled off disk before preparation. Anything larger
-    /// can't survive `ImageAttachmentPreparer`'s 20 MB encoded cap anyway, so
-    /// reject it from the file's metadata rather than reading it into memory.
-    ///
-    /// For `.file` sends this is the ONLY limit: unlike `image.attach` (25 MB)
-    /// and `pdf.attach` (50 MB), the gateway's `file.attach` enforces no
-    /// server-side byte cap, so nothing downstream would reject an oversized
-    /// send. 60 MB is ~80 MB of base64 in a single WS frame — inside the
-    /// gateway's raised `ws_max_size`, and about what a phone can hold while
-    /// the frame is built.
+    /// Local memory budget for reading a source file before preparation.
     static let maxSourceFileBytes = 60 * 1024 * 1024
 
-    /// Server cap for `pdf.attach` payloads (error 4018 above 50 MB) —
-    /// enforced from file metadata before the read, like the source cap.
+    /// Apply the stricter local PDF limit before and during the read.
     static let maxPDFBytes = 50 * 1024 * 1024
 
     /// Kind by declared type (filename extension via UTType). Intent-based on
@@ -85,11 +83,12 @@ final class ComposerAttachments {
         max(0, Self.maxAttachments - items.count - preparing)
     }
 
-    /// True while any input path is still turning bytes into an attachment.
-    /// The composer holds Send on this.
     var isBusyPreparing: Bool { preparing > 0 }
 
+    /// Called after the sender snapshots items. The outgoing rows now own
+    /// their playback URLs, even before the async send starts.
     func clear() {
+        for copy in draftClips.values { copy.keepForPlayback() }
         items = []
         error = nil
     }
@@ -194,11 +193,12 @@ final class ComposerAttachments {
                 // Raw bytes go on the wire; a copy in the clip cache lets the
                 // sent row play the clip without holding the bytes.
                 let name = url.lastPathComponent
-                let localURL = await Task.detached {
-                    MediaClipCache.storeLocalCopy(data, filename: name)
+                let copy = await Task.detached {
+                    MediaClipCache.DraftCopy(data, filename: name)
                 }.value
-                append(
-                    PendingAttachment(filename: name, data: data, kind: kind, localURL: localURL))
+                let item = PendingAttachment(
+                    filename: name, data: data, kind: kind, localURL: copy?.url)
+                if append(item), let copy { draftClips[copy.url] = copy }
             }
         case .failure(.tooLarge):
             error =
@@ -226,10 +226,6 @@ final class ComposerAttachments {
     /// DATA paths (paste, screenshot drop) pass nil: bytes with no filename
     /// are only ever offered as images, so undecodable bytes there are a real
     /// failure with no file to fall back to.
-    ///
-    /// The append consumes the caller's reservation the same way the image
-    /// path does — the caller's `defer` releases it, and `append` re-checks
-    /// the cap.
     private func prepareAndAppend(
         data: Data, name: String?, fileFallbackName: String? = nil
     ) async {
@@ -252,11 +248,8 @@ final class ComposerAttachments {
         case unreadable
     }
 
-    /// Pure file read — `nonisolated` so callers off the main actor can use
-    /// it. The size stat runs INSIDE the security scope, alongside the read:
-    /// outside it, `resourceValues` on a sandboxed picker/drop URL throws and
-    /// the 60 MB pre-check silently no-opped, letting the whole file be read
-    /// into memory only for `prepare` to reject it.
+    /// Metadata is an early rejection only. The file may grow or the
+    /// provider may omit its size, so enforce the limit on the stream too.
     nonisolated static func readSecurityScoped(
         _ url: URL, maxBytes: Int
     ) -> Result<Data, FileReadFailure> {
@@ -265,11 +258,38 @@ final class ComposerAttachments {
         if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
             size > maxBytes
         {
-            // Size-exceeded returns without reading a single byte.
             return .failure(.tooLarge)
         }
-        guard let data = try? Data(contentsOf: url) else { return .failure(.unreadable) }
-        return .success(data)
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            return readBounded(maxBytes: maxBytes) { try file.read(upToCount: $0) }
+        } catch {
+            return .failure(.unreadable)
+        }
+    }
+
+    nonisolated static func readBounded(
+        maxBytes: Int, read: (Int) throws -> Data?
+    ) -> Result<Data, FileReadFailure> {
+        var data = Data()
+        do {
+            while true {
+                let remaining = maxBytes - data.count
+                // At the limit, probe one byte to distinguish exact fit from overflow.
+                let count = min(1024 * 1024, remaining) + 1
+                guard let chunk = try read(count), !chunk.isEmpty else { return .success(data) }
+                guard chunk.count <= remaining else { return .failure(.tooLarge) }
+                data.append(chunk)
+            }
+        } catch {
+            return .failure(.unreadable)
+        }
+    }
+
+    private func providerFailed() {
+        error = "Couldn't load the attachment."
+        endPreparation()
     }
 
     /// Shared by drop and `onPasteCommand`: prefer the file URL representation
@@ -291,19 +311,18 @@ final class ComposerAttachments {
         guard !providers.isEmpty else { return }
         beginBatch()
         let granted = reserveSlots(providers.count)
-        guard granted > 0 else { return }
         for provider in providers.prefix(granted) {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     Task { @MainActor in
-                        guard let url else { return self.endPreparation() }
+                        guard let url, url.isFileURL else { return self.providerFailed() }
                         await self.addReserved(contentsOf: url)
                     }
                 }
             } else {
                 _ = provider.loadDataRepresentation(for: .image) { data, _ in
                     Task { @MainActor in
-                        guard let data else { return self.endPreparation() }
+                        guard let data else { return self.providerFailed() }
                         await self.addReserved(data: data, name: nil)
                     }
                 }

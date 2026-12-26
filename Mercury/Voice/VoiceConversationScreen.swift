@@ -7,7 +7,6 @@ struct VoiceConversationScreen: View {
 
     var body: some View {
         if let host = model.voiceConversation {
-            // Memberwise order: onEnd, profileDisplayName, controller.
             ConversationView(
                 onEnd: { model.endVoice() },
                 profileDisplayName: { model.profileDisplayName($0) },

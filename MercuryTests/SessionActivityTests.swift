@@ -105,11 +105,21 @@ struct ChatSessionActivityTests {
     }
 
     @Test func aFailedSendReportsNothing() async throws {
-        let (chat, _, recorder, cleanup) = try await openChat(storedOnCreate: true, failSubmit: true)
+        let (chat, server, recorder, cleanup) = try await openChat(storedOnCreate: true, failSubmit: true)
         defer { cleanup() }
         await chat.begin(.create(cwd: nil, title: Self.title))
+        try #require(recorder.reports.map(\.storedID) == ["stored-1"])
+        try #require(recorder.reports.first?.profile == "coder")
         recorder.reports.removeAll()
         await chat.submit("hello")
+        let submits = server.rpcRequests.filter { $0.method == "prompt.submit" }
+        try #require(submits.count == 1)
+        #expect(submits.first?.params["session_id"] == "rt-1")
+        #expect(submits.first?.params["text"] == "hello")
+        let echoes = chatUserMessages(chat)
+        try #require(echoes.count == 1)
+        #expect(echoes.first?.text == "hello")
+        #expect(echoes.first?.sendState == .failed)
         #expect(recorder.reports.isEmpty)
     }
 }

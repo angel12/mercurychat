@@ -9,6 +9,7 @@
         @State private var settings: [String: String] = [:]
         @State private var wifi: WifiList?
         @State private var error: String?
+        @State private var refreshError: String?
         @State private var notice: String?
         @State private var busy = false
         @State private var newSSID = ""
@@ -28,15 +29,17 @@
                 if busy { Section { HStack { ProgressView(); Text("Waiting for the gadget…") } } }
                 if let notice { Section { Text(notice) } }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
+                if let refreshError { Section { Text(refreshError).foregroundStyle(.red) } }
                 Section {
                     Button("Forget Gadget", role: .destructive) { gadgets.forget(id); dismiss() }
                 } footer: {
                     Text("Also forget it in Settings › Bluetooth, and run `phone forget` on the gadget, to remove the pairing.")
                 }
             }
+            .disabled(busy)
             .navigationTitle(entry?.known.name ?? "Gadget")
             .task { await load() }
-            .refreshable { await load() }
+            .refreshable { if !busy { await load() } }
         }
 
         private func statusSection(_ entry: GadgetManager.Entry) -> some View {
@@ -192,17 +195,18 @@
         /// progress row, and reports where the gadget ended up. `ssid` names a
         /// network just joined, for the `.networkUp` notice.
         private func provision(_ work: @escaping @MainActor () async throws -> (ProvisionOutcome, String?)) {
+            guard !busy else { return }
+            busy = true
             Task {
                 error = nil
                 notice = nil
-                busy = true
                 defer { busy = false }
                 do {
                     let (outcome, ssid) = try await work()
                     switch outcome {
                     case .online: notice = "The gadget is online with Hermes."
                     case .networkUp: notice = ssid.map { "Joined \($0)." } ?? "The gadget is on Wi-Fi."
-                    case .needsHermesApproval(let code): notice = "Approve on the Hermes computer: hermes pairing approve gadget \(code)"
+                    case .needsHermesApproval: notice = "Check Status for the current Hermes approval code."
                     case .failed(let phase, let reason):
                         error = "The gadget didn't reach Hermes (\(String(describing: phase))\(reason.map { ": \($0)" } ?? ""))."
                     }
@@ -241,7 +245,7 @@
             }
             settings = loaded
             await loadWifi()
-            self.error = firstError.map(GadgetText.error)
+            refreshError = firstError.map(GadgetText.error)
         }
 
         private func loadWifi() async { wifi = try? await gadgets.wifiNetworks(on: id) }

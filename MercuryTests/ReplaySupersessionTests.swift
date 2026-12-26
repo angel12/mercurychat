@@ -12,19 +12,17 @@ import Testing
 @Suite("Replay supersession", .timeLimit(.minutes(1)))
 @MainActor
 struct ReplaySupersessionTests {
-    final class ResumeScript: @unchecked Sendable {
-        func respond(method: String) -> JSONValue? {
-            let info: JSONValue = ["desktop_contract": 8]
-            switch method {
-            case "session.create":
-                return ["session_id": "rt-probe", "info": info]
-            case "session.resume":
-                return ["session_id": "rt-1", "stored_session_id": "stored-1", "info": info]
-            case "session.events.since":
-                return ["events": [], "latest_seq": 1, "truncated": false]
-            default:
-                return .object([:])
-            }
+    nonisolated private static func respond(method: String) -> JSONValue? {
+        let info: JSONValue = ["desktop_contract": 8]
+        switch method {
+        case "session.create":
+            return ["session_id": "rt-probe", "info": info]
+        case "session.resume":
+            return ["session_id": "rt-1", "stored_session_id": "stored-1", "info": info]
+        case "session.events.since":
+            return ["events": [], "latest_seq": 1, "truncated": false]
+        default:
+            return .object([:])
         }
     }
 
@@ -34,9 +32,8 @@ struct ReplaySupersessionTests {
 
     @Test func aSupersededReplayDoesNotBufferForever() async throws {
         let replayGate = TestReplyGate()
-        let script = ResumeScript()
         let server = try await HermesTestServer.start(
-            rpc: { method, _ in script.respond(method: method) },
+            rpc: { method, _ in Self.respond(method: method) },
             rpcHold: { method, _ in method == "session.events.since" ? replayGate : nil }
         ) { request in
             switch (request.method, request.path) {

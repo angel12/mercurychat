@@ -60,7 +60,9 @@ final class VoicePromptNotifier {
     }
     private var current: Current?
     private var posted: Set<String> = []
-    private var adds: [String: Task<Void, Never>] = [:]
+    // Serialize add/remove/repost per notification. Removing an old delivery
+    // must finish before a new delivery can reuse its identifier.
+    private var deliveries: [String: Task<Void, Never>] = [:]
     private var sweeps: [String: Task<Void, Never>] = [:]
 
     init(
@@ -135,11 +137,12 @@ final class VoicePromptNotifier {
     private func withdrawID(_ id: String) {
         guard posted.remove(id) != nil else { return }
         sweeps.removeValue(forKey: id)?.cancel()
-        let add = adds.removeValue(forKey: id)
         guard let center else { return }
-        Task {
-            await add?.value
+        let prior = deliveries[id]
+        deliveries[id] = Task { [weak self] in
+            await prior?.value
             center.remove(ids: [id])
+            if !Task.isCancelled { self?.deliveries[id] = nil }
         }
     }
 
@@ -155,8 +158,13 @@ final class VoicePromptNotifier {
         let session = current.storedSessionID
         let delay = sweepDelay
         let sleep = self.sleep
-        let add = Task { await center.add(request) }
-        adds[id] = add
+        let prior = deliveries[id]
+        prior?.cancel()  // superseded withdrawal must not clear the new task
+        let add = Task {
+            await prior?.value
+            await center.add(request)
+        }
+        deliveries[id] = add
         sweeps[id]?.cancel()
         guard prompt.kind == .approval else { return }
         sweeps[id] = Task { [weak self] in

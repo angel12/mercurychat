@@ -1,5 +1,6 @@
 import Foundation
 import GadgetCore
+import Testing
 
 @MainActor
 final class FakeLink: GadgetLinking {
@@ -16,6 +17,8 @@ final class FakeLink: GadgetLinking {
     var relayOpenError: ConsoleError?
     private(set) var relayPSMs: [UInt16] = []
     var sendGate: CallGate?
+    var onSend: ((String) -> Void)?
+    private(set) var completedSends = 0
     var connectError: ConsoleError?
     /// Replies queued per command line, consumed in order. A line with no
     /// queued reply times out, as an unanswered line would.
@@ -44,7 +47,10 @@ final class FakeLink: GadgetLinking {
 
     func send(_ command: ConsoleCommand) async throws -> ConsoleReply {
         sent.append(command.line)
-        if let sendGate { await sendGate.arrive() }
+        onSend?(command.line)
+        defer { completedSends += 1 }
+        // A Bluetooth operation can finish after the caller has cancelled.
+        if let sendGate { await Task { await sendGate.arrive() }.value }
         guard var queue = replies[command.line], !queue.isEmpty else { throw ConsoleError.timeout }
         let next = queue.removeFirst()
         replies[command.line] = queue
@@ -94,70 +100,4 @@ enum GadgetFixtures {
         if let error { json += #","error":"\#(error)""# }
         return .tagged(tag: "status", body: json + "}")
     }
-}
-
-@MainActor
-final class FakeRelayChannel: RelayChannel {
-    var onBytes: ((Data) -> Void)?
-    var onClosed: (() -> Void)?
-    /// False makes `write` refuse, as a full send buffer would.
-    var accepts = true
-    private(set) var closed = false
-    private(set) var frames: [RelayFrame] = []
-    /// Every write (with its urgent flag) and discard, in order.
-    private(set) var log: [Event] = []
-    private var decoder = RelayFrameDecoder()
-
-    enum Event: Equatable {
-        case write(RelayFrameType, urgent: Bool)
-        case discard
-    }
-
-    func write(_ frame: Data, urgent: Bool) -> Bool {
-        guard accepts, !closed else { return false }
-        let decoded = decoder.feed(frame)
-        frames += decoded
-        log += decoded.map { .write($0.type, urgent: urgent) }
-        return true
-    }
-
-    func discardQueued() { log.append(.discard) }
-
-    func close() { closed = true }
-
-    /// The gadget sends a frame.
-    func deliver(_ type: RelayFrameType, _ payload: Data = Data()) { onBytes?(RelayFrame(type, payload).encoded()!) }
-}
-
-@MainActor
-final class FakeRelaySocket: RelaySocket {
-    var onOpen: (() -> Void)?
-    var onText: ((String) -> Void)?
-    var onBinary: ((Data) -> Void)?
-    var onClose: ((String) -> Void)?
-    private(set) var opened: (url: URL, subprotocol: String)?
-    private(set) var texts: [String] = []
-    private(set) var binaries: [Data] = []
-    private(set) var closed = false
-
-    func open(url: URL, subprotocol: String) { opened = (url, subprotocol) }
-    func send(text: String) { texts.append(text) }
-    func send(binary: Data) { binaries.append(binary) }
-    func close() { closed = true }
-}
-
-@MainActor
-final class FakeOpus: OpusDecoding {
-    var result: [Int16]? = [0]
-    private(set) var packets: [Data] = []
-
-    func decode(_ packet: Data) -> [Int16]? {
-        packets.append(packet)
-        return result
-    }
-}
-
-/// Lets the session's URL-check task run.
-func settle() async {
-    for _ in 0..<10 { await Task.yield() }
 }

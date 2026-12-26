@@ -189,6 +189,8 @@ struct ReplayLosslessTests {
                 return TestHTTPResponse(200, "{}")
             }
         }
+        var cleanupOnFailure: (() -> Void)? = { server.stop() }
+        defer { cleanupOnFailure?() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
         let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let model = AppModel(tokenStore: store)
@@ -197,15 +199,14 @@ struct ReplayLosslessTests {
             server.stop()
             try? store.deleteToken(for: endpoint)
         }
+        cleanupOnFailure = cleanup
         await model.connect(endpoint: endpoint, credentials: nil)
         let ready = await eventually {
             if case .ready = model.phase { return true }
             return false
         }
-        guard ready, let chat = model.openChat(profile: nil) else {
-            cleanup()
-            throw CancellationError()
-        }
+        try #require(ready)
+        let chat = try #require(model.openChat(profile: nil))
         if let knownEpoch {
             chat.handle(
                 event: GatewayEvent(
@@ -223,6 +224,7 @@ struct ReplayLosslessTests {
         try #require(harness.fetchesBeforeDrop == 1)
         harness.deliverTurn("before the drop", from: 7)
         try #require(await eventually { harness.replies() == ["before the drop"] })
+        cleanupOnFailure = nil
         return harness
     }
 
@@ -247,15 +249,7 @@ struct ReplayLosslessTests {
 
     /// Control: a provably complete batch is still replayed, not re-hydrated.
     @Test func aLosslessReplayIsApplied() async throws {
-        let text: JSONValue = ["text": "while away"]
-        let replay = Self.batch(
-            [
-                Self.frame(11, GatewayEvent.Kind.messageStart, [:]),
-                Self.frame(12, GatewayEvent.Kind.messageDelta, text),
-                Self.frame(13, GatewayEvent.Kind.messageComplete, text),
-                Self.frame(14),
-            ], latest: 14)
-        let harness = try await reconnect(replay: replay, knownEpoch: "e1")
+        let harness = try await reconnect(replay: Self.awayTurn(epoch: "e1"), knownEpoch: "e1")
         defer { harness.cleanup() }
 
         #expect(harness.resumes == 2)
@@ -337,20 +331,17 @@ struct ReplayLosslessTests {
         #expect(landed, "a low-seq event after the restart was dropped: \(harness.replies())")
     }
 
-    /// A canonical session authority's turn 11…14, numbered in the session's
-    /// own epoch `S1`; `snapshotRequired` is its "cannot replay" answer.
-    nonisolated private static func canonicalAwayTurn(snapshotRequired: Bool = false) -> JSONValue {
+    /// A canonical session authority's turn 11…14, numbered in its own epoch.
+    nonisolated private static func canonicalAwayTurn() -> JSONValue {
         let text: JSONValue = ["text": "while away"]
         return batch(
-            snapshotRequired
-                ? []
-                : [
-                    frame(11, GatewayEvent.Kind.messageStart, [:], sessionEpoch: "S1"),
-                    frame(12, GatewayEvent.Kind.messageDelta, text, sessionEpoch: "S1"),
-                    frame(13, GatewayEvent.Kind.messageComplete, text, sessionEpoch: "S1"),
-                    frame(14, sessionEpoch: "S1"),
-                ],
-            latest: 14, epoch: "S1", sessionEpoch: "S1", snapshotRequired: snapshotRequired)
+            [
+                frame(11, GatewayEvent.Kind.messageStart, [:], sessionEpoch: "S1"),
+                frame(12, GatewayEvent.Kind.messageDelta, text, sessionEpoch: "S1"),
+                frame(13, GatewayEvent.Kind.messageComplete, text, sessionEpoch: "S1"),
+                frame(14, sessionEpoch: "S1"),
+            ],
+            latest: 14, epoch: "S1", sessionEpoch: "S1", snapshotRequired: false)
     }
 
     /// Hermes v1.0 relaying to the gateway's canonical authority: frames
@@ -378,18 +369,23 @@ struct ReplayLosslessTests {
         #expect(!harness.refetchedHistory, "a canonical replay re-hydrated")
     }
 
-    /// `snapshot_required`: the authority cannot replay the cursor, so the
-    /// chat takes the full resume.
-    @Test func aCanonicalSnapshotRequiredFallsBack() async throws {
+    /// An empty window exactly at the watermark is lossless unless the
+    /// authority explicitly requires a snapshot.
+    @Test(arguments: [false, true])
+    func canonicalReplayAtWatermark(snapshotRequired: Bool) async throws {
         let harness = try await reconnect(
-            replay: Self.canonicalAwayTurn(snapshotRequired: true), knownEpoch: "P1",
-            sessionEpoch: "S1", resumeEpochs: ["S1"])
+            replay: Self.batch(
+                [], latest: 10, epoch: "S1", sessionEpoch: "S1", snapshotRequired: snapshotRequired),
+            knownEpoch: "P1", sessionEpoch: "S1", resumeEpochs: ["S1"])
         defer { harness.cleanup() }
 
-        #expect(harness.resumes == 3, "replay was accepted instead of falling back")
-        #expect(harness.refetchedHistory, "no authoritative re-hydrate")
         let asked = harness.server.rpcRequests.filter { $0.method == "session.events.since" }
+        try #require(asked.count == 1)
+        #expect(asked.first?.params["session_id"] == "rt-1")
         #expect(asked.first?.params["replay_epoch"] == "S1")
+        #expect(asked.first?.params["last_seen"] == 10)
+        #expect(harness.resumes == (snapshotRequired ? 3 : 2))
+        #expect(harness.historyFetches.count == (snapshotRequired ? 2 : 1))
     }
 
     /// Rule 6: once the chat has seen a serve restart's new process epoch in

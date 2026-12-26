@@ -11,25 +11,6 @@ import Testing
 @Suite("AppModel browse scoping", .timeLimit(.minutes(1)))
 @MainActor
 struct AppModelBrowseScopingTests {
-    /// Holds one scripted HTTP answer until the test releases it.
-    final class RequestHold: @unchecked Sendable {
-        let reached = TestLatch()
-        private let released = DispatchSemaphore(value: 0)
-        func release() { released.signal() }
-        func wait() {
-            reached.signal()
-            _ = released.wait(timeout: .now() + 10)
-        }
-    }
-
-    /// A cross-thread on/off switch for a script.
-    final class Flag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var on = false
-        func signal() { lock.withLock { on = true } }
-        var isSet: Bool { lock.withLock { on } }
-    }
-
     /// Lock-guarded scripted state shared with the server's queues.
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
@@ -59,24 +40,6 @@ struct AppModelBrowseScopingTests {
 
     nonisolated static let twoProfiles =
         #"{"profiles": [{"name": "p1", "is_default": true}, {"name": "p2"}]}"#
-
-    /// Snapshots the defaults a validated connect writes, and removes any
-    /// credentials the fixtures saved.
-    private func isolate(_ endpoints: [ServerEndpoint], store: KeychainTokenStore) -> () -> Void {
-        let prior = ["lastServer", "savedServers"].map {
-            ($0, UserDefaults.standard.object(forKey: $0))
-        }
-        return {
-            for endpoint in endpoints { try? store.deleteToken(for: endpoint) }
-            for (key, value) in prior {
-                if let value {
-                    UserDefaults.standard.set(value, forKey: key)
-                } else {
-                    UserDefaults.standard.removeObject(forKey: key)
-                }
-            }
-        }
-    }
 
     private func endpoint(_ server: HermesTestServer) throws -> ServerEndpoint {
         try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
@@ -117,26 +80,25 @@ struct AppModelBrowseScopingTests {
         }
         defer { serverB.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpointA = try endpoint(serverA)
         let endpointB = try endpoint(serverB)
-        let restore = isolate([endpointA, endpointB], store: store)
         defer {
             holdA.release()
             holdB.release()
-            restore()
         }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpointA, endpointB])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpointA)
-        #expect(await holdA.reached.wait(), "A's profile list was never requested")
+        try #require(await holdA.reached.wait(), "A's profile list was never requested")
+        let profilesA = try #require(model.profileLoad)
 
         try await connectAndWaitReady(model, endpointB)
-        #expect(await holdB.reached.wait(), "B's profile list was never requested")
+        try #require(await holdB.reached.wait(), "B's profile list was never requested")
 
         holdA.release()
-        try? await Task.sleep(for: .milliseconds(400))
+        await profilesA.value
         #expect(model.profiles.isEmpty, "A's profiles populated B's picker")
         #expect(model.selectedProfile == nil, "A's default profile was selected on B")
         #expect(model.profilesLoading, "A's late finish cleared B's loading state")
@@ -169,23 +131,20 @@ struct AppModelBrowseScopingTests {
         }
         defer { serverB.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpointA = try endpoint(serverA)
         let endpointB = try endpoint(serverB)
-        let restore = isolate([endpointA, endpointB], store: store)
-        defer {
-            closeGate.open()
-            restore()
-        }
+        defer { closeGate.open() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpointA, endpointB])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpointA)
-        #expect(await closeGate.reached.wait(), "A's contract probe never closed its session")
+        try #require(await closeGate.reached.wait(), "A's contract probe never closed its session")
+        let pumpA = try #require(model.updatePump)
 
         try await connectAndWaitReady(model, endpointB)
         closeGate.open()
-        try? await Task.sleep(for: .milliseconds(400))
+        await pumpA.value
         #expect(model.contractNotice == nil, "A's contract warning appeared on B")
     }
 
@@ -223,17 +182,13 @@ struct AppModelBrowseScopingTests {
         }
         defer { serverB.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpointA = try endpoint(serverA)
         let endpointB = try endpoint(serverB)
-        let restore = isolate([endpointA, endpointB], store: store)
-        defer {
-            configureGate.open()
-            restore()
-        }
+        defer { configureGate.open() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpointA, endpointB])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpointA)
         try #require(await eventually { model.botModeSupported == true })
 
@@ -243,7 +198,7 @@ struct AppModelBrowseScopingTests {
         let creating = Task {
             await model.createBot(name: "Scout", title: "", description: "", openIn: window)
         }
-        #expect(await configureGate.reached.wait(), "createBot never sent \(heldMethod)")
+        try #require(await configureGate.reached.wait(), "createBot never sent \(heldMethod)")
 
         try await connectAndWaitReady(model, endpointB)
         configureGate.open()
@@ -261,7 +216,7 @@ struct AppModelBrowseScopingTests {
     func aRefreshOutlivingADisconnectPublishesNothing(holdTree: Bool) async throws {
         let recentsHold = RequestHold()
         let treeGate = TestReplyGate()
-        let armed = Flag()
+        let armed = TestLatch()
         let server = try await HermesTestServer.start(
             rpc: { method, _ in method == "projects.tree" ? Self.tree(for: "p1") : nil },
             rpcHold: { method, _ in
@@ -278,26 +233,25 @@ struct AppModelBrowseScopingTests {
         }
         defer { server.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpoint = try endpoint(server)
-        let restore = isolate([endpoint], store: store)
         defer {
             recentsHold.release()
             treeGate.open()
-            restore()
         }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpoint)
         try #require(await eventually { !model.browseLoading && model.projectTree != nil })
 
         armed.signal()
         let refreshing = Task { await model.refreshProjects() }
         let inFlight = holdTree ? treeGate.reached : recentsHold.reached
-        #expect(await inFlight.wait(), "the refresh never reached the held request")
+        try #require(await inFlight.wait(), "the refresh never reached the held request")
         model.disconnect()
         recentsHold.release()
+        treeGate.open()
         await refreshing.value
 
         #expect(model.projectTree == nil, "a dead connection's tree was published")
@@ -332,19 +286,17 @@ struct AppModelBrowseScopingTests {
         }
         defer { server.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpoint = try endpoint(server)
-        let restore = isolate([endpoint], store: store)
         let p1Gate = TestReplyGate()
         let p2Gate = TestReplyGate()
         defer {
             p1Gate.open()
             p2Gate.open()
-            restore()
         }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpoint)
         try #require(
             await eventually {
@@ -353,11 +305,11 @@ struct AppModelBrowseScopingTests {
 
         script.hold("p1", on: p1Gate)
         let staleRefresh = Task { await model.refreshProjects() }
-        #expect(await p1Gate.reached.wait(), "the P1 refresh never asked for its tree")
+        try #require(await p1Gate.reached.wait(), "the P1 refresh never asked for its tree")
 
         script.hold("p2", on: p2Gate)
         let switching = Task { await model.selectProfile("p2") }
-        #expect(await p2Gate.reached.wait(), "the P2 refresh never asked for its tree")
+        try #require(await p2Gate.reached.wait(), "the P2 refresh never asked for its tree")
 
         p1Gate.open()
         await staleRefresh.value
@@ -377,7 +329,7 @@ struct AppModelBrowseScopingTests {
     /// not become P2's sidebar.
     @Test func aDegradedRefreshForTheOldProfileCannotPaintTheNewOne() async throws {
         let p1Hold = RequestHold()
-        let armed = Flag()
+        let armed = TestLatch()
         let server = try await HermesTestServer.start(
             rpcError: { method, _ in method == "projects.tree" ? (-32601, "no projects") : nil }
         ) { request in
@@ -392,16 +344,12 @@ struct AppModelBrowseScopingTests {
         }
         defer { server.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpoint = try endpoint(server)
-        let restore = isolate([endpoint], store: store)
-        defer {
-            p1Hold.release()
-            restore()
-        }
+        defer { p1Hold.release() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpoint)
         try #require(
             await eventually {
@@ -410,7 +358,7 @@ struct AppModelBrowseScopingTests {
 
         armed.signal()
         let staleRefresh = Task { await model.refreshProjects() }
-        #expect(await p1Hold.reached.wait(), "the P1 refresh never asked for its flat list")
+        try #require(await p1Hold.reached.wait(), "the P1 refresh never asked for its flat list")
         await model.selectProfile("p2")
         #expect(model.recentSessions.map(\.storedID) == ["s-p2"])
 
@@ -445,20 +393,16 @@ struct AppModelBrowseScopingTests {
         }
         defer { server.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpoint = try endpoint(server)
-        let restore = isolate([endpoint], store: store)
-        defer {
-            profilesHold.release()
-            restore()
-        }
+        defer { profilesHold.release() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         try await connectAndWaitReady(model, endpoint)
-        #expect(await profilesHold.reached.wait(), "the profile list was never requested")
+        try #require(await profilesHold.reached.wait(), "the profile list was never requested")
         // The unscoped first load lands while the list is still out.
-        #expect(await eventually { model.recentSessions.map(\.storedID) == ["s-all"] })
+        try #require(await eventually { model.recentSessions.map(\.storedID) == ["s-all"] })
 
         profilesHold.release()
         #expect(await eventually { model.selectedProfile == "p1" })

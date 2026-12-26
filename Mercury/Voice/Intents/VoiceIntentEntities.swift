@@ -72,13 +72,6 @@ struct VoiceProfileEntity: AppEntity, Equatable {
     let id: String
     let displayName: String
 
-    init(name: String, displayName: String) {
-        self.id = name
-        self.displayName = displayName
-    }
-
-    var name: String { id }
-
     var displayRepresentation: DisplayRepresentation {
         DisplayRepresentation(title: "\(displayName)")
     }
@@ -98,7 +91,7 @@ struct VoiceProfileQuery: EntityQuery {
         -> [VoiceProfileEntity]
     {
         identifiers.map { name in
-            choices.first { $0.id == name } ?? VoiceProfileEntity(name: name, displayName: name)
+            choices.first { $0.id == name } ?? VoiceProfileEntity(id: name, displayName: name)
         }
     }
 }

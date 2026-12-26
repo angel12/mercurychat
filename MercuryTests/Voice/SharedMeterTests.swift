@@ -12,14 +12,6 @@ import Testing
 @Suite("Process-global level meter", .serialized, .timeLimit(.minutes(1)))
 struct SharedMeterTests {
     @MainActor
-    @Suite("Conversation ownership (R25)")
-    struct R25ConversationOwnershipTests {}
-
-    @MainActor
     @Suite("R27 prompt-announcement lifetime")
     struct R27PromptAnnouncementTests {}
-
-    @MainActor
-    @Suite("Nonblocking browse refresh with voice (R26)")
-    struct R26VoiceStartBrowsePumpTests {}
 }

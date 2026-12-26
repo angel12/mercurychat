@@ -48,6 +48,7 @@ struct AuthorityWireVoiceTests {
         receipt: PromptSubmission, fed: FedEvents? = nil
     ) async throws -> ConversationController {
         let service = ScriptedSessionService()
+        service.setAuthority(!receipt.forwarded)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         let controller = makeWireController(service, fed: fed) { _, _, _, _ in receipt }
         try await controller.openSession(mode: .create(cwd: nil, title: nil))
@@ -272,15 +273,8 @@ struct AuthorityWireVoiceTests {
         await controller.teardown()
     }
 
-    @Test func aForeignCancelledCompleteDoesNotEndOurTurn() async throws {
-        try await foreignSettleDoesNotEndOurTurn(outcome: "cancelled")
-    }
-
-    @Test func aForeignSteeredCompleteDoesNotEndOurTurn() async throws {
-        try await foreignSettleDoesNotEndOurTurn(outcome: "steered")
-    }
-
-    private func foreignSettleDoesNotEndOurTurn(outcome: String) async throws {
+    @Test(arguments: ["cancelled", "steered"])
+    func foreignSettleDoesNotEndOurTurn(outcome: String) async throws {
         let fed = FedEvents()
         let controller = try await openedController(
             receipt: PromptSubmission(status: "streaming", admissionID: "a1"), fed: fed)
@@ -396,6 +390,7 @@ struct AuthorityWireVoiceTests {
     @Test(arguments: [true, false])
     func reconnectMidClaimDecidesFromTheSnapshot(started: Bool) async throws {
         let service = ScriptedSessionService()
+        service.setAuthority(true)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         service.enqueueResume(
             Fixtures.livePayload(
@@ -404,7 +399,6 @@ struct AuthorityWireVoiceTests {
                     "stored_session_id": .string("stored"),
                     "pending": .array([Self.row("a1", 1, started ? "started" : "queued")]),
                 ]))
-        service.enqueueBatchFailure()
         let fed = FedEvents()
         let controller = makeWireController(service, fed: fed) { _, _, _, _ in
             PromptSubmission(status: "queued", admissionID: "a1")
@@ -414,8 +408,14 @@ struct AuthorityWireVoiceTests {
         controller.handle(event: queue(Self.row("a1", 1, "queued")))
         controller.handle(event: start())
 
+        controller.handle(event: GatewayEvent(
+            type: GatewayEvent.Kind.sessionInfo, sessionID: "runtime", payload: [:], seq: 10))
+        service.enqueueBatch(Fixtures.replayBatch([], latestSeq: 10))
+        service.enqueueActivation(Fixtures.activateResult(runtimeID: "runtime", sessionKey: "stored"))
         controller.connectionLost()
         await controller.connectionBecameReady(isReconnect: true)
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [10])
+        #expect(service.activatedIDs == ["runtime"])
         #expect(controller.isWaitingForTurn == !started)
         controller.handle(event: delta(started ? "ours" : "theirs"))
         await controller.diagnosticFinishTrackerEvents()
@@ -472,6 +472,7 @@ struct AuthorityWireVoiceTests {
     /// still queued keeps the wait (and the tracker busy) across a reconnect.
     @Test func reconnectKeepsTheWait() async throws {
         let service = ScriptedSessionService()
+        service.setAuthority(true)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         service.enqueueResume(
             Fixtures.livePayload(
@@ -480,7 +481,6 @@ struct AuthorityWireVoiceTests {
                     "stored_session_id": .string("stored"),
                     "pending": .array([Self.row("a1", 1, "queued")]),
                 ]))
-        service.enqueueBatchFailure()
         let fed = FedEvents()
         let controller = makeWireController(service, fed: fed) { _, _, _, _ in
             PromptSubmission(status: "queued", admissionID: "a1")
@@ -489,9 +489,15 @@ struct AuthorityWireVoiceTests {
         await submitQueued(controller)
         controller.handle(event: queue(Self.row("a1", 1, "queued")))
 
+        controller.handle(event: GatewayEvent(
+            type: GatewayEvent.Kind.sessionInfo, sessionID: "runtime", payload: [:], seq: 10))
+        service.enqueueBatch(Fixtures.replayBatch([], latestSeq: 10))
+        service.enqueueActivation(Fixtures.activateResult(runtimeID: "runtime", sessionKey: "stored"))
         controller.connectionLost()
         #expect(controller.isWaitingForTurn)
         await controller.connectionBecameReady(isReconnect: true)
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [10])
+        #expect(service.activatedIDs == ["runtime"])
         #expect(controller.isWaitingForTurn)
 
         // The turn ahead still finishes without reaching the tracker.
@@ -511,23 +517,63 @@ struct AuthorityWireVoiceTests {
 
     /// Our row started while the socket was down: the snapshot no longer
     /// lists it, so the next start is ours.
-    @Test func reconnectReleasesARowThatLeftTheQueue() async throws {
+    @Test(arguments: [true, false])
+    func reconnectReleasesARowThatLeftTheQueue(stamped: Bool) async throws {
         let service = ScriptedSessionService()
+        service.setAuthority(true)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         service.enqueueResume(
             Fixtures.livePayload(
-                runtimeID: "runtime", sessionKey: "stored", running: false,
+                runtimeID: "runtime", sessionKey: "stored", running: true,
                 extra: ["stored_session_id": .string("stored"), "pending": .array([])]))
+        let fed = FedEvents()
+        let controller = makeWireController(service, fed: fed) { _, _, _, _ in
+            PromptSubmission(status: "queued", admissionID: "a1")
+        }
+        try await controller.openSession(mode: .create(cwd: nil, title: nil))
+        await submitQueued(controller)
+        controller.handle(event: queue(Self.row("a1", 1, "queued")))
+        controller.handle(event: GatewayEvent(
+            type: GatewayEvent.Kind.sessionInfo, sessionID: "runtime", payload: [:], seq: 10))
+        #expect(controller.isWaitingForTurn)
+        var replayedStart = try #require(Fixtures.eventParams(
+            type: GatewayEvent.Kind.messageStart, sessionID: "runtime", seq: 11).objectValue)
+        if stamped { replayedStart["admission_id"] = "a1" }
+        service.enqueueBatch(Fixtures.replayBatch([.object(replayedStart)]))
+        service.enqueueActivation(Fixtures.activateResult(runtimeID: "runtime", sessionKey: "stored"))
+        controller.connectionLost()
+        await controller.connectionBecameReady(isReconnect: true)
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [10])
+        #expect(service.activatedIDs == ["runtime"])
+        #expect(!controller.isWaitingForTurn)
+        await controller.diagnosticFinishTrackerEvents()
+        #expect(await fed.types == [GatewayEvent.Kind.messageStart])
+        await controller.teardown()
+    }
+
+    @Test(arguments: [true, false])
+    func stampedTurnWithMissingReplayUsesTheIdleQueue(stillWaiting: Bool) async throws {
+        let service = ScriptedSessionService()
+        service.setAuthority(true)
+        service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
+        let pending = stillWaiting ? [Self.row("a1", 1, "queued")] : []
+        service.enqueueResume(Fixtures.livePayload(
+            runtimeID: "runtime", sessionKey: "stored", running: false,
+            extra: ["stored_session_id": .string("stored"), "pending": .array(pending)]))
         service.enqueueBatchFailure()
         let controller = makeWireController(service) { _, _, _, _ in
             PromptSubmission(status: "queued", admissionID: "a1")
         }
         try await controller.openSession(mode: .create(cwd: nil, title: nil))
         await submitQueued(controller)
-        controller.handle(event: queue(Self.row("a1", 1, "queued")))
+        controller.handle(event: GatewayEvent(
+            type: GatewayEvent.Kind.messageStart, sessionID: "runtime", payload: .object([:]),
+            seq: 10, admissionID: stillWaiting ? "other" : "a1"))
         controller.connectionLost()
         await controller.connectionBecameReady(isReconnect: true)
-        #expect(!controller.isWaitingForTurn)
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [10])
+        #expect(controller.isWaitingForTurn == stillWaiting)
+        #expect(await controller.diagnosticTrackerState().busy == stillWaiting)
         await controller.teardown()
     }
 
@@ -633,6 +679,7 @@ struct AuthorityWireVoiceTests {
     /// lands before its receipt.
     @Test func consecutiveAdmittedTurnsAreBothSpoken() async throws {
         let service = ScriptedSessionService()
+        service.setAuthority(true)
         service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
         let fed = FedEvents()
         let calls = SubmissionIDLog()
@@ -661,9 +708,10 @@ struct AuthorityWireVoiceTests {
         controller.submitTextPrompt("second")
         await secondGate.waitUntilEntered()
         controller.handle(event: start())  // before the receipt
+        controller.handle(event: delta("sec"))
         await secondGate.release()
         await controller.textSubmissionTask?.value
-        controller.handle(event: delta("second"))
+        controller.handle(event: delta("ond"))
         controller.handle(event: complete("second"))
 
         await controller.diagnosticFinishTrackerEvents()
@@ -672,8 +720,9 @@ struct AuthorityWireVoiceTests {
             GatewayEvent.Kind.messageStart, GatewayEvent.Kind.messageDelta,
             GatewayEvent.Kind.messageComplete,
             GatewayEvent.Kind.messageStart, GatewayEvent.Kind.messageDelta,
-            GatewayEvent.Kind.messageComplete,
+            GatewayEvent.Kind.messageDelta, GatewayEvent.Kind.messageComplete,
         ])
+        #expect(await fed.texts == ["first", "first", "sec", "ond", "second"])
         let state = await controller.diagnosticTrackerState()
         #expect(state.pendingText == "first\n\nsecond")
         #expect(!state.busy)
@@ -728,6 +777,7 @@ struct AuthorityWireVoiceTests {
 
         await controller.diagnosticFinishTrackerEvents()
         #expect(await fed.texts.allSatisfy { !$0.contains("theirs") })
+        #expect(await fed.events.filter { $0.type == GatewayEvent.Kind.messageDelta }.compactMap { $0.payload["text"]?.stringValue } == ["one", "two", "three"])
         let state = await controller.diagnosticTrackerState()
         #expect(state.pendingText == "one\n\ntwo\n\nthree")
         #expect(!state.busy)
@@ -819,7 +869,6 @@ struct AuthorityWireVoiceTests {
             controller.textSubmissionError
                 == "Another app is running a turn in this chat and couldn't queue this. Send it again when that turn ends."
         )
-        #expect(controller.textSubmissionError?.contains("owner says no") == false)
         // Nothing was sent: retry stays offered.
         #expect(controller.failedText == "busy")
         #expect(!controller.isWaitingForTurn)
@@ -838,7 +887,6 @@ struct AuthorityWireVoiceTests {
             controller.textSubmissionError
                 == "Delivery is uncertain: the app running this chat didn't confirm it. Check the conversation before sending again."
         )
-        #expect(controller.textSubmissionError?.contains("owner says no") == false)
         // It may already be queued with the owner: a retry could run it twice.
         #expect(controller.failedText == nil)
         await controller.teardown()
@@ -971,14 +1019,17 @@ struct AuthorityWireVoiceTests {
             Fixtures.livePayload(
                 runtimeID: "runtime", sessionKey: "stored", running: true,
                 extra: ["stored_session_id": .string("stored"), "pending": .array([])]))
-        service.enqueueBatchFailure()
         let fed = FedEvents()
         let controller = makeWireController(service, fed: fed) { _, _, _, _ in
             PromptSubmission(status: "streaming", admissionID: "a1")
         }
         try await controller.openSession(mode: .create(cwd: nil, title: nil))
+        controller.handle(event: GatewayEvent(
+            type: GatewayEvent.Kind.sessionInfo, sessionID: "runtime", payload: [:], seq: 10))
+        service.enqueueBatchFailure()
         controller.connectionLost()
         await controller.connectionBecameReady(isReconnect: true)
+        #expect(service.eventsSinceCalls.map(\.lastSeen) == [10])
         // The snapshot's running turn is another app's: not adopted as busy.
         #expect(!(await controller.diagnosticTrackerState().busy))
 

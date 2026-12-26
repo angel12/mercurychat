@@ -2,6 +2,24 @@ import ChatCore
 import MercuryKit
 import SwiftUI
 
+private extension EnvironmentValues {
+    @Entry var queuedPromptEdit: Binding<QueuedPrompt?> = .constant(nil)
+}
+
+/// Keep the edit alive when the last prompt starts and its panel disappears.
+struct QueueEditPresenter: ViewModifier {
+    let controller: ChatController
+    @State private var editing: QueuedPrompt?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.queuedPromptEdit, $editing)
+            .sheet(item: $editing) { row in
+                QueueEditSheet(controller: controller, row: row)
+            }
+    }
+}
+
 /// The chat's shared queue on a session authority (hermes v0.23 gateway
 /// listener), above the composer: every prompt waiting for the running turn,
 /// whichever app or bot queued it. Row actions are the ones the owner offers
@@ -10,7 +28,7 @@ import SwiftUI
 /// and Remove. Shown only while something waits.
 struct QueuePanel: View {
     @Bindable var controller: ChatController
-    @State private var editing: QueuedPrompt?
+    @Environment(\.queuedPromptEdit) private var editing
 
     static func visibleRows(_ queue: [QueuedPrompt]) -> [QueuedPrompt] {
         queue.filter { $0.status == .queued || $0.status == .unknown }
@@ -50,12 +68,9 @@ struct QueuePanel: View {
                         isMine: controller.store.echoID(forAdmission: row.admissionID) != nil,
                         canSteer: row.controls.contains(.steer) && controller.store.running,
                         steer: { Task { await controller.steerQueued(row) } },
-                        edit: { editing = row },
+                        edit: { editing.wrappedValue = row },
                         remove: { Task { await controller.removeQueued(row) } })
                 }
-            }
-            .sheet(item: $editing) { row in
-                QueueEditSheet(controller: controller, row: row)
             }
         }
     }
@@ -245,9 +260,7 @@ struct TodoPanel: View {
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    /// The expanded list's height cap before it scrolls.
     static let maxListHeight: CGFloat = 220
-    /// Lines per item before its text truncates.
     static let rowLineLimit = 2
 
     private func outline(_ todos: TodoState) -> some View {
@@ -272,9 +285,14 @@ struct TodoPanel: View {
 
     private func doneChip(_ summary: TodoSummary, revision: Int) -> some View {
         HStack(spacing: 8) {
-            Label("All \(summary.total) done", systemImage: "checkmark.circle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            Label(
+                summary.done == summary.total
+                    ? "All \(summary.total) done"
+                    : "\(summary.done) done, \(summary.total - summary.done) cancelled",
+                systemImage: summary.done == summary.total ? "checkmark.circle.fill" : "checklist"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
             Button {
                 dismissedRevision = revision
             } label: {

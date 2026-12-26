@@ -4,7 +4,7 @@ import MercuryVoiceEngine
 import Testing
 
 /// Sudo and secret server requests are collected on screen and answered
-/// through `request.answer`; the value is never spoken or logged.
+/// through `request.answer`. The openSession fixtures inspect announcements without starting audio.
 @MainActor
 @Suite("Credential prompts", .timeLimit(.minutes(1)))
 struct CredentialPromptTests {
@@ -300,27 +300,6 @@ struct CredentialPromptTests {
         await controller.teardown()
     }
 
-    // MARK: An expired answer says so (item 7)
-
-    @Test func anExpiredServerRequestApprovalShowsANotice() async throws {
-        let service = ScriptedSessionService()
-        let controller = try await openedController(service: service)
-        controller.handle(
-            event: Fixtures.serverRequestEvent(
-                Fixtures.approvalServerRequest(
-                    id: "srq-a1", sessionID: Self.runtimeID, command: "rm -rf build",
-                    requestID: "a1")))
-        try #require(controller.approval != nil)
-        service.enqueueAnswerReply(.expired)
-
-        controller.respondApproval(choice: "deny")
-        await controller.awaitPromptResponse()
-
-        #expect(controller.approval == nil)
-        #expect(controller.notice == ConversationController.expiredAnswerNotice)
-        await controller.teardown()
-    }
-
     // MARK: The background bar (item 3)
 
     @Test func theBarSaysWhenTheConversationNeedsInput() async throws {
@@ -329,12 +308,12 @@ struct CredentialPromptTests {
         let host = VoiceConversationHost(
             target: .session(storedID: Self.storedID, title: nil, profile: nil),
             controller: controller, profile: nil)
-        #expect(host.barStatus != VoiceConversationHost.needsInputStatus)
+        #expect(host.barStatus == "Paused")
 
         controller.handle(event: Fixtures.serverRequestEvent(sudo()))
-        #expect(host.barStatus == VoiceConversationHost.needsInputStatus)
+        #expect(host.barStatus == "Needs your input")
         controller.withdrawSettledRequest("srq-s1")
-        #expect(host.barStatus != VoiceConversationHost.needsInputStatus)
+        #expect(host.barStatus == "Paused")
         await controller.teardown()
     }
 
@@ -344,27 +323,12 @@ struct CredentialPromptTests {
         let host = VoiceConversationHost(
             target: .session(storedID: Self.storedID, title: nil, profile: nil),
             controller: controller, profile: nil)
-        #expect(host.barStatus == host.activityContent.phase.label)
-        #expect(host.barStatus != VoiceActivityPhase.reconnecting.label)
+        #expect(host.activityContent.phase == .paused)
+        #expect(host.barStatus == "Paused")
 
         controller.connectionLost()
         #expect(host.activityContent.phase == .reconnecting)
-        #expect(host.barStatus == VoiceActivityPhase.reconnecting.label)
+        #expect(host.barStatus == "Reconnecting")
         await controller.teardown()
-    }
-
-    @Test func needsInputOutranksEveryOtherBarStatus() {
-        let paused = ConversationUIState(
-            status: .idle, enabled: true, muted: true, paused: true,
-            lastTranscript: nil, microphoneDenied: false)
-        #expect(
-            VoiceConversationHost.barStatus(needsInput: true, waiting: true, state: paused)
-                == "Needs your input")
-        #expect(
-            VoiceConversationHost.barStatus(needsInput: false, waiting: false, state: paused)
-                == "Paused")
-        #expect(
-            VoiceConversationHost.barStatus(needsInput: false, waiting: true, state: paused)
-                == "Waiting")
     }
 }

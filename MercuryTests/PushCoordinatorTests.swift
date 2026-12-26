@@ -5,20 +5,42 @@ import Testing
 @Suite("Push coordinator", .timeLimit(.minutes(1)))
 @MainActor
 struct PushCoordinatorTests {
+    @MainActor
     struct Harness {
         let server: HermesTestServer
         let backend: FakePushBackend
         let system: FakePushSystem
         let coordinator: PushCoordinator
         let rest: HermesRESTClient
+
+        func pairedDevice(_ profile: String) throws -> String {
+            try #require(coordinator.profileStatus[profile] == .paired)
+            let ids = backend.deviceIDs(profile: profile)
+            try #require(ids.count == 1)
+            return try #require(ids.first)
+        }
+
+        func observeEnqueue() -> TestLatch {
+            let queued = TestLatch()
+            coordinator.onOperationEnqueued = { queued.signal() }
+            return queued
+        }
     }
 
     static func harness(
         tokenTimeout: Duration = .seconds(2),
+        defaultPairReply: RequestHold? = nil,
         defaults: UserDefaults = UserDefaults(suiteName: "push-\(UUID().uuidString)")!
     ) async throws -> Harness {
         let backend = FakePushBackend()
-        let server = try await HermesTestServer.start { backend.handle($0) ?? TestHTTPResponse(200) }
+        let server = try await HermesTestServer.start { request in
+            let response = backend.handle(request) ?? TestHTTPResponse(200)
+            if request.method == "POST", request.path == "/api/plugins/mercury_push/devices",
+               request.query == "profile=default" {
+                defaultPairReply?.wait()
+            }
+            return response
+        }
         let keychain = InMemoryPushKeychain()
         let pairing = PushPairing(
             relay: PushRelayClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!),
@@ -86,7 +108,12 @@ struct PushCoordinatorTests {
     @Test func syncUnpairsProfilesTheServerNoLongerLists() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default", "gone"])
+        let gone = try h.pairedDevice("gone")
+        let kept = try h.pairedDevice("default")
+        let before = h.backend.log.count
         await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(Array(h.backend.log.dropFirst(before)) == ["DELETE /api/plugins/mercury_push/devices/\(gone)?profile=gone"])
+        #expect(h.backend.deviceIDs(profile: "default") == [kept])
         #expect(h.backend.deviceIDs(profile: "gone").isEmpty)
     }
 
@@ -117,7 +144,14 @@ struct PushCoordinatorTests {
     @Test func disableUnpairsEverything() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default", "coder"])
+        let primary = try h.pairedDevice("default")
+        let coder = try h.pairedDevice("coder")
+        let before = h.backend.log.count
         await h.coordinator.disable(server: h.rest, profiles: ["default", "coder"])
+        #expect(h.backend.log.dropFirst(before).sorted() == [
+            "DELETE /api/plugins/mercury_push/devices/\(primary)?profile=default",
+            "DELETE /api/plugins/mercury_push/devices/\(coder)?profile=coder"
+        ].sorted())
         #expect(!h.coordinator.settings(for: h.rest.endpoint.key).enabled)
         #expect(h.backend.deviceIDs(profile: "default").isEmpty && h.backend.deviceIDs(profile: "coder").isEmpty)
         #expect(h.coordinator.profileStatus == ["default": .off, "coder": .off])
@@ -149,9 +183,16 @@ struct PushCoordinatorTests {
     @Test func deletedProfileClearsPendingRemovalOnRetry() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["coder"])
+        let device = try h.pairedDevice("coder")
+        let deletion = "DELETE /api/plugins/mercury_push/devices/\(device)?profile=coder"
+        let before = h.backend.log.count
         h.backend.pluginOverride = (404, #"{"error":"profile_not_found"}"#)
         await h.coordinator.disable(server: h.rest, profiles: ["coder"])
+        try #require(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations == ["coder": device])
+        try #require(Array(h.backend.log.dropFirst(before)) == [deletion])
+        let retry = h.backend.log.count
         await h.coordinator.sync(server: h.rest, profiles: [])
+        #expect(Array(h.backend.log.dropFirst(retry)) == [deletion])
         #expect(h.coordinator.settings(for: h.rest.endpoint.key).pendingRevocations.isEmpty)
     }
 
@@ -222,10 +263,24 @@ struct PushCoordinatorTests {
     @Test func reregistrationIsReported() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let device = try h.pairedDevice("default")
+        try #require(h.backend.tokens == [String(repeating: "ab", count: 32)])
         var reported = false
         h.coordinator.onReregistered = { reported = true }
+        let before = h.backend.log.count
+        await h.coordinator.didRegister(deviceToken: Data(repeating: 0xcd, count: 32))
+        let updates = Array(h.backend.log.dropFirst(before))
+        try #require(updates.count == 1)
+        let update = try #require(updates.first)
+        #expect(update.hasPrefix("PUT /v1/installations/"))
+        #expect(h.backend.tokens == [String(repeating: "cd", count: 32)])
+        #expect(h.backend.deviceIDs(profile: "default") == [device])
+        #expect(!reported)
         h.backend.dropInstallations()  // relay forgot us: the next PUT answers 401
+        let retry = h.backend.log.count
         await h.coordinator.didRegister(deviceToken: Data(repeating: 0xab, count: 32))
+        #expect(h.backend.tokens == [String(repeating: "ab", count: 32)])
+        #expect(Array(h.backend.log.dropFirst(retry)) == [update, "POST /v1/installations"])
         #expect(reported)
     }
 
@@ -268,29 +323,46 @@ struct PushCoordinatorTests {
         #expect(PushCoordinator.message(for: PushDevicesError.unauthorized) == "Sign in to the server again")
     }
 
-    @Test func disableWhileEnableWaitsForTokenWins() async throws {
-        let h = try await Self.harness(); defer { h.server.stop() }
-        h.system.onRegister = { [weak coordinator = h.coordinator] in
-            Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                await coordinator?.didRegister(deviceToken: Data(repeating: 0xab, count: 32))
-            }
-        }
+    @Test(arguments: [0, 20, 100])
+    func disableWhileEnableWaitsForTokenWins(delayMS: Int) async throws {
+        let h = try await Self.harness(tokenTimeout: .seconds(30)); defer { h.server.stop() }
+        h.system.onRegister = nil
         let enabling = Task { await h.coordinator.enable(server: h.rest, profiles: ["default"]) }
-        while h.system.registerCalls == 0 { try? await Task.sleep(for: .milliseconds(5)) }
-        await h.coordinator.disable(server: h.rest, profiles: ["default"])
+        try #require(await eventually { h.system.registerCalls == 1 })
+        let queued = h.observeEnqueue()
+        let disabling = Task { await h.coordinator.disable(server: h.rest, profiles: ["default"]) }
+        try #require(await queued.wait())
+        try await Task.sleep(for: .milliseconds(delayMS))
+        await h.coordinator.didRegister(deviceToken: Data(repeating: 0xab, count: 32))
         await enabling.value
+        await disabling.value
+        #expect(h.coordinator.enableError == nil)
+        #expect(h.backend.log.contains("POST /api/plugins/mercury_push/devices?profile=default"))
+        #expect(h.backend.log.contains { $0.hasPrefix("DELETE /api/plugins/mercury_push/devices/") })
         #expect(!h.coordinator.settings(for: h.rest.endpoint.key).enabled)
         #expect(h.backend.deviceIDs(profile: "default").isEmpty)
     }
 
-    @Test func switchingProfileOffDuringEnableSyncIsRespected() async throws {
-        let h = try await Self.harness(); defer { h.server.stop() }
+    @Test(arguments: [0, 20, 100])
+    func switchingProfileOffDuringEnableSyncIsRespected(delayMS: Int) async throws {
+        let hold = RequestHold()
+        let h = try await Self.harness(defaultPairReply: hold); defer { h.server.stop() }
         let profiles = ["default", "coder"]
         let enabling = Task { await h.coordinator.enable(server: h.rest, profiles: profiles) }
-        while h.backend.deviceIDs(profile: "default").isEmpty { await Task.yield() }
-        await h.coordinator.setProfile("coder", enabled: false, server: h.rest, profiles: profiles)
+        let switching: Task<Void, Never>
+        do {
+            defer { hold.release() }
+            try #require(await hold.reached.wait())
+            let queued = h.observeEnqueue()
+            switching = Task {
+                await h.coordinator.setProfile("coder", enabled: false, server: h.rest, profiles: profiles)
+            }
+            try #require(await queued.wait())
+            try await Task.sleep(for: .milliseconds(delayMS))
+            try #require(h.backend.deviceIDs(profile: "coder").isEmpty)
+        }
         await enabling.value
+        await switching.value
         #expect(h.backend.deviceIDs(profile: "default").count == 1)
         #expect(h.backend.deviceIDs(profile: "coder").isEmpty)
         #expect(h.coordinator.profileStatus["coder"] == .off)
@@ -333,21 +405,18 @@ struct PushCoordinatorTests {
         #expect(h.system.requestCalls == 0)
     }
 
-    @Test func operationsQueuedBeforeAResetWriteNoStatus() async throws {
-        // Not a timeout test: a long token wait so a slow runner can't time
-        // out before the delayed token lands (it did on macos-26 CI).
+    @Test(arguments: [0, 20, 100])
+    func operationsQueuedBeforeAResetWriteNoStatus(delayMS: Int) async throws {
         let h = try await Self.harness(tokenTimeout: .seconds(30)); defer { h.server.stop() }
-        h.system.onRegister = { [weak coordinator = h.coordinator] in
-            Task {
-                try? await Task.sleep(for: .milliseconds(300))
-                await coordinator?.didRegister(deviceToken: Data(repeating: 0xab, count: 32))
-            }
-        }
+        h.system.onRegister = nil
         let enabling = Task { await h.coordinator.enable(server: h.rest, profiles: ["default"]) }
-        while h.system.registerCalls == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        try #require(await eventually { h.system.registerCalls == 1 })
+        let queued = h.observeEnqueue()
         let syncing = Task { await h.coordinator.sync(server: h.rest, profiles: ["default"]) }
-        try await Task.sleep(for: .milliseconds(50))  // the sync is queued behind the token wait
-        h.coordinator.resetConnection()  // the user moved to another server
+        try #require(await queued.wait())
+        h.coordinator.resetConnection()
+        try await Task.sleep(for: .milliseconds(delayMS))
+        await h.coordinator.didRegister(deviceToken: Data(repeating: 0xab, count: 32))
         await enabling.value
         await syncing.value
         #expect(h.coordinator.profileStatus.isEmpty)
@@ -434,21 +503,46 @@ struct PushCoordinatorTests {
         // An older plugin: paired, but no claim route to call.
         h.backend.supportsSessionScope = false
         await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        _ = try h.pairedDevice("default")
+        try #require(!h.coordinator.supportsSessionScope)
         let before = h.backend.log.count
         await h.coordinator.claim(server: h.rest, profile: "default", sessionID: "stored-1")
         #expect(h.backend.log.count == before)
         // A profile that isn't paired: nothing either.
         h.backend.supportsSessionScope = true
+        await h.coordinator.sync(server: h.rest, profiles: ["default"], reconnected: true)
+        try #require(h.coordinator.supportsSessionScope)
+        let supported = h.backend.log.count
         await h.coordinator.claim(server: h.rest, profile: "unpaired", sessionID: "stored-1")
-        #expect(h.backend.log.count == before)
+        #expect(h.backend.log.count == supported)
     }
 
     @Test func aFailedClaimStaysQuiet() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let device = try h.pairedDevice("default")
+        try #require(h.coordinator.supportsSessionScope)
+        let before = h.backend.log.count
         h.backend.pluginOverride = (500, #"{"detail":"boom"}"#)
         await h.coordinator.claim(server: h.rest, profile: "default", sessionID: "stored-1")
+        #expect(Array(h.backend.log.dropFirst(before)) == [
+            "PUT /api/plugins/mercury_push/devices/\(device)/sessions/stored-1?profile=default"
+        ])
+        #expect(h.backend.claims.isEmpty)
         #expect(h.coordinator.profileStatus["default"] == .paired)
         #expect(h.coordinator.enableError == nil)
+    }
+
+    @Test func testPushTargetsThePairedDevice() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        #expect(await h.coordinator.sendTest(server: h.rest) == "No profile on this server is paired yet.")
+        #expect(h.backend.log.isEmpty)
+        await h.coordinator.enable(server: h.rest, profiles: ["coder"])
+        let device = try h.pairedDevice("coder")
+        let before = h.backend.log.count
+        #expect(await h.coordinator.sendTest(server: h.rest) == nil)
+        #expect(Array(h.backend.log.dropFirst(before)) == [
+            "POST /api/plugins/mercury_push/devices/\(device)/test?profile=coder"
+        ])
     }
 }

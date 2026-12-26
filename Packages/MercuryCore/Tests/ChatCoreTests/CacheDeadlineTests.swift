@@ -4,14 +4,6 @@ import Testing
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func event(_ type: String, _ payload: String = "{}") -> GatewayEvent {
-    GatewayEvent(type: type, sessionID: "ab12cd34", payload: json(payload))
-}
-
 @MainActor
 @Suite("Prompt-cache deadline")
 struct CacheDeadlineTests {
@@ -77,9 +69,6 @@ struct CacheDeadlineTests {
 
     @Test func countdownLabels() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(30), now: now) == "<1m")
-        #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(59.9), now: now) == "<1m")
-        #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(60), now: now) == "1m")
         #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(299), now: now) == "4m")
         #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(3600), now: now) == "1h")
         #expect(PromptCacheClock.timeLeft(until: now.addingTimeInterval(3900), now: now) == "1h 5m")

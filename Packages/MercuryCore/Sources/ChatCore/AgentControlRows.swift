@@ -142,7 +142,8 @@ public enum SubagentStopCopy {
     /// fresh list taken after the stop (nil when it failed to load).
     public static func result(found: Bool, subagentID: String, roster: SubagentRoster?) -> String {
         if found { return "Stopped." }
-        if let child = roster?.subagents.first(where: { $0.id == subagentID }), !child.status.isTerminal {
+        guard let roster else { return "Couldn’t verify whether the subagent stopped." }
+        if let child = roster.subagents.first(where: { $0.id == subagentID }), !child.status.isTerminal {
             return "Couldn't stop it from this chat right now."
         }
         return "It had already finished."

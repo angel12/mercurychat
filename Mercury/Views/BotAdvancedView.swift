@@ -91,9 +91,8 @@ struct BotAdvancedView: View {
                     toolsetsSection(draftBinding)
                     mcpSection(draftBinding)
                 }
-                // Frozen while a save is pending: an edit made now would miss
-                // the submitted copy and be lost on dismiss (#98).
-                .disabled(submission.isLocked)
+                // A reload replaces the draft, and a successful save dismisses it.
+                .disabled(loading || submission.isLocked)
                 if saveError != nil || loading {
                     Section {
                         HStack {
@@ -209,7 +208,6 @@ struct BotAdvancedView: View {
             })
     }
 
-    /// Sets `draft.model` once both a provider and a model are chosen.
     private func applySelectedModel() {
         guard let provider = selectedProviderSlug, let modelName = selectedModelName,
             !provider.isEmpty, !modelName.isEmpty
@@ -281,12 +279,6 @@ struct BotAdvancedView: View {
 
     private func load() async {
         loading = true
-        // Only clear a stale save failure when there's no draft yet — once a
-        // draft exists, a failed Reload reports into this same slot below,
-        // and clearing it early would blank the row for the whole request.
-        if draft == nil {
-            saveError = nil
-        }
         async let profileResult = model.loadBotProfile(bot.name)
         async let inventoryResult = model.botModelInventory(bot.name)
         let (result, inv) = await (profileResult, inventoryResult)
@@ -323,17 +315,15 @@ struct BotAdvancedView: View {
         guard let draft, let sent = submission.submit(draft) else { return }
         saveError = nil
         let result = await model.saveBotProfile(bot.name, draft: sent)
-        if case .needsModelConfirmation = result {
-            submission.saveFinished(needsConfirmation: true)
-        } else {
-            submission.saveFinished(needsConfirmation: false)
-        }
         switch result {
         case .saved:
+            submission.saveFinished(needsConfirmation: false)
             dismiss()
         case .failed(let message):
+            submission.saveFinished(needsConfirmation: false)
             saveError = message
         case .needsModelConfirmation(let message):
+            submission.saveFinished(needsConfirmation: true)
             confirmMessage = message
             confirmShown = true
         }

@@ -1,17 +1,8 @@
 import Foundation
 
-/// The bot editor's avatar choice, with each image load owned by the pick
-/// that started it (#107). Without the ownership, a slow load of photo A
-/// finishing after photo B overwrote B, a load still running when Remove was
-/// tapped brought the removed image back (and Save uploaded it), Save during
-/// a load dismissed without the chosen photo, and a stale failure showed
-/// "Couldn't read that image." over a later successful pick.
-///
-/// `pick()` hands out a token; only the latest token's `loadFinished` counts.
-/// `remove()` and `cancelPending()` retire the outstanding token, so a load
-/// finishing after them is ignored.
-///
-/// Public because the app target calls it.
+/// Each pick owns its image load. Only the latest token may change the
+/// avatar or report a failure. Removing the image or cancelling a pick
+/// retires its token.
 public struct AvatarSelection: Equatable, Sendable {
     /// nil = untouched; .some(nil) = clear; .some(data) = replace.
     public private(set) var change: Data??

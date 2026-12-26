@@ -72,6 +72,11 @@ public final class TranscriptStore {
     /// it isn't the running turn's end. (A `steered` settle never is.) Kept across snapshots: the owner may
     /// drop the row from `pending` before it reports the cancellation.
     private var waitingAdmissions: Set<String> = []
+    private struct PendingEdit {
+        var requests = 0
+        var cancelled = false
+    }
+    private var pendingEdits: [String: PendingEdit] = [:]
     /// Durable id observed in `session.info.stored_session_id` (re-anchor).
     public private(set) var storedSessionID: String?
 
@@ -155,6 +160,8 @@ public final class TranscriptStore {
     private var openBubbleIndex: Int?
     /// tool_id → index into `items` for running tool rows.
     private var toolRowIndex: [String: Int] = [:]
+    // Stable row IDs survive prepends. Only the most recent turn may receive late results.
+    private var sealedToolRows: [String: String] = [:]
     /// subagent_id → index into `items` for flattened subagent rows.
     private var subagentRowIndex: [String: Int] = [:]
     /// Monotonic source for live item ids.
@@ -198,58 +205,18 @@ public final class TranscriptStore {
         let previouslyKnownRowIDs = knownRowIDs
         knownRowIDs.removeAll(keepingCapacity: true)
 
-        // Stored transcripts keep call arguments on the ASSISTANT row's
-        // `tool_calls`; the tool row that follows only carries the result.
-        // Collect them up front so every tool row can show its arguments.
-        var argsByCallID: [String: String] = [:]
+        var arguments: [String: String] = [:]
         for message in messages {
-            for call in message.toolCalls where !call.arguments.isEmpty {
-                argsByCallID[call.id] = call.arguments
-            }
-        }
-
-        for message in messages {
-            guard var item = Self.item(from: message) else { continue }
-            if case .tool(var row) = item, row.argsText == nil,
-                let callID = row.toolID, let args = argsByCallID[callID]
-            {
-                row.argsText = args
-                item = .tool(row)
-            }
+            guard let item = Self.historyItem(message, arguments: &arguments) else { continue }
             if let rowID = message.rowID { knownRowIDs.insert(rowID) }
             hydrated.append(item)
         }
 
-        // Drop live items whose rows are now persisted (best-effort: live
-        // items have no row id, so match user messages by text plus
-        // attachment count — image-only sends have empty text, and matching
-        // on text alone would collide every one of them — and sealed
-        // assistant bubbles by text).
-        //
-        // User keys are a MULTISET, not a set: captionless one-image sends
-        // all share the key "u:#1", so a plain set would let ONE hydrated row
-        // swallow EVERY matching live echo — including a still-`.sending`
-        // second send, which would then vanish with no bubble and no retry
-        // affordance if its upload later failed. Counting instead makes the
-        // reconciliation one-to-one: N hydrated rows consume at most N
-        // matching echoes (oldest-first, since the filter runs in order) and
-        // any extra live echo survives — see `droppedUserIndices` below for
-        // WHICH echo a row consumes.
-        //
-        // Only rows NEW since the last hydration count (#89). A row that was
-        // already on screen predates every echo in the live suffix, so it
-        // can't be an acknowledgement — counting it let an old "repeat" row
-        // consume a newer failed or still-sending "repeat", taking its bubble
-        // and retry control with it. A row without an id counts as new.
-        //
-        // PDF echoes can't be keyed on the count at all — a `.pdf` echo
-        // hydrates as K page chips — so they are EXCLUDED from the count-keyed
-        // passes entirely and claim only in the text-only fallback below.
-        // Letting them key on their own count (always exactly 1) had them
-        // stealing the row of a same-caption 1-chip image/file sibling
-        // oldest-first: the PDF echo vanished into the wrong row and the
-        // sibling's echo survived as a duplicate bubble. Captionless
-        // attach-only sends (text == "") hit that on any ordinary reconnect.
+        // Each newly hydrated user row can consume at most one live echo.
+        // Stamped row IDs take precedence, then text and attachment count.
+        // Known rows predate the live suffix. Rows without IDs count as new.
+        // PDF page counts vary, so match them after the other attachments.
+        // Sealed assistant bubbles match by text.
         var hydratedUserKeys: [String: Int] = [:]
         // Every hydrated user row's (text, count-key, attachment count) in
         // order — the PDF fallback pass below finds a row by TEXT, prefers one
@@ -296,19 +263,9 @@ public final class TranscriptStore {
                 if case .notice(let notice) = item { return notice.pluginCardKey }
                 return nil
             })
-        // Which echo a persisted row consumes is decided by SEND STATE, not
-        // arrival order. Consuming oldest-first killed the retry control of a
-        // FAILED send whenever an identical resend succeeded: the single
-        // hydrated row swallowed the `.failed` echo and the `.sent` one
-        // survived as a duplicate of the row itself.
-        //
-        // Each state gets its OWN pass, weakest claim last, because pairing
-        // `.sending` with `.failed` reintroduced the same bug one rung down:
-        // an old un-retried failure sitting above a live resend consumed the
-        // row that the resend had already persisted, so the failure lost its
-        // retry control and the live echo settled into a duplicate. Ranking
-        // is an exhaustive switch so a new case has to declare its claim
-        // rather than defaulting into someone else's class.
+        // Prefer settled sends, then in-flight ones, then failures. Otherwise
+        // a failed echo can lose its retry control to an identical resend.
+        // Within a rank the oldest matching echo wins.
         func hydrationClaimRank(_ state: UserMessage.SendState) -> Int {
             switch state {
             // Settled: a persisted row is what these BECAME.
@@ -341,7 +298,8 @@ public final class TranscriptStore {
         for rank in 0...2 {
             for (index, item) in liveSuffix.enumerated() {
                 guard !droppedUserIndices.contains(index),
-                    case .user(let m) = item, hydrationClaimRank(m.sendState) == rank,
+                    case .user(let m) = item, waitingRow(forEcho: m.id) == nil,
+                    hydrationClaimRank(m.sendState) == rank,
                     !m.attachments.contains(where: { $0.kind == .pdf })
                 else { continue }
                 let key = "u:" + m.text + "#\(m.attachments.count)"
@@ -350,34 +308,14 @@ public final class TranscriptStore {
                 droppedUserIndices.insert(index)
             }
         }
-        // FALLBACK for PDF echoes, whose count key can NEVER match. A `.pdf`
-        // echo carries one attachment; the row it persists as records the
-        // pages the server rendered — K `@image:` refs — so it hydrates as K
-        // chips. Under the count-keyed passes alone the claim always misses
-        // and the live echo survives NEXT TO its own hydrated row: a
-        // duplicated bubble on every mid-session re-hydration, not the rare
-        // race the other keys guard against.
-        //
-        // So a `.pdf`-carrying echo claims a hydrated row on TEXT alone here,
-        // ignoring the count — but only a row the passes above left unclaimed,
-        // and still one-to-one (N rows consume at most N echoes), so an
-        // in-flight resend keeps its retry affordance. Same rank order,
-        // weakest claim last, for the same reason.
-        //
-        // Among unclaimed same-text rows, one whose count is NOT 1 wins: the
-        // PDF's own row carries K page chips, while a 1-chip row is what a
-        // same-caption image/file sibling persists as. Falling back to ANY
-        // unclaimed row still covers the poppler-fallback shape, where the
-        // server couldn't render pages and the PDF persisted as a single
-        // `@file` chip. ACCEPTED residual: a ONE-page PDF against a
-        // same-caption 1-chip sibling is inherently ambiguous — nothing in
-        // either row distinguishes them — so the echo may claim the sibling's
-        // row; one-to-one keeps the outcome to a mispairing, never a
-        // duplicate.
+        // A PDF becomes one chip per rendered page. Match its caption against
+        // unclaimed rows, preferring counts other than one to spare single
+        // images. A one-page PDF or a file fallback can be indistinguishable
+        // from another single attachment with the same caption.
         for rank in 0...2 {
             for (index, item) in liveSuffix.enumerated() {
                 guard !droppedUserIndices.contains(index),
-                    case .user(let m) = item,
+                    case .user(let m) = item, waitingRow(forEcho: m.id) == nil,
                     hydrationClaimRank(m.sendState) == rank,
                     m.attachments.contains(where: { $0.kind == .pdf })
                 else { continue }
@@ -444,15 +382,38 @@ public final class TranscriptStore {
         recomputeForkMarker()
     }
 
+    // Stored arguments live on the preceding assistant call, sometimes on
+    // the other side of a page boundary. Providers can reuse IDs across turns.
+    private static func historyItem(
+        _ message: TranscriptMessage, arguments: inout [String: String]
+    ) -> TranscriptItem? {
+        if message.role == "user" { arguments.removeAll() }
+        for call in message.toolCalls { arguments[call.id] = call.arguments.isEmpty ? nil : call.arguments }
+        guard let item = item(from: message) else { return nil }
+        if case .tool(var row) = item, let id = row.toolID {
+            row.argsText = row.argsText ?? arguments.removeValue(forKey: id)
+            return .tool(row)
+        }
+        return item
+    }
+
     /// Prepend an older transcript page (scrollback paging).
     public func prependOlder(_ messages: [TranscriptMessage]) {
         var older: [TranscriptItem] = []
+        var arguments: [String: String] = [:]
         for message in messages {
             if let rowID = message.rowID {
                 guard !knownRowIDs.contains(rowID) else { continue }
                 knownRowIDs.insert(rowID)
             }
-            if let item = Self.item(from: message) { older.append(item) }
+            if let item = Self.historyItem(message, arguments: &arguments) { older.append(item) }
+        }
+        for index in 0..<hydratedCount {
+            guard !arguments.isEmpty, case .tool(var row) = items[index] else { break }
+            if let id = row.toolID, let text = arguments.removeValue(forKey: id), row.argsText == nil {
+                row.argsText = text
+                items[index] = .tool(row)
+            }
         }
         items.insert(contentsOf: older, at: 0)
         hydratedCount += older.count
@@ -574,6 +535,25 @@ public final class TranscriptStore {
 
     // MARK: Resume restoration
 
+    // A repeated prompt in history is not evidence that this turn was persisted.
+    // A redirected turn may include corrections and a prefix of the current answer.
+    private func matchesInflight(from index: Int, corrections: [String], assistant: String) -> Bool {
+        var rendered = ""
+        for item in items[(index + 1)...] {
+            switch item {
+            case .user(let message) where message.sendState == .sent:
+                if !corrections.contains(message.text) { return false }
+            case .assistant(let bubble): rendered += bubble.text
+            case .notice(let notice) where notice.opensTurn: return false
+            default: break
+            }
+        }
+        // A live, interrupted stream can have missing middle deltas. A server
+        // reporting "running" alone says nothing about an older persisted row.
+        return (running && (index >= hydratedCount || openBubbleIndex != nil))
+            || rendered.isEmpty || assistant.hasPrefix(rendered)
+    }
+
     /// Rebuild the turn that was streaming when the socket dropped, from
     /// `session.resume`'s `inflight` payload. Call after hydration: the
     /// inflight turn is exactly the part not yet persisted.
@@ -589,9 +569,10 @@ public final class TranscriptStore {
         var turnStart = items.count
         if !user.isEmpty {
             if let existing = items.lastIndex(where: { item in
-                if case .user(let m) = item { return m.text == user }
-                return false
-            }) {
+                guard case .user(let m) = item, m.sendState == .sent,
+                    waitingRow(forEcho: m.id) == nil else { return false }
+                return m.text == user
+            }), matchesInflight(from: existing, corrections: corrections, assistant: assistant) {
                 turnStart = existing
             } else {
                 appendUserMessage(user)
@@ -682,29 +663,17 @@ public final class TranscriptStore {
                 return nil
             }
             .joined()
+        // Append only the missing tail after a sealed segment. When the
+        // snapshot cannot be aligned, keep the segments already on screen.
+        // An empty snapshot can still carry streaming or error state.
+        let tail: String
         if !assistant.isEmpty, !rendered.isEmpty {
-            if assistant == rendered { return }  // Fully rendered already.
-            if assistant.hasPrefix(rendered) {
-                // Only the tail past the rendered total is new — it was
-                // emitted after the boundary that sealed the last segment,
-                // so it belongs in a fresh bubble at the end.
-                var bubble = AssistantMessage(
-                    id: nextLiveID("assistant"),
-                    text: String(assistant.dropFirst(rendered.count)),
-                    timestamp: Date())
-                bubble.isStreaming = streaming && error == nil
-                bubble.error = error
-                items.append(.assistant(bubble))
-                openBubbleIndex = bubble.isStreaming ? items.count - 1 : nil
-                return
-            }
-            // Unalignable (mid-turn deltas were lost too): keep the rendered
-            // segments rather than appending a twin of the whole snapshot.
-            return
+            guard assistant != rendered, assistant.hasPrefix(rendered) else { return }
+            tail = String(assistant.dropFirst(rendered.count))
+        } else {
+            tail = assistant
         }
-
-        var bubble = AssistantMessage(
-            id: nextLiveID("assistant"), text: assistant, timestamp: Date())
+        var bubble = AssistantMessage(id: nextLiveID("assistant"), text: tail, timestamp: Date())
         bubble.isStreaming = streaming && error == nil
         bubble.error = error
         items.append(.assistant(bubble))
@@ -723,6 +692,7 @@ public final class TranscriptStore {
             finishTurn(endedLive: wasRunning)
             recomputeForkMarker()
         } else if !wasRunning {
+            sealedToolRows.removeAll()
             recomputeWorkFolds()
         }
     }
@@ -745,6 +715,7 @@ public final class TranscriptStore {
         // must not spin forever once the session reports idle.
         for (index, item) in items.enumerated() {
             if case .tool(var row) = item, row.isRunning {
+                if let toolID = row.toolID { sealedToolRows[toolID] = row.id }
                 row.isRunning = false
                 items[index] = .tool(row)
             }
@@ -817,11 +788,11 @@ public final class TranscriptStore {
     /// Surface the accepted next-turn prompt from a resume payload
     /// (`queued: {user}`): after an app relaunch there is no local echo and
     /// the message would be invisible until its turn finally starts. Deduped
-    /// by text against anything already rendered (a surviving echo).
+    /// only against a surviving queued echo, never completed history.
     public func restoreQueuedPrompt(_ text: String) {
         guard !text.isEmpty else { return }
         let alreadyShown = items.contains { item in
-            if case .user(let m) = item { return m.text == text }
+            if case .user(let m) = item { return m.sendState == .queued && m.text == text }
             return false
         }
         guard !alreadyShown else { return }
@@ -833,9 +804,8 @@ public final class TranscriptStore {
     /// (`syncEchoesWithQueue`): there the second of two queued prompts is
     /// still waiting when the first one starts.
     private func markQueuedPromptsStarted() {
-        let tracked = Set(echoAdmissions.keys)
         for (index, item) in items.enumerated() {
-            if case .user(var message) = item, message.sendState == .queued, !tracked.contains(message.id) {
+            if case .user(var message) = item, message.sendState == .queued, echoAdmissions[message.id] == nil {
                 message.sendState = .sent
                 items[index] = .user(message)
             }
@@ -868,6 +838,26 @@ public final class TranscriptStore {
         echoAdmissions.first { $0.value == admissionID }?.key
     }
 
+    /// The old admission can be cancelled before the owner replies. Keep
+    /// its echo in place until a replacement wins or every edit fails.
+    public func editQueuedEcho(
+        admissionID: String, text: String, submit: @MainActor () async throws -> String
+    ) async rethrows {
+        pendingEdits[admissionID, default: PendingEdit()].requests += 1
+        defer {
+            pendingEdits[admissionID]?.requests -= 1
+            if pendingEdits[admissionID]?.requests == 0,
+                pendingEdits.removeValue(forKey: admissionID)?.cancelled == true
+            {
+                retireCancelledAdmission(admissionID)
+            }
+        }
+        let replacement = try await submit()
+        if let echoID = echoID(forAdmission: admissionID) {
+            replaceEcho(echoID, text: text, admissionID: replacement)
+        }
+    }
+
     /// After `prompt.replace_queued`: the echo now stands for the new
     /// admission and its edited text.
     public func replaceEcho(_ echoID: String, text: String, admissionID: String) {
@@ -892,8 +882,14 @@ public final class TranscriptStore {
     private func retireCancelledAdmission(_ admission: String) {
         waitingAdmissions.remove(admission)
         guard let echoID = echoID(forAdmission: admission) else { return }
+        if pendingEdits[admission] != nil {
+            pendingEdits[admission]?.cancelled = true
+            return
+        }
         echoAdmissions[echoID] = nil
+        turnBoundaries.deferred.remove(echoID)
         items.removeAll { $0.id == echoID }
+        reindexAfterMutation()
         recomputeWorkFolds()
         // The marker may have been anchored after this echo.
         recomputeForkMarker()
@@ -953,10 +949,9 @@ public final class TranscriptStore {
             else { return nil }
             return echoID
         }
-        let tracked = Set(echoAdmissions.keys)
         for item in items {
             if case .user(let message) = item, message.sendState == .queued,
-                !tracked.contains(message.id), boundaries.deferred.contains(message.id),
+                echoAdmissions[message.id] == nil, boundaries.deferred.contains(message.id),
                 !anchored.contains(message.id)
             {
                 return message.id
@@ -1049,6 +1044,7 @@ public final class TranscriptStore {
             let starting = !running
             let turnID = event.payload["turn_id"]?.stringValue
             let replayed = turnID != nil && turnID == lastStartTurnID
+            if !replayed { sealedToolRows.removeAll() }
             if let turnID { lastStartTurnID = turnID }
             let deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
             running = true
@@ -1514,7 +1510,9 @@ public final class TranscriptStore {
             let index = toolRowIndex[toolID],
             case .tool(var row) = items[index]
         else { return }
-        if let context = payload["context"]?.stringValue ?? payload["text"]?.stringValue {
+        if let context = payload["message"]?.stringValue
+            ?? payload["context"]?.stringValue ?? payload["text"]?.stringValue
+        {
             row.context = context
         }
         items[index] = .tool(row)
@@ -1527,6 +1525,8 @@ public final class TranscriptStore {
         let index: Int
         if let existing = toolRowIndex[toolID] {
             index = existing
+        } else if let id = sealedToolRows[toolID], let sealed = items.lastIndex(where: { $0.id == id }) {
+            index = sealed
         } else {
             startTool(payload)
             index = items.count - 1
@@ -1544,6 +1544,7 @@ public final class TranscriptStore {
         }
         row.isRunning = false
         items[index] = .tool(row)
+        sealedToolRows[toolID] = row.id
         toolRowIndex.removeValue(forKey: toolID)
     }
 

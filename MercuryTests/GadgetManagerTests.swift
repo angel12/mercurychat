@@ -36,6 +36,35 @@ struct GadgetManagerTests {
         #expect(store.load() == [KnownGadget(peripheralID: found.id, deviceID: "hg-1", name: "Desk")])
     }
 
+    @Test(arguments: [true, false])
+    func cancellationDuringPairNeverRegistersAnUnfinishedPair(existing: Bool) async throws {
+        let id = existing ? try await pairedGadget() : UUID()
+        let found = DiscoveredGadget(id: id, name: "Desk", rssi: -40)
+        let link = central.fakeLink(id)
+        let original = store.load()
+        let gate = CallGate()
+        link.sendGate = gate
+        link.queue("status", GadgetFixtures.status(name: "Changed"))
+        let pair = Task { try await manager.pair(found) }
+        let entered = await gate.entered.wait()
+        pair.cancel()
+        await gate.release()
+        #expect(entered)
+        await #expect(throws: CancellationError.self) { _ = try await pair.value }
+        #expect(store.load() == original)
+        #expect(manager.gadgets.map(\.known) == original)
+        #expect(link.isConnected == existing)
+        #expect(link.staysConnected == existing)
+    }
+
+    @Test func anExistingCodePrecedesNetworkSetup() throws {
+        let status = try GadgetFixtures.status(phase: "handshake", paired: false, pairingCode: "123456")
+            .decode(GadgetStatus.self, tag: "status")
+        #expect(ProvisionOutcome.current(status) == .needsHermesApproval(code: "123456"))
+        let online = try GadgetFixtures.status(pairingCode: "expired").decode(GadgetStatus.self, tag: "status")
+        #expect(ProvisionOutcome.current(online) == .online)
+    }
+
     @Test func repairingSameDeviceReplacesEntry() async throws {
         let first = DiscoveredGadget(id: UUID(), name: "Desk", rssi: -50)
         central.fakeLink(first.id).queue("status", GadgetFixtures.status())
@@ -76,12 +105,11 @@ struct GadgetManagerTests {
     @Test func sendWithoutBusyRetrySendsOnce() async throws {
         let id = try await pairedGadget()
         let link = central.fakeLink(id)
-        // The firmware still runs a line it called busy, so the console must not resend it.
-        link.queue("wifi forget \"Home\"", .error("device busy"))
-        link.queue("wifi forget \"Home\"", .ok("wifi forget"))
-        let reply = try await manager.send(try .wifiForget(ssid: "Home"), to: id, retryOnBusy: false)
+        link.queue("get volume", .error("device busy"))
+        link.queue("get volume", .tagged(tag: "value", body: #"{"key":"volume","value":"80"}"#))
+        let reply = try await manager.send(.get("volume"), to: id, retryOnBusy: false)
         #expect(reply == .error("device busy"))
-        #expect(link.sent.filter { $0 == "wifi forget \"Home\"" }.count == 1)
+        #expect(link.sent.filter { $0 == "get volume" }.count == 1)
     }
 
     @Test func authenticationErrorMarksNeedsRepair() async throws {

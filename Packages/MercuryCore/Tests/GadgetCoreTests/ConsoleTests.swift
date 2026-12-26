@@ -50,6 +50,17 @@ struct ConsoleTests {
         #expect(ConsoleCommand.quote("a\"b\\c") == "\"a\\\"b\\\\c\"")
     }
 
+    @Test func quotesScalarsEvenWhenCombinedWithAnAccent() throws {
+        let value = "\"\u{301}\\\u{301}"
+        let quoted = "\"\\\"\u{301}\\\\\u{301}\""
+        #expect(try ConsoleCommand.wifiJoin(ssid: value).line == "wifi join " + quoted)
+        #expect(try ConsoleCommand.wifiForget(ssid: value).line == "wifi forget " + quoted)
+        #expect(try ConsoleCommand.wifiAdd(ssid: value, password: value).line == "wifi add " + quoted + " " + quoted)
+        #expect(throws: ConsoleError.lineTooLong) {
+            try ConsoleCommand.wifiJoin(ssid: String(repeating: value, count: 31))
+        }
+    }
+
     @Test func buildsCommands() throws {
         #expect(ConsoleCommand.status.line == "status")
         #expect(try ConsoleCommand.get("volume").line == "get volume")

@@ -39,10 +39,10 @@ struct TTSLeaseControllerTests {
         // teardown must not release a second time.
         await controller.teardown()
 
-        let releases = service.ttsLeaseCalls.filter { !$0.active }
-        #expect(releases.count == 1)
-        let acquiredName = try #require(service.ttsLeaseCalls.first?.lease)
-        #expect(releases.first?.lease == acquiredName)
+        await controller.diagnosticAwaitTTSLeaseRelease()
+        let calls = service.ttsLeaseCalls
+        #expect(calls.map(\.active) == [true, false])
+        #expect(Set(calls.map(\.lease)).count == 1)
     }
 
     @Test func twoControllersMintDistinctLeaseNames() async throws {
@@ -93,10 +93,10 @@ struct TTSLeaseControllerTests {
         await gate.release()
         await controller.diagnosticAwaitTTSLeaseRelease()
 
-        #expect(service.ttsLeaseCalls.count == 2)
-        #expect(service.ttsLeaseCalls[0].active == true)
-        #expect(service.ttsLeaseCalls[1].active == false)
-        #expect(service.ttsLeaseCalls[0].lease == service.ttsLeaseCalls[1].lease)
+        let calls = service.ttsLeaseCalls
+        try #require(calls.count == 2)
+        #expect(calls.map(\.active) == [true, false])
+        #expect(calls[0].lease == calls[1].lease)
     }
 
     @Test func failedOpenSessionNeverAcquires() async {

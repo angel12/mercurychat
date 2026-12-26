@@ -22,11 +22,18 @@ struct PrivacyManifestTests {
 
     private static func declaredReasons() throws -> [String: [String]] {
         let accessed = try #require(manifest()["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
-        return Dictionary(
-            uniqueKeysWithValues: accessed.map {
-                ($0["NSPrivacyAccessedAPIType"] as? String ?? "",
-                 $0["NSPrivacyAccessedAPITypeReasons"] as? [String] ?? [])
-            })
+        var declarations: [String: [String]] = [:]
+        for (index, entry) in accessed.enumerated() {
+            let category = try #require(
+                entry["NSPrivacyAccessedAPIType"] as? String,
+                "Missing or invalid NSPrivacyAccessedAPIType at index \(index)")
+            try #require(!category.isEmpty, "Empty category at index \(index)")
+            try #require(declarations[category] == nil, "Duplicate category \(category)")
+            declarations[category] = try #require(
+                entry["NSPrivacyAccessedAPITypeReasons"] as? [String],
+                "Missing or invalid NSPrivacyAccessedAPITypeReasons for \(category)")
+        }
+        return declarations
     }
 
     @Test func declaresUserDefaultsForThisAppOnly() throws {
@@ -49,9 +56,8 @@ struct PrivacyManifestTests {
             == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])
     }
 
-    /// A new use of a listed API in app code must come with a declaration.
-    /// Patterns follow Apple's required-reason API list.
-    @Test func everyListedAPIUsedByAppCodeIsDeclared() throws {
+    /// Substring smoke check only. The built app's resource is verified separately.
+    @Test func scannedAPISymbolsHaveDeclaredCategories() throws {
         let categories: [String: [String]] = [
             "NSPrivacyAccessedAPICategoryUserDefaults": ["UserDefaults", "@AppStorage"],
             "NSPrivacyAccessedAPICategorySystemBootTime": ["systemUptime", "mach_absolute_time"],
@@ -65,11 +71,13 @@ struct PrivacyManifestTests {
             "NSPrivacyAccessedAPICategoryActiveKeyboards": ["activeInputModes"],
         ]
         // ChatCore links statically into the app, so its code counts too.
-        let sources = try ["Mercury", "Packages/MercuryCore/Sources"].flatMap { root in
-            try FileManager.default
+        let roots = ["Mercury", "Shared", "MercuryWidgets", "Packages/MercuryCore/Sources"]
+        let sources = try roots.flatMap { root in
+            let paths = try FileManager.default
                 .subpathsOfDirectory(atPath: Self.repoRoot.appending(path: root).path)
                 .filter { $0.hasSuffix(".swift") }
-                .map { "\(root)/\($0)" }
+            try #require(!paths.isEmpty, "No Swift sources under \(root)")
+            return paths.map { "\(root)/\($0)" }
         }
         var used: Set<String> = []
         for path in sources {
@@ -81,7 +89,7 @@ struct PrivacyManifestTests {
                 used.insert(category)
             }
         }
-        #expect(!sources.isEmpty)
-        #expect(used.isSubset(of: Set(try Self.declaredReasons().keys)), "undeclared: \(used)")
+        let undeclared = used.subtracting(try Self.declaredReasons().keys)
+        #expect(undeclared.isEmpty, "undeclared: \(undeclared)")
     }
 }

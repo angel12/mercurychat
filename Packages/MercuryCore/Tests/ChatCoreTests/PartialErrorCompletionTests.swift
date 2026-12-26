@@ -11,16 +11,6 @@ import MercuryKit
 // land this turn, the text is already on screen (possibly split across
 // bubbles sealed at tool boundaries) and copying it would duplicate it.
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
-private func event(_ type: String, _ payload: String = "{}", session: String = "ab12cd34")
-    -> GatewayEvent
-{
-    GatewayEvent(type: type, sessionID: session, payload: json(payload))
-}
-
 private let partialError =
     #"{"text": "the answer", "status": "error", "error": "provider 500", "partial": true}"#
 

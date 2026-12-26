@@ -13,9 +13,8 @@ public protocol RelayChannel: AnyObject {
     /// that hasn't started going out (never inside one partly written); urgent frames
     /// keep their order among themselves.
     ///
-    /// False when the channel is gone, or when its send buffer is full (512 KB over all
-    /// queued bytes). An urgent frame is taken even when the buffer is full, so a pong
-    /// can always get out.
+    /// False when the channel is gone or its buffer is full. Urgent frames can use
+    /// a limited extra reserve. Refusal of any frame ends the channel.
     @discardableResult func write(_ frame: Data, urgent: Bool) -> Bool
     /// Drops every queued frame that hasn't started going out. A frame partly written
     /// finishes, so the byte stream stays frame-aligned. Used when a session ends: the
@@ -147,7 +146,8 @@ public final class RelaySession {
         send(.ping, Data([UInt8(seq & 0xFF), UInt8(seq >> 8 & 0xFF), UInt8(seq >> 16 & 0xFF), UInt8(seq >> 24 & 0xFF)]))
     }
 
-    /// Ends any session, telling the gadget, and closes the channel.
+    /// Immediate shutdown, including when background time expires. The goodbye is
+    /// best effort. A blocked or partial write may be lost, so EOF is also terminal.
     public func closeChannel(detail: String = "phone closed the relay") {
         close(reason: "peer", detail: detail)
         finish(closingChannel: true)
@@ -224,7 +224,8 @@ public final class RelaySession {
         state = .connecting
         socket.onOpen = { [weak self] in
             guard let self, self.generation == mine, self.state == .connecting else { return }
-            guard self.send(.opened) else { return }
+            // A stream failure can synchronously end the session inside write().
+            guard self.send(.opened), self.generation == mine, self.state == .connecting else { return }
             self.openedAt = self.now()
             self.state = .open
         }

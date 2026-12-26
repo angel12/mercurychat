@@ -56,6 +56,36 @@ import Testing
 
     // MARK: Tests
 
+    @Test func idleResetRetiresOnlyAdmissionsMissingFromTheSnapshot() {
+        var a = opened()
+        a.noteReceipt(queued("completed"))
+        #expect(a.classify(start("completed")) == .feed)
+        a.noteReceipt(queued("waiting"))
+        let followsWithoutQueue = a.noteTrackerReset(running: false)
+        #expect(!followsWithoutQueue)
+        #expect(a.holdsQueuedPrompt)
+        let snapshot = rows(("waiting", "queued", false))
+        let followsWithQueue = a.noteTrackerReset(running: false, idleQueue: snapshot)
+        #expect(!followsWithQueue)
+        #expect(a.holdsQueuedPrompt)
+        #expect(a.classify(start("waiting")) == .feed)
+        #expect(a.classify(complete("waiting")) == .feed)
+        #expect(a.phase == .finished)
+    }
+
+    @Test func completionSurvivesTheEarlyFrameLimit() {
+        var a = opened()
+        a.noteSubmitInFlight()
+        #expect(a.classify(start("mine")) == .hold)
+        for _ in 0..<2_100 { _ = a.classify(delta("mine")) }
+        #expect(a.classify(complete("mine")) == .hold)
+        let flushed = a.noteReceipt(queued("mine"))
+        #expect(flushed.count == 2_000)
+        #expect(flushed.first?.type == GatewayEvent.Kind.messageStart)
+        #expect(flushed.last?.type == GatewayEvent.Kind.messageComplete)
+        #expect(a.phase == .finished)
+    }
+
     @Test func aForeignTurnIsHeldWhileOursWaitsAndOurStartIsFedWithoutAList() {
         var a = opened()
         a.noteReceipt(queued("mine"))

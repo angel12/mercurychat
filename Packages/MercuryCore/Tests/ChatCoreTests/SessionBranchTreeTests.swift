@@ -71,8 +71,18 @@ struct SessionBranchTreeTests {
         let a = row("a", ["_branched_from": "b"])
         let b = row("b", ["_branched_from": "a"])
         let rows = SessionBranchTree.nestedRows([a, b])
-        #expect(Set(rows.map(\.summary.storedID)) == ["a", "b"])
-        #expect(rows.count == 2)
+        #expect(rows.map(\.id) == ["a", "b"])
+        #expect(rows.map(\.isNested) == [false, false])
+    }
+
+    @Test func onlyCycleMembersLoseTheirParents() {
+        let a = row("a", ["_branched_from": "b"])
+        let b = row("b", ["_branched_from": "c"])
+        let c = row("c", ["_branched_from": "a"])
+        let child = row("child", ["_branched_from": "b"])
+        let rows = SessionBranchTree.nestedRows([child, c, row("root"), b, a])
+        #expect(rows.map(\.id) == ["c", "root", "b", "child", "a"])
+        #expect(rows.map(\.isNested) == [false, false, false, true, false])
     }
 
     @Test func displayTitleFollowsBranchDisplayTitle() {

@@ -139,7 +139,6 @@ struct SidebarView: View {
     }
 
     private var tabSection: some View {
-        @Bindable var model = model
         return Section {
             Picker(
                 "Sidebar",
@@ -275,10 +274,7 @@ struct SidebarView: View {
         }
     }
 
-    /// Roster order matches the desktop: pinned first, then newest activity,
-    /// then name. Hidden bots are display-only hidden — the eye toggle
-    /// reveals them dimmed-in-place semantics are Phase 2; here they simply
-    /// join the list.
+    /// Show pinned bots first, then sort by activity and name.
     private var visibleBots: [BotSummary] {
         let query = botSearch.trimmingCharacters(in: .whitespaces).lowercased()
         return model.bots
@@ -485,7 +481,7 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func sessionRow(_ row: SessionListRow) -> some View {
-        let session = row.summary
+        let session = row.summary.scoped(to: model.selectedProfile)
         if model.resolvedSidebarTab == .voice {
             Button {
                 model.openVoice(
@@ -526,7 +522,7 @@ struct SidebarView: View {
     }
 
     private func sessionRowText(_ row: SessionListRow) -> some View {
-        let session = row.summary
+        let session = row.summary.scoped(to: model.selectedProfile)
         return
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -587,7 +583,7 @@ struct SidebarView: View {
                 } label: {
                     Label("Branch", systemImage: "arrow.triangle.branch")
                 }
-                .disabled(model.branchesInFlight.contains(session.storedID))
+                .disabled(model.branchesInFlight.contains(session.storedKey))
             }
             if !canonical {
                 Button {
@@ -607,7 +603,7 @@ struct SidebarView: View {
 
     /// The row is this window's open chat: its branch opens in its place.
     private func isOpenHere(_ session: SessionSummary) -> Bool {
-        if case .session(let open)? = navigation.route { return open.storedID == session.storedID }
+        if case .session(let open)? = navigation.route { return open.storedKey == session.storedKey }
         return false
     }
 

@@ -9,16 +9,23 @@ final class FakeLiveActivitySystem: VoiceLiveActivitySystem {
     private(set) var updates: [(id: String, content: VoiceActivityContent)] = []
     private(set) var ends: [String] = []
     private(set) var endAllCount = 0
+    private(set) var events: [String] = []
+    var endGate: (@MainActor () async -> Void)?
     var startError: (any Error)?
 
     func start(startedAt: Date, content: VoiceActivityContent) throws -> String {
         if let startError { throw startError }
         let id = "activity-\(starts.count)"
+        events.append("start \(id)")
         starts.append((id, startedAt, content))
         return id
     }
     func update(_ id: String, content: VoiceActivityContent) async { updates.append((id, content)) }
-    func end(_ id: String) async { ends.append(id) }
+    func end(_ id: String) async {
+        await endGate?()
+        ends.append(id)
+        events.append("end \(id)")
+    }
     func endAll() async { endAllCount += 1 }
 }
 

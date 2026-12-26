@@ -59,7 +59,11 @@ struct RelayFrameTests {
         var decoder = RelayFrameDecoder()
         var frames: [RelayFrame] = []
         for byte in stream { frames += decoder.feed(Data([byte])) }
-        #expect(frames.map(\.type.rawValue) == vectors.map(\.type))
+        let expected = try vectors.map { vector in
+            RelayFrame(try #require(RelayFrameType(rawValue: vector.type)), Data(hex: vector.payload_hex))
+        }
+        #expect(frames == expected)
+        #expect(decoder.error == nil)
     }
 
     @Test func waitsForTheWholeFrame() {

@@ -321,7 +321,6 @@ struct QueuedTrackerResetTests {
             #expect(service.eventsSinceCalls.map(\.lastSeen) == (sessionOpen ? [] : (replay ? [11, 11] : [11])))
             #expect(service.activatedIDs == (replay ? ["rt1"] : []))
 
-            gate.release()
             // Finish without cancellation: join guarantees every queued event
             // really applied before the negative assertion (also valid on RED).
             await controller.diagnosticFinishTrackerEvents()
@@ -339,8 +338,6 @@ struct QueuedTrackerResetTests {
             await controller.teardown()
             throw error
         }
-        gate.release()
-        await controller.diagnosticFinishTrackerEvents()
         await controller.teardown()
     }
 }

@@ -14,11 +14,10 @@ struct AppModelPasswordSignInTests {
     /// Holds the first password-login POST until the test releases it; later
     /// logins answer at once.
     final class LoginHold: @unchecked Sendable {
-        let reached = TestLatch()
-        private let released = DispatchSemaphore(value: 0)
+        let firstLogin = RequestHold()
         private let lock = NSLock()
         private var logins = 0
-        func release() { released.signal() }
+        func release() { firstLogin.release() }
         /// True for the first login (after the hold), false for later ones.
         func arrive() -> Bool {
             lock.lock()
@@ -26,8 +25,7 @@ struct AppModelPasswordSignInTests {
             let first = logins == 1
             lock.unlock()
             guard first else { return false }
-            reached.signal()
-            _ = released.wait(timeout: .now() + 10)
+            firstLogin.wait()
             return true
         }
     }
@@ -61,21 +59,6 @@ struct AppModelPasswordSignInTests {
         }
     }
 
-    /// Snapshot the UserDefaults keys a ready-time save writes.
-    static func snapshotDefaults() -> [(String, Any?)] {
-        ["lastServer", "savedServers"].map { ($0, UserDefaults.standard.object(forKey: $0)) }
-    }
-
-    static func restore(_ prior: [(String, Any?)]) {
-        for (key, value) in prior {
-            if let value {
-                UserDefaults.standard.set(value, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
-    }
-
     /// Connect to the gated server and wait for its password form.
     static func presentSignIn(_ model: AppModel, endpoint: ServerEndpoint) async -> Bool {
         await model.connect(endpoint: endpoint, credentials: nil)
@@ -90,31 +73,24 @@ struct AppModelPasswordSignInTests {
         defer { server.stop() }
 
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
-        let prior = Self.snapshotDefaults()
-        defer {
-            hold.release()
-            try? store.deleteToken(for: endpoint)
-            Self.restore(prior)
-        }
+        defer { hold.release() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
-        #expect(await Self.presentSignIn(model, endpoint: endpoint), "no sign-in form")
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try #require(await Self.presentSignIn(model, endpoint: endpoint), "no sign-in form")
 
         let signing = Task { await model.signIn(username: "spencer", password: "pw") }
-        #expect(await hold.reached.wait(), "the login never reached the server")
+        try #require(await hold.firstLogin.reached.wait(), "the login never reached the server")
         model.cancelPasswordLogin()
         hold.release()
         await signing.value
-        // A late connect would reach ready (and save) on the pump's time.
-        try? await Task.sleep(for: .milliseconds(300))
 
         #expect(model.connection == nil, "the abandoned sign-in connected anyway")
         #expect(model.phase == .stopped)
         #expect(model.connectError == nil, "the abandoned sign-in painted an error")
         #expect(model.pendingPasswordLogin == nil)
-        #expect(store.credentials(for: endpoint) == nil, "the abandoned session was saved")
+        #expect(model.savedCredentials(for: endpoint) == nil, "the abandoned session was saved")
         #expect(!model.savedServers.contains { $0.urlString == endpoint.key })
     }
 
@@ -137,35 +113,29 @@ struct AppModelPasswordSignInTests {
 
         let endpointA = try ServerEndpoint.parse("http://127.0.0.1:\(serverA.port)").endpoint
         let endpointB = try ServerEndpoint.parse("http://127.0.0.1:\(serverB.port)").endpoint
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
-        let prior = Self.snapshotDefaults()
-        defer {
-            hold.release()
-            for endpoint in [endpointA, endpointB] { try? store.deleteToken(for: endpoint) }
-            Self.restore(prior)
-        }
+        defer { hold.release() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
-        #expect(await Self.presentSignIn(model, endpoint: endpointA), "no sign-in form")
+        let fixture = LoginFixture([endpointA, endpointB])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try #require(await Self.presentSignIn(model, endpoint: endpointA), "no sign-in form")
 
         let signing = Task { await model.signIn(username: "spencer", password: "pw") }
-        #expect(await hold.reached.wait(), "the login never reached the server")
+        try #require(await hold.firstLogin.reached.wait(), "the login never reached the server")
 
         // A Recent-servers tap while A's login is still out.
         await model.connect(endpoint: endpointB, credentials: .sessionToken("synthetic-b"))
         let readyOnB = await eventually { model.phase == .ready(isReconnect: false) }
-        #expect(readyOnB, "B never reached ready (phase: \(model.phase))")
+        try #require(readyOnB, "B never reached ready (phase: \(model.phase))")
 
         hold.release()
         await signing.value
-        try? await Task.sleep(for: .milliseconds(300))
 
         #expect(model.connection != nil, "A's late sign-in tore down the connection to B")
         #expect(model.endpoint == endpointB)
         #expect(model.phase == .ready(isReconnect: false))
         #expect(model.connectError == nil, "A's late sign-in painted an error over B")
-        #expect(store.credentials(for: endpointA) == nil, "A's abandoned session was saved")
+        #expect(model.savedCredentials(for: endpointA) == nil, "A's abandoned session was saved")
     }
 
     /// Back, then a fresh sign-in to the same server that completes first:
@@ -177,37 +147,32 @@ struct AppModelPasswordSignInTests {
         defer { server.stop() }
 
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
-        let prior = Self.snapshotDefaults()
-        defer {
-            hold.release()
-            try? store.deleteToken(for: endpoint)
-            Self.restore(prior)
-        }
+        defer { hold.release() }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
-        #expect(await Self.presentSignIn(model, endpoint: endpoint), "no sign-in form")
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try #require(await Self.presentSignIn(model, endpoint: endpoint), "no sign-in form")
 
         let first = Task { await model.signIn(username: "spencer", password: "old") }
-        #expect(await hold.reached.wait(), "the login never reached the server")
+        try #require(await hold.firstLogin.reached.wait(), "the login never reached the server")
         model.cancelPasswordLogin()
 
-        #expect(await Self.presentSignIn(model, endpoint: endpoint), "no second sign-in form")
+        try #require(await Self.presentSignIn(model, endpoint: endpoint), "no second sign-in form")
         await model.signIn(username: "spencer", password: "new")
         let saved = await eventually {
             model.savedServers.contains { $0.urlString == endpoint.key }
         }
-        #expect(saved, "the replacement sign-in never reached ready (phase: \(model.phase))")
+        try #require(saved, "the replacement sign-in never reached ready (phase: \(model.phase))")
 
+        let replacement = try #require(model.connection)
         hold.release()
         await first.value
-        try? await Task.sleep(for: .milliseconds(300))
 
-        #expect(model.connection != nil, "the late sign-in tore down the replacement")
+        #expect(model.connection === replacement, "the late sign-in tore down the replacement")
         #expect(model.phase == .ready(isReconnect: false))
         #expect(model.connectError == nil, "the late sign-in painted an error")
-        guard case .password(let session)? = store.credentials(for: endpoint) else {
+        guard case .password(let session)? = model.savedCredentials(for: endpoint) else {
             Issue.record("no password credentials were persisted")
             return
         }

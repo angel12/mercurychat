@@ -44,21 +44,9 @@ final class VoiceConversationHost {
         return "Voice conversation"
     }
 
-    static let needsInputStatus = VoiceActivityPhase.needsInput.label
-
     /// The background bar's status line.
     var barStatus: String {
-        Self.activityPhase(
-            needsInput: controller.needsInput, waiting: controller.isWaitingForTurn,
-            reconnecting: !controller.connectionHealthy, state: controller.voiceState
-        ).label
-    }
-
-    /// The status line for a healthy connection: the phase's label. The
-    /// instance `barStatus` also folds in a dropped gateway ("Reconnecting").
-    static func barStatus(needsInput: Bool, waiting: Bool, state: ConversationUIState) -> String {
-        activityPhase(needsInput: needsInput, waiting: waiting, reconnecting: false, state: state)
-            .label
+        activityContent.phase.label
     }
 
     /// A prompt waiting on the user outranks everything: from another

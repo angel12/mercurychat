@@ -25,30 +25,6 @@ struct VoiceActivityPhaseTests {
         #expect(p(false, false, false, state(.speaking)) == .speaking)
     }
 
-    @Test func barStatusIsThePhaseLabel() {
-        for needsInput in [false, true] {
-            for waiting in [false, true] {
-                for status: ConversationStatus in [
-                    .idle, .listening, .transcribing, .thinking, .speaking,
-                ] {
-                    for muted in [false, true] {
-                        for paused in [false, true] {
-                            let s = state(status, muted: muted, paused: paused)
-                            #expect(
-                                VoiceConversationHost.barStatus(
-                                    needsInput: needsInput, waiting: waiting, state: s)
-                                    == VoiceConversationHost.activityPhase(
-                                        needsInput: needsInput, waiting: waiting,
-                                        reconnecting: false, state: s
-                                    ).label)
-                        }
-                    }
-                }
-            }
-        }
-        #expect(VoiceConversationHost.needsInputStatus == VoiceActivityPhase.needsInput.label)
-    }
-
     @Test func labels() {
         let all: [VoiceActivityPhase] = [
             .listening, .transcribing, .thinking, .speaking, .waiting, .needsInput, .paused,

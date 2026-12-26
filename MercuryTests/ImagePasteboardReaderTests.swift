@@ -1,31 +1,9 @@
 #if os(macOS)
     import AppKit
     import ChatCore
-    import CoreGraphics
+    import Darwin
     import Foundation
-    import ImageIO
     import Testing
-    import UniformTypeIdentifiers
-
-    // NOTE: no `import Mercury` — the app has no module; this test bundle
-    // compiles Mercury/ImagePasteboardReader.swift directly (project.yml).
-
-    /// Generate a solid-color PNG of the given pixel size.
-    private func pngData(width: Int = 10, height: Int = 10) -> Data {
-        let context = CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        context.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let image = context.makeImage()!
-        let data = NSMutableData()
-        let destination = CGImageDestinationCreateWithData(
-            data, UTType.png.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(destination, image, nil)
-        CGImageDestinationFinalize(destination)
-        return data as Data
-    }
 
     /// A fresh private pasteboard per test, so tests never fight over
     /// `NSPasteboard.general` or each other. Headless-safe on macOS.
@@ -46,20 +24,33 @@
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension("png")
-            try pngData().write(to: url)
+            try imageData().write(to: url)
             defer { try? FileManager.default.removeItem(at: url) }
 
             pasteboard.writeObjects([url as NSURL])
 
+            // Backdate atime, then prove a real read moves it on this volume.
+            // Set the baseline after pasteboard setup to isolate classification.
+            var times = [timeval(tv_sec: 1, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+            try #require(utimes(url.path, &times) == 0)
+            func accessTime() throws -> time_t {
+                var info = stat()
+                try #require(stat(url.path, &info) == 0)
+                return info.st_atimespec.tv_sec
+            }
+            let baseline = try accessTime()
             let contents = ImagePasteboardReader.read(pasteboard)
+            #expect(try accessTime() == baseline)
+            _ = try Data(contentsOf: url)
+            try #require(try accessTime() > baseline, "Filesystem did not record the control read")
             #expect(contents.imageURLs.count == 1)
             #expect(contents.imageURLs.first?.lastPathComponent == url.lastPathComponent)
             #expect(contents.rawImage == nil)
         }
 
-        @Test func rawImageDataWithNoFileURLIsCarriedAsBytes() {
+        @Test func rawImageDataWithNoFileURLIsCarriedAsBytes() throws {
             let pasteboard = makeTestPasteboard()
-            let data = pngData()
+            let data = try imageData()
             pasteboard.setData(data, forType: .png)
 
             let contents = ImagePasteboardReader.read(pasteboard)
@@ -91,20 +82,20 @@
         @Test func mixedCopyKeepsImagesAndFilesSeparate() throws {
             let pasteboard = makeTestPasteboard()
             let dir = FileManager.default.temporaryDirectory
-            let png = dir.appendingPathComponent("p-\(UUID().uuidString).png")
-            let txt = dir.appendingPathComponent("t-\(UUID().uuidString).txt")
-            try pngData().write(to: png)
-            try Data("x".utf8).write(to: txt)
+            let id = UUID().uuidString
+            let images = ["z", "a"].map { dir.appendingPathComponent("\(id)-\($0).png") }
+            let files = ["y", "b"].map { dir.appendingPathComponent("\(id)-\($0).txt") }
             defer {
-                try? FileManager.default.removeItem(at: png)
-                try? FileManager.default.removeItem(at: txt)
+                for url in images + files { try? FileManager.default.removeItem(at: url) }
             }
-
-            pasteboard.writeObjects([png as NSURL, txt as NSURL])
+            for url in images { try imageData().write(to: url) }
+            for url in files { try Data("x".utf8).write(to: url) }
+            let urls = [files[0], images[0], files[1], images[1]]
+            try #require(pasteboard.writeObjects(urls as [NSURL]))
 
             let contents = ImagePasteboardReader.read(pasteboard)
-            #expect(contents.imageURLs == [png])
-            #expect(contents.fileURLs == [txt])
+            #expect(contents.imageURLs == images)
+            #expect(contents.fileURLs == files)
             #expect(contents.rawImage == nil)
         }
 
@@ -123,7 +114,7 @@
 
             pasteboard.writeObjects([url as NSURL])
             // Simulate Finder placing the file's icon alongside the URL.
-            pasteboard.setData(pngData(), forType: .png)
+            pasteboard.setData(try imageData(), forType: .png)
 
             let contents = ImagePasteboardReader.read(pasteboard)
             #expect(contents.fileURLs == [url])
@@ -149,10 +140,10 @@
         /// often, the image's source `https:` URL as a sidecar. Only FILE URLs
         /// signal "the user copied a file, whose icon these bytes are" — a web
         /// URL says the opposite, so the bytes are the image to attach.
-        @Test func rawImageWithAWebURLSidecarIsStillAttached() {
+        @Test func rawImageWithAWebURLSidecarIsStillAttached() throws {
             let pasteboard = makeTestPasteboard()
             pasteboard.writeObjects([NSURL(string: "https://example.com/cat.png")!])
-            pasteboard.setData(pngData(), forType: .png)
+            pasteboard.setData(try imageData(), forType: .png)
 
             let contents = ImagePasteboardReader.read(pasteboard)
             #expect(contents.rawImage != nil)
@@ -215,7 +206,7 @@
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("paste-ok-\(UUID().uuidString)")
                 .appendingPathExtension("png")
-            try pngData().write(to: url)
+            try imageData().write(to: url)
             defer { try? FileManager.default.removeItem(at: url) }
 
             pasteboard.writeObjects([url as NSURL])
@@ -231,15 +222,18 @@
             #expect(composer.error == nil)
         }
 
-        @Test func pastedRawBytesAreStagedWithoutAFilename() async {
+        @Test func pastedRawPNGPreservesBytesAndGetsDefaultFilename() async throws {
             let pasteboard = makeTestPasteboard()
-            pasteboard.setData(pngData(), forType: .png)
+            let bytes = try imageData()
+            try #require(pasteboard.setData(bytes, forType: .png))
 
             let composer = ComposerAttachments()
             #expect(composer.pasteAttachments(from: pasteboard))
             await settle(composer)
 
-            #expect(composer.items.count == 1)
+            try #require(composer.items.count == 1)
+            #expect(composer.items[0].filename == "image.png")
+            #expect(composer.items[0].data == bytes)
             #expect(composer.error == nil)
         }
 
@@ -269,20 +263,20 @@
         }
 
         /// One batch, one reservation over both buckets, staged in
-        /// pasteboard order (images first, then files).
+        /// images-first order even when the text file comes first.
         @Test func mixedPasteStagesImagesAndFilesInOneBatch() async throws {
             let pasteboard = makeTestPasteboard()
             let dir = FileManager.default.temporaryDirectory
             let png = dir.appendingPathComponent("paste-mix-\(UUID().uuidString).png")
             let txt = dir.appendingPathComponent("paste-mix-\(UUID().uuidString).txt")
-            try pngData().write(to: png)
+            try imageData().write(to: png)
             try Data("x".utf8).write(to: txt)
             defer {
                 try? FileManager.default.removeItem(at: png)
                 try? FileManager.default.removeItem(at: txt)
             }
 
-            pasteboard.writeObjects([png as NSURL, txt as NSURL])
+            try #require(pasteboard.writeObjects([txt as NSURL, png as NSURL]))
 
             let composer = ComposerAttachments()
             #expect(composer.pasteAttachments(from: pasteboard))
@@ -304,14 +298,14 @@
             let dir = FileManager.default.temporaryDirectory
             let png = dir.appendingPathComponent("cap-\(UUID().uuidString).png")
             let txt = dir.appendingPathComponent("cap-\(UUID().uuidString).txt")
-            try pngData().write(to: png)
+            try imageData().write(to: png)
             try Data("x".utf8).write(to: txt)
             defer {
                 try? FileManager.default.removeItem(at: png)
                 try? FileManager.default.removeItem(at: txt)
             }
 
-            pasteboard.writeObjects([png as NSURL, txt as NSURL])
+            try #require(pasteboard.writeObjects([txt as NSURL, png as NSURL]))
 
             let composer = ComposerAttachments()
             for index in 0..<4 {

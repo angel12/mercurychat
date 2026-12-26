@@ -2,23 +2,9 @@ import Foundation
 import MercuryKit
 import Testing
 
-
-/// Issue #75 (audit finding R23) — snapshot/replay ordering on reconnect.
-///
-/// `connectionBecameReady` used to take a `session.resume` **snapshot**,
-/// apply every **replayed event** newer than the watermark, and then
-/// reconcile the prompt sheets **from that same snapshot**. The snapshot is
-/// necessarily older than the events, so reconciling from it last let a stale
-/// fact overwrite a newer one in both directions: a question that arrived
-/// during the outage was cleared, or one that was answered during it was put
-/// back on screen. The live socket could not repair either mistake — the
-/// corrective frame is usually the same frame the batch already carried, and
-/// the seq watermark drops it as a duplicate when the held events drain.
-///
-/// The fix reads prompt state **after** the batch, from `session.activate`,
-/// and the batch is only applied once that read has succeeded and been
-/// identity-checked. These tests pin that order, both directions of the
-/// original bug, and every path where the second read is unusable.
+/// A resume snapshot predates the replay. Reconciling from it last could
+/// erase a new question or restore one already answered, and the watermark
+/// suppresses redelivery. Verify the post-batch activation before applying events.
 @MainActor
 @Suite("R23 resume snapshot vs replay ordering")
 struct R23ReplayOrderingTests {
@@ -72,6 +58,22 @@ struct R23ReplayOrderingTests {
                 pendingApproval: pendingApproval, pendingClarify: pendingClarify))
     }
 
+    @Test(arguments: [true, false])
+    func lateColdResumeRespectsAnotherOwner(adopted: Bool) async throws {
+        let service = ScriptedSessionService()
+        let controller = try await openedController(service: service)
+        service.enqueueResume(Fixtures.resumeResult(runtimeID: "new", storedID: Self.storedID))
+        let gate = CallGate()
+        service.resumeGate = gate
+        let ready = Task { await controller.connectionBecameReady(isReconnect: true) }
+        await gate.waitUntilEntered()
+        await controller.teardown()
+        controller.isHeldElsewhere = { claims in adopted && claims.contains(.runtime("new")) }
+        await gate.release()
+        await ready.value
+        #expect(service.closedIDs == (adopted ? [Self.runtimeID] : [Self.runtimeID, "new"]))
+    }
+
     // MARK: An older snapshot must not clear a newly replayed prompt
 
     @Test("a question raised during the outage is on screen after the reconnect")
@@ -99,6 +101,7 @@ struct R23ReplayOrderingTests {
         #expect(service.eventsSinceCalls.map(\.lastSeen) == [Self.watermark, 11])
         // The prompt read is taken after the batch, not instead of it.
         #expect(service.activatedIDs == [Self.runtimeID])
+        await controller.teardown()
     }
 
     @Test("an approval raised during the outage is on screen after the reconnect")
@@ -122,6 +125,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.approval?.command == "rm -rf /tmp/build")
         #expect(controller.approval?.requestID == "a1")
+        await controller.teardown()
     }
 
     // MARK: An older snapshot must not resurrect a resolved prompt
@@ -145,6 +149,7 @@ struct R23ReplayOrderingTests {
         await controller.connectionBecameReady(isReconnect: true)
 
         #expect(controller.clarify == nil)
+        await controller.teardown()
     }
 
     @Test("a superseded approval is not restored over the newer one")
@@ -168,6 +173,7 @@ struct R23ReplayOrderingTests {
         await controller.connectionBecameReady(isReconnect: true)
 
         #expect(controller.approval?.command == "git push --force")
+        await controller.teardown()
     }
 
     /// The counterexample that defeats every scheme which classifies replayed
@@ -197,6 +203,7 @@ struct R23ReplayOrderingTests {
         await controller.connectionBecameReady(isReconnect: true)
 
         #expect(controller.approval == nil)
+        await controller.teardown()
     }
 
     // MARK: A request racing the prompt read — before and after it
@@ -236,6 +243,7 @@ struct R23ReplayOrderingTests {
         // epoch (discarding an answer in flight) and re-spoken the notice.
         #expect(controller.approval?.command == "deploy")
         #expect(controller.approval?.requestID == "a1")
+        await controller.teardown()
     }
 
     @Test("a request that misses the read is still presented by the drain")
@@ -265,6 +273,7 @@ struct R23ReplayOrderingTests {
         // The read cleared the sheets; the held frame is newer than the read
         // and must not be dropped by that clear.
         #expect(controller.approval?.command == "later")
+        await controller.teardown()
     }
 
     // MARK: The prompt read fails — the batch must leave no trace
@@ -310,6 +319,7 @@ struct R23ReplayOrderingTests {
         // …and the held frame was neither dropped nor swallowed by a
         // watermark the discarded batch would have advanced.
         #expect(controller.clarify?.requestID == "q-live")
+        await controller.teardown()
     }
 
     // MARK: Identity and epoch across the read
@@ -336,6 +346,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.approval?.command == "make install")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     @Test("a backend restart discovered after the prompt read is refused")
@@ -358,6 +369,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.approval?.command == "make install")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     @Test("an unrecognised prompt-read payload is refused, not read as empty")
@@ -386,6 +398,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.approval?.command == "make install")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     /// The envelope can be perfect and the prompt field still unusable. A
@@ -419,6 +432,7 @@ struct R23ReplayOrderingTests {
         // authority, and the batch is discarded with the read.
         #expect(controller.clarify?.requestID == "q0")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     @Test("a non-object approval is refused, not presented as an empty sheet")
@@ -438,6 +452,7 @@ struct R23ReplayOrderingTests {
 
         #expect(controller.approval?.command == "make install")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     // MARK: Absent pending keys are a valid answer, not a missing one
@@ -470,6 +485,7 @@ struct R23ReplayOrderingTests {
         // The batch was applied, so this took the replay path rather than
         // failing the read.
         #expect(controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     // MARK: Paths with no usable replay
@@ -491,6 +507,7 @@ struct R23ReplayOrderingTests {
         #expect(service.activatedIDs.isEmpty)
         #expect(controller.approval?.command == "make install")
         #expect(!controller.devMessages.contains { $0.text == "batched" })
+        await controller.teardown()
     }
 
     @Test("without a replay contract the resume snapshot stays authoritative")
@@ -506,6 +523,7 @@ struct R23ReplayOrderingTests {
 
         #expect(service.activatedIDs.isEmpty)
         #expect(controller.approval?.command == "make install")
+        await controller.teardown()
     }
 
     // MARK: Preservation
@@ -526,6 +544,7 @@ struct R23ReplayOrderingTests {
         await controller.connectionBecameReady(isReconnect: true)
 
         #expect(controller.approval?.command == "sudo reboot")
+        await controller.teardown()
     }
 
     @Test("a sheet the registry no longer lists is still cleared")
@@ -546,6 +565,7 @@ struct R23ReplayOrderingTests {
         await controller.connectionBecameReady(isReconnect: true)
 
         #expect(controller.clarify == nil)
+        await controller.teardown()
     }
 
     @Test("a pending question survives a successful or unavailable recheck", arguments: [true, false])
@@ -578,6 +598,7 @@ struct R23ReplayOrderingTests {
         await ready.value
 
         #expect(controller.clarify?.requestID == "q2")
+        await controller.teardown()
     }
 
     @Test("a legacy prompt answered during the read stays closed", arguments: [false, true])
@@ -601,6 +622,7 @@ struct R23ReplayOrderingTests {
         controller.handle(event: Fixtures.event(ask))  // duplicate still fails the seq gate
         #expect(controller.clarify == nil)
         #expect(controller.approval == nil)
+        await controller.teardown()
     }
 
     @Test("a question arriving during the recheck survives its empty snapshot")
@@ -628,5 +650,6 @@ struct R23ReplayOrderingTests {
         await second.release()
         await ready.value
         #expect(controller.clarify?.requestID == "new")
+        await controller.teardown()
     }
 }

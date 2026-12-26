@@ -99,13 +99,14 @@ struct AuthorityChatTests {
         let model = AppModel(tokenStore: store)
         await model.connect(endpoint: endpoint, credentials: nil)
         let ready = await eventually {
-            if case .ready = model.phase { return true }
+            if case .ready = model.phase { return model.sessionTools.isAuthority }
             return false
         }
         try #require(ready)
         let chat = try #require(model.openChat(profile: profile))
         await chat.begin(.create(cwd: nil, title: nil))
         try #require(chat.runtimeID == "local-abc")
+        try #require(chat.sessionTools.isAuthority)
         return (
             chat, server,
             {
@@ -202,6 +203,28 @@ struct AuthorityChatTests {
         #expect(Set(ids).count == 1)
     }
 
+    @Test func scrollHoldBuffersOnlyTranscriptWhileAuthorityPromptsSettle() async throws {
+        let (chat, _, cleanup) = try await openChat(Script())
+        defer { cleanup() }
+        func apply(_ type: String, _ payload: JSONValue) {
+            chat.handle(event: GatewayEvent(type: type, sessionID: "local-abc", payload: payload))
+        }
+        chat.setTranscriptHold(true)
+        apply("message.delta", ["text": "one"])
+        apply("approval.request", ["prompt_id": "a", "execution_generation": 2, "command": "ls", "choices": ["once"]])
+        apply("clarify.request", ["prompt_id": "q", "execution_generation": 2, "question": "Where?"])
+        #expect(chat.store.pendingApproval?.requestID == "a")
+        #expect(chat.store.pendingClarify?.requestID == "q")
+        apply("message.delta", ["text": "two"])
+        apply("approval.settled", ["prompt_id": "a"])
+        apply("clarify.settled", ["prompt_id": "q"])
+        #expect(chat.store.pendingApproval == nil)
+        #expect(chat.store.pendingClarify == nil)
+        #expect(assistantTexts(chat).isEmpty)
+        chat.setTranscriptHold(false)
+        #expect(assistantTexts(chat) == ["onetwo"])
+    }
+
     @Test func anEventApprovalIsAnsweredByPromptID() async throws {
         let script = Script()
         script.set("approval.respond", .result(["status": "resolved"]))
@@ -211,8 +234,9 @@ struct AuthorityChatTests {
         server.pushEvent(
             "approval.request", sessionID: "local-abc",
             payload: ["prompt_id": "p1", "execution_generation": 2, "command": "rm x", "choices": ["once", "deny"]])
-        let approval = try #require(
-            await eventuallyValue { chat.store.pendingApproval })
+        try await waitForMarker(server, chat)
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(approval.requestID == "p1")
         #expect(await chat.respondApproval(approval, choice: "deny"))
 
         let sent = try #require(requests(server, "approval.respond").last)
@@ -232,7 +256,8 @@ struct AuthorityChatTests {
         await chat.submit("draft")
         let echo = try #require(users(chat).first)
         pushQueue(server, [["admission_id": "a1", "sequence": 1, "status": "queued", "text": "draft", "controls": ["replace"]]])
-        let row = try #require(await eventuallyValue { chat.store.queue.first })
+        try await waitForMarker(server, chat)
+        let row = try #require(chat.store.queue.first { $0.admissionID == "a1" })
 
         #expect(await chat.editQueued(row, text: "final") == nil)
         let replaced = try #require(requests(server, "prompt.replace_queued").last)
@@ -242,7 +267,8 @@ struct AuthorityChatTests {
         #expect(chat.store.admissionID(forEcho: echo.id) == "a2")
 
         pushQueue(server, [["admission_id": "a2", "sequence": 2, "status": "queued", "text": "final", "controls": ["replace"]]])
-        let edited = try #require(await eventuallyValue { chat.store.queue.first { $0.admissionID == "a2" } })
+        try await waitForMarker(server, chat)
+        let edited = try #require(chat.store.queue.first { $0.admissionID == "a2" })
         await chat.removeQueued(edited)
         #expect(requests(server, "prompt.cancel").last?.params == ["session_id": "local-abc", "admission_id": "a2"])
         server.pushEvent(
@@ -305,7 +331,6 @@ struct AuthorityChatTests {
         #expect(requests(server, "session.account_usage").last?.params["session_id"] == "local-abc")
 
         script.set("session.account_usage", .error(code: -32601, message: "unknown method"))
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
         _ = try? await chat.loadAccountUsage()
         #expect(!chat.sessionTools.isAvailable(.accountUsage))
     }
@@ -317,7 +342,6 @@ struct AuthorityChatTests {
         ]]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         let worktrees = await chat.loadWorktrees()
         #expect(worktrees.map(\.path) == ["/srv/repo-feature"])
@@ -338,7 +362,6 @@ struct AuthorityChatTests {
         ], "delegations": []]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         let roster = try await chat.loadSubagents()
         #expect(roster.subagents.map(\.id) == ["sa1"])
@@ -362,7 +385,6 @@ struct AuthorityChatTests {
         script.set("subagent.interrupt", .result(["found": true]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         let tail = try await chat.loadSubagentTail("sa1")
         #expect(tail == SubagentTail(available: true, text: "step 3", truncated: false))
@@ -394,7 +416,6 @@ struct AuthorityChatTests {
         script.set("rollback.diff", .result(["stat": " a.txt | 2 +-", "diff": "-old\n+new"]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         let list = try await chat.loadCheckpoints()
         #expect(list.enabled)
@@ -418,7 +439,6 @@ struct AuthorityChatTests {
         script.set("rollback.restore", .result(["success": true, "history_removed": 0]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         server.pushEvent(
             "message.start", sessionID: "local-abc", payload: ["execution_generation": 2, "turn_id": "t1"])
@@ -447,7 +467,6 @@ struct AuthorityChatTests {
         script.setHistory(firstTurn + secondTurn)
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
         await chat.retryHistory()  // hydrate from the REST page
         #expect(users(chat).map(\.text) == ["first ask", "second ask"])
 
@@ -495,11 +514,15 @@ struct AuthorityChatTests {
         #expect(users(chat).map(\.text) == ["first ask", "second ask"])
         let fetchesBefore = script.historyFetchCount
 
-        script.setHistory(firstTurn)
         // Not a rewind: a rename leaves the transcript alone.
         server.pushEvent(
             "session.updated", sessionID: "local-abc",
             payload: ["operation": "title", "title": "Renamed", "revision": 4])
+        try await waitForMarker(server, chat)
+        #expect(script.historyFetchCount == fetchesBefore)
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+
+        script.setHistory(firstTurn)
         server.pushEvent(
             "session.updated", sessionID: "local-abc",
             payload: ["operation": "rewind", "rewound_count": 2, "revision": 5, "execution_generation": 3])
@@ -634,8 +657,7 @@ struct AuthorityChatTests {
             "session.updated", sessionID: "other-session",
             payload: ["operation": "rewind", "rewound_count": 2])
         // A later event for this chat proves the first was handled.
-        server.pushEvent("session.title", sessionID: "local-abc", payload: ["title": "Marker"])
-        #expect(await eventually { chat.store.title == "Marker" })
+        try await waitForMarker(server, chat)
         #expect(script.historyFetchCount == fetchesBefore)
         #expect(users(chat).map(\.text) == ["first ask"])
     }
@@ -652,7 +674,6 @@ struct AuthorityChatTests {
         script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
         await chat.retryHistory()
 
         await chat.submit("second ask")
@@ -690,7 +711,6 @@ struct AuthorityChatTests {
         script.setHistory(firstTurn + secondTurn, hasMore: true)
         let (chat, _, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
         await chat.retryHistory()
         #expect(chat.canLoadOlder)
 
@@ -730,7 +750,6 @@ struct AuthorityChatTests {
         script.set("rollback.restore", .held(.result(["success": true, "history_removed": 2]), gate))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
         await chat.retryHistory()
 
         let restore = Task { try await chat.restoreCheckpoint("h1") }
@@ -760,7 +779,6 @@ struct AuthorityChatTests {
         script.set("rollback.restore", .held(.result(["success": true, "history_removed": 0]), gate))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         let first = Task { try await chat.restoreCheckpoint("h1") }
         #expect(await gate.reached.wait())
@@ -783,7 +801,6 @@ struct AuthorityChatTests {
         script.set("rollback.restore", .result(["success": false, "error": "nope"]))
         let (chat, _, cleanup) = try await openChat(script)
         defer { cleanup() }
-        chat.sessionTools.connectionReady(isAuthority: true, isReconnect: false)
 
         do {
             _ = try await chat.restoreCheckpoint("h")
@@ -795,12 +812,10 @@ struct AuthorityChatTests {
         }
     }
 
-    /// Poll until `body` yields a value (main-actor state fed by the event pump).
-    private func eventuallyValue<T>(_ body: @MainActor () -> T?) async -> T? {
-        for _ in 0..<100 {
-            if let value = body() { return value }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        return nil
+    /// A distinct title on the same socket fences all preceding events.
+    private func waitForMarker(_ server: HermesTestServer, _ chat: ChatController) async throws {
+        let marker = UUID().uuidString
+        server.pushEvent("session.title", sessionID: "local-abc", payload: ["title": .string(marker)])
+        try #require(await eventually { chat.store.title == marker })
     }
 }

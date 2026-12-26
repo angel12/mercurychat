@@ -53,6 +53,8 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
 
     private var outcome: VoiceAudioOutcome?
     private var waiters: [CheckedContinuation<VoiceAudioOutcome, Never>] = []
+    var waitingForAudio: Bool { !waiters.isEmpty }
+    private var timeoutTask: Task<Void, Never>?
     private var audioActive = false
     private var systemMuted = false
     /// Mutes this center asked the system for, oldest first: their performs
@@ -61,7 +63,8 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     /// The latest end request still in flight: the next start waits for it,
     /// since CallKit (one call group) can refuse a start while the old call
     /// is still up.
-    private var pendingEnd: Task<Void, Never>?
+    private(set) var pendingEnd: Task<Void, Never>?
+    private var startRequested = false
     /// The current call, once the system refused to start it: CallKit never
     /// created it, so later mute and end requests for it are skipped.
     private var failedCall: UUID?
@@ -75,6 +78,8 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
         self.sleep = sleep
         system?.events = self
     }
+
+    deinit { timeoutTask?.cancel() }
 
     func startCall(displayName: String) {
         endCall()
@@ -90,6 +95,7 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
             await priorEnd?.value
             // Superseded while the old call was ending: never start it.
             guard self?.currentCall == call else { return }
+            self?.startRequested = true
             do {
                 try await system.requestStart(call, displayName: displayName)
             } catch {
@@ -100,8 +106,9 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
         }
         let timeout = activationTimeout
         let sleep = self.sleep
-        Task { [weak self] in
+        timeoutTask = Task { [weak self] in
             await sleep(timeout)
+            guard !Task.isCancelled else { return }
             self?.resolve(.timedOut, for: call)
         }
     }
@@ -116,7 +123,7 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     /// the system's echo of this end is recognised as stale.
     func endCall() {
         guard let call = currentCall else { return }
-        let started = call != failedCall
+        let started = startRequested && call != failedCall
         clear(releasingWaitersWith: .unavailable)
         guard started, let system else { return }
         pendingEnd = Task { try? await system.requestEnd(call) }
@@ -130,12 +137,13 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     }
 
     /// The controller's mute changed; mirror it in the system call UI.
-    func syncMute(_ muted: Bool) {
+    @discardableResult
+    func syncMute(_ muted: Bool) -> Task<Void, Never>? {
         guard let call = currentCall, call != failedCall, muted != systemMuted, let system
-        else { return }
+        else { return nil }
         systemMuted = muted
         requestedMutes.append(muted)
-        Task { [weak self] in
+        return Task { [weak self] in
             do {
                 try await system.requestMute(call, muted: muted)
             } catch {
@@ -194,6 +202,8 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     private func resolve(_ result: VoiceAudioOutcome, for call: UUID) {
         guard call == currentCall, outcome == nil else { return }
         outcome = result
+        timeoutTask?.cancel()
+        timeoutTask = nil
         let pending = waiters
         waiters = []
         for waiter in pending { waiter.resume(returning: result) }
@@ -201,10 +211,13 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
 
     private func clear(releasingWaitersWith result: VoiceAudioOutcome) {
         currentCall = nil
+        startRequested = false
         failedCall = nil
         outcome = nil
         audioActive = false
         requestedMutes = []
+        timeoutTask?.cancel()
+        timeoutTask = nil
         let pending = waiters
         waiters = []
         for waiter in pending { waiter.resume(returning: result) }

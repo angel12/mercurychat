@@ -8,11 +8,8 @@ import SwiftUI
     import UIKit
 #endif
 
-/// The status card above the composer: the session's goal and its
-/// background processes grouped by kind, with the queue as the last
-/// group — Hermes Desktop's composer status stack
-/// (`apps/desktop/src/app/chat/composer/status-stack/`). Hidden when empty.
-/// Compact width shows only a summary pill that opens a sheet.
+/// Shows the goal, background processes and queue above the composer.
+/// In compact width, the process summary opens the list in a sheet.
 struct SessionStatusStack: View {
     @Bindable var controller: ChatController
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -49,7 +46,7 @@ struct SessionStatusStack: View {
         }
         .sheet(isPresented: $sheetShown, onDismiss: { sheetPath = [] }) {
             NavigationStack(path: $sheetPath) {
-                ScrollView { groupList.padding() }
+                ScrollView { processList.padding() }
                     .navigationDestination(for: String.self) { id in
                         ProcessDetailView(controller: controller, processID: id, embedded: true)
                     }
@@ -79,12 +76,11 @@ struct SessionStatusStack: View {
             }
             if isCompact {
                 if let summary = status.summary { pill(summary) }
-                if hasQueue { QueuePanel(controller: controller) }
             } else {
                 if let summary = status.summary { header(summary) }
-                if isExpanded { groupList }
-                if hasQueue { QueuePanel(controller: controller) }
+                if isExpanded { processList }
             }
+            if hasQueue { QueuePanel(controller: controller) }
         }
         .padding(10)
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
@@ -122,20 +118,12 @@ struct SessionStatusStack: View {
         .foregroundStyle(.secondary)
     }
 
-    @ViewBuilder private var groupList: some View {
-        ForEach(status.groups) { group in
-            switch group.kind {
-            case .background:
-                ForEach(status.processes) { process in
-                    ProcessRow(
-                        process: process, status: status,
-                        open: { if sheetShown { sheetPath.append(process.id) } else { detail = process } },
-                        stop: { Task { await controller.stopProcess(process) } })
-                }
-            case .goal, .todo, .subagent:
-                // The goal row sits above the groups, outside the collapse.
-                EmptyView()
-            }
+    private var processList: some View {
+        ForEach(status.processes) { process in
+            ProcessRow(
+                process: process, status: status,
+                open: { if sheetShown { sheetPath.append(process.id) } else { detail = process } },
+                stop: { Task { await controller.stopProcess(process) } })
         }
     }
 }

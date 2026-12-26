@@ -4,10 +4,6 @@ import MercuryKit
 
 @testable import ChatCore
 
-private func json(_ text: String) -> JSONValue {
-    try! JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
-}
-
 @Suite("AttachmentMarkers")
 struct AttachmentMarkersTests {
     @Test func stripsTrailingImageRefsIntoAttachments() {

@@ -18,6 +18,22 @@ struct OpenRequestReconcileTests {
         private let lock = NSLock()
         private var resumeExtras: [String: JSONValue]
         private var replay: JSONValue = .object([:])
+        let historyHold = RequestHold()
+        private var historyHeld = false
+        private var historyCount = 0
+        var historyFetches: Int { lock.withLock { historyCount } }
+
+        func holdHistory() { lock.withLock { historyHeld = true } }
+
+        func readHistory() {
+            let hold = lock.withLock {
+                historyCount += 1
+                defer { historyHeld = false }
+                return historyHeld
+            }
+            if hold { historyHold.wait() }
+        }
+
         private var runtime = "rt-1"
         private let contract: Int?
 
@@ -52,29 +68,10 @@ struct OpenRequestReconcileTests {
         }
     }
 
-    /// Holds the history page while the gate is armed.
-    final class HistoryGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var armed = false
-        private let released = DispatchSemaphore(value: 0)
-        func arm() { lock.withLock { armed = true } }
-        func release() {
-            let wasArmed = lock.withLock {
-                defer { armed = false }
-                return armed
-            }
-            if wasArmed { released.signal() }
-        }
-        func waitIfArmed() {
-            guard lock.withLock({ armed }) else { return }
-            _ = released.wait(timeout: .now() + 10)
-        }
-    }
-
     private struct Harness {
         var chat: ChatController
         var script: Script
-        var gate: HistoryGate
+        var server: HermesTestServer
         var summary: SessionSummary
         var cleanup: () -> Void
     }
@@ -93,7 +90,6 @@ struct OpenRequestReconcileTests {
     /// the old approval on its card.
     private func open(firstResume: [String: JSONValue], contract: Int?) async throws -> Harness {
         let script = Script(resumeExtras: firstResume, contract: contract)
-        let gate = HistoryGate()
         let server = try await HermesTestServer.start(
             rpc: { method, _ in script.respond(method: method) },
             replayEpoch: "e1"
@@ -102,30 +98,31 @@ struct OpenRequestReconcileTests {
             case ("GET", "/api/status"):
                 return TestHTTPResponse(200, #"{"auth_required": false}"#)
             case ("GET", let path) where path.hasPrefix("/api/sessions/stored-1/messages"):
-                gate.waitIfArmed()
+                script.readHistory()
                 return TestHTTPResponse(200, #"{"messages": []}"#)
             default:
                 return TestHTTPResponse(200, "{}")
             }
         }
+        var cleanupOnFailure: (() -> Void)? = { server.stop() }
+        defer { cleanupOnFailure?() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
         let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let model = AppModel(tokenStore: store)
         let cleanup = {
-            gate.release()
+            script.historyHold.release()
             model.disconnect()
             server.stop()
             try? store.deleteToken(for: endpoint)
         }
+        cleanupOnFailure = cleanup
         await model.connect(endpoint: endpoint, credentials: nil)
         let ready = await eventually {
             if case .ready = model.phase { return true }
             return false
         }
-        guard ready, let chat = model.openChat(profile: nil) else {
-            cleanup()
-            throw CancellationError()
-        }
+        try #require(ready)
+        let chat = try #require(model.openChat(profile: nil))
         chat.handle(
             event: GatewayEvent(
                 type: GatewayEvent.Kind.gatewayReady, sessionID: nil,
@@ -134,7 +131,8 @@ struct OpenRequestReconcileTests {
         await chat.begin(.resume(summary))
         try #require(chat.runtimeID == "rt-1")
         try #require(chat.store.pendingApproval?.serverRequestID == Self.oldID)
-        return Harness(chat: chat, script: script, gate: gate, summary: summary, cleanup: cleanup)
+        cleanupOnFailure = nil
+        return Harness(chat: chat, script: script, server: server, summary: summary, cleanup: cleanup)
     }
 
     private func openWithOldCard(contract: Int? = 8) async throws -> Harness {
@@ -213,9 +211,10 @@ struct OpenRequestReconcileTests {
         // A new runtime id makes adoption observable, as in
         // ResumeSnapshotOrderingTests.
         harness.script.setRuntime("rt-2")
-        harness.gate.arm()
+        harness.script.holdHistory()
         let chat = harness.chat
         let resuming = Task { await chat.begin(.resume(harness.summary)) }
+        try #require(await harness.script.historyHold.reached.wait(), "resume history was never requested")
         let adopted = await eventually { chat.runtimeID == "rt-2" }
         try #require(adopted, "resume never adopted its runtime")
         chat.handle(
@@ -223,7 +222,7 @@ struct OpenRequestReconcileTests {
                 serverRequest: ServerRequest(
                     id: Self.newID, method: "approval",
                     params: ["session_id": "rt-2", "request_id": "ap-new", "command": "make"])))
-        harness.gate.release()
+        harness.script.historyHold.release()
         await resuming.value
 
         #expect(chat.store.pendingApproval?.serverRequestID == Self.newID, "the live request was reconciled away")
@@ -244,6 +243,24 @@ struct OpenRequestReconcileTests {
         return harness
     }
 
+    /// A rebind may recheck the gap when the open sets disagree. Every
+    /// lookup must target this cursor, with no full resume or history reload.
+    private func reconnect(_ harness: Harness, after watermark: Int) async throws {
+        let before = harness.server.rpcRequests.count
+        let history = harness.script.historyFetches
+        try #require(history == 1)
+        await harness.chat.connectionBecameReady(isReconnect: true)
+        let calls = harness.server.rpcRequests.dropFirst(before)
+        #expect(calls.filter { $0.method == "session.resume" }.count == 1)
+        #expect(harness.script.historyFetches == history)
+        let gaps = calls.filter { $0.method == "session.events.since" }
+        try #require(!gaps.isEmpty)
+        for gap in gaps {
+            #expect(gap.params["session_id"] == "rt-1")
+            #expect(gap.params["last_seen"] == .number(Double(watermark)))
+        }
+    }
+
     /// A non-empty page, so the resume snapshot isn't applied and the
     /// page's own `open_requests` is the only reconcile.
     nonisolated private static func page(openRequests: [JSONValue]) -> JSONValue {
@@ -259,11 +276,24 @@ struct OpenRequestReconcileTests {
         ]
     }
 
+    @Test(arguments: [false, true])
+    func emptyReplayUsesFreshOpenRequestSet(newRequest: Bool) async throws {
+        let harness = try await openAtWatermark(
+            resume: ["running": true, "open_requests": .array([Self.request(Self.oldID)])], contract: 7)
+        defer { harness.cleanup() }
+        harness.script.setReplay([
+            "events": [], "latest_seq": 10, "truncated": false, "count": 0, "epoch": "e1",
+            "open_requests": .array(newRequest ? [Self.request(Self.newID)] : []),
+        ])
+        try await reconnect(harness, after: 10)
+        #expect(harness.chat.store.pendingApproval?.serverRequestID == (newRequest ? Self.newID : nil))
+    }
+
     @Test func aLosslessReplayWithdrawsCardsItDoesNotList() async throws {
         let harness = try await openAtWatermark(resume: ["running": true])
         defer { harness.cleanup() }
         harness.script.setReplay(Self.page(openRequests: [Self.request(Self.newID, command: "make")]))
-        await harness.chat.connectionBecameReady(isReconnect: true)
+        try await reconnect(harness, after: 10)
         #expect(harness.chat.store.pendingApproval?.serverRequestID == Self.newID)
 
         harness.script.setReplay(
@@ -273,20 +303,20 @@ struct OpenRequestReconcileTests {
                 ],
                 "latest_seq": 12, "truncated": false, "count": 1, "epoch": "e1", "open_requests": [],
             ])
-        await harness.chat.connectionBecameReady(isReconnect: true)
+        try await reconnect(harness, after: 11)
         #expect(harness.chat.store.pendingApproval == nil, "a resolved approval survived the replay")
     }
 
     /// `session.events.since` always sends `open_requests` from contract 7,
     /// and the typed page reads an absent field as `[]`: only the contract
-    /// makes an empty page's list authoritative. The resume just before
+    /// makes an empty list authoritative. The resume just before
     /// omits the field (nothing open), as the real gateway does.
-    @Test(arguments: [(8, true), (6, false), (nil, false)] as [(Int?, Bool)])
-    func anEmptyLosslessReplay(contract: Int?, withdraws: Bool) async throws {
+    @Test(arguments: [(8, true), (7, true), (6, false), (nil, false)] as [(Int?, Bool)])
+    func aNonemptyReplayWithNoOpenRequests(contract: Int?, withdraws: Bool) async throws {
         let harness = try await openAtWatermark(resume: ["running": true], contract: contract)
         defer { harness.cleanup() }
         harness.script.setReplay(Self.page(openRequests: []))
-        await harness.chat.connectionBecameReady(isReconnect: true)
+        try await reconnect(harness, after: 10)
         if withdraws {
             #expect(harness.chat.store.pendingApproval == nil, "a resolved approval survived the replay")
         } else {

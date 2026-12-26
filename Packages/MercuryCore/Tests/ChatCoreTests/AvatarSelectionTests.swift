@@ -21,6 +21,7 @@ struct AvatarSelectionTests {
     @Test func finishedLoadReplacesTheAvatar() {
         var avatar = AvatarSelection()
         let a = avatar.pick()
+        #expect(!avatar.canSave)
         avatar.loadFinished(a, jpeg: jpegA)
         #expect(avatar.change == .some(jpegA))
         #expect(avatar.canSave)
@@ -42,14 +43,6 @@ struct AvatarSelectionTests {
         avatar.remove()
         avatar.loadFinished(a, jpeg: jpegA)
         #expect(avatar.change == .some(nil))
-        #expect(avatar.canSave)
-    }
-
-    @Test func saveWaitsForThePendingLoad() {
-        var avatar = AvatarSelection()
-        let a = avatar.pick()
-        #expect(!avatar.canSave)
-        avatar.loadFinished(a, jpeg: jpegA)
         #expect(avatar.canSave)
     }
 

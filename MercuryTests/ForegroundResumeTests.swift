@@ -10,6 +10,7 @@ struct ForegroundResumeTests {
 
     @MainActor
     final class FakeBackgroundTasks: BackgroundTaskRunning {
+        private(set) var attempts = 0
         private(set) var begun: [Int] = []
         private(set) var ended: [Int] = []
         private(set) var expirations: [@MainActor () -> Void] = []
@@ -18,6 +19,7 @@ struct ForegroundResumeTests {
         var live: [Int] { begun.filter { !ended.contains($0) } }
 
         func begin(name: String, expiration: @escaping @MainActor () -> Void) -> Int? {
+            attempts += 1
             guard grants else { return nil }
             let token = begun.count + 1
             begun.append(token)
@@ -54,8 +56,14 @@ struct ForegroundResumeTests {
         model.backgroundTasks = tasks
         model.foregroundBannerGrace = grace
         await model.connect(endpoint: endpoint, credentials: nil)
-        #expect(await eventually { if case .ready = model.phase { true } else { false } })
-        return Harness(model: model, server: server, tasks: tasks)
+        let harness = Harness(model: model, server: server, tasks: tasks)
+        do {
+            try #require(await eventually { if case .ready = model.phase { true } else { false } })
+            return harness
+        } catch {
+            harness.cleanup()
+            throw error
+        }
     }
 
     // MARK: 1 — background run time
@@ -66,6 +74,7 @@ struct ForegroundResumeTests {
         #expect(h.tasks.live == [1])
         // A second background report (another scene) doesn't stack a task.
         h.model.appEnteredBackground()
+        #expect(h.tasks.attempts == 1)
         #expect(h.tasks.begun == [1])
         h.model.appBecameActive()
         #expect(h.tasks.live.isEmpty)
@@ -74,7 +83,10 @@ struct ForegroundResumeTests {
     @Test func expirationEndsTheTask() async throws {
         let h = try await connected(); defer { h.cleanup() }
         h.model.appEnteredBackground()
-        h.tasks.expirations[0]()
+        try #require(h.tasks.begun == [1])
+        try #require(h.tasks.expirations.count == 1)
+        let expire = try #require(h.tasks.expirations.first)
+        expire()
         #expect(h.tasks.ended == [1])
         // Nothing left to end on return.
         h.model.appBecameActive()
@@ -86,6 +98,7 @@ struct ForegroundResumeTests {
         let tasks = FakeBackgroundTasks()
         model.backgroundTasks = tasks
         model.appEnteredBackground()
+        #expect(tasks.attempts == 0)
         #expect(tasks.begun.isEmpty)
     }
 
@@ -93,6 +106,8 @@ struct ForegroundResumeTests {
         let h = try await connected(); defer { h.cleanup() }
         h.tasks.grants = false
         h.model.appEnteredBackground()
+        try #require(h.tasks.attempts == 1)
+        #expect(h.tasks.begun.isEmpty)
         h.model.appBecameActive()
         #expect(h.tasks.ended.isEmpty)
     }

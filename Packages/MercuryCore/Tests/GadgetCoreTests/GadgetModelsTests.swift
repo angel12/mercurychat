@@ -52,6 +52,10 @@ struct GadgetModelsTests {
     }
 
     @Test func wrongTagOrErrorThrows() {
+        let wrong = ConsoleReply.tagged(tag: "wifi", body: #"{"key":"volume","value":"80"}"#)
+        #expect(throws: ConsoleError.unexpectedReply(wrong)) {
+            try wrong.decode(SettingValue.self, tag: "value")
+        }
         #expect(throws: ConsoleError.device("unknown key")) {
             try ConsoleReply.error("unknown key").decode(SettingValue.self, tag: "value")
         }

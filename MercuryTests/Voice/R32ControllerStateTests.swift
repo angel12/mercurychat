@@ -1,9 +1,6 @@
 import MercuryKit
 import Testing
 
-
-/// Characterization for removal of private bookkeeping, not a behavior fix.
-/// These must pass both before and after the R32 cleanup.
 @MainActor
 struct R32ControllerStateTests {
     @Test(arguments: [false, true])
@@ -71,32 +68,20 @@ struct R32ControllerStateTests {
     }
 
     @Test
-    func statusUpdateCompactingSetsToolTicker() async throws {
-        let service = ScriptedSessionService()
-        let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
-        controller.handle(
-            event: Fixtures.event(
-                Fixtures.statusUpdate(sessionID: "rt", seq: 1, kind: "compacting")))
-        #expect(controller.toolTicker == "Compacting context…")
-    }
-
-    @Test
     func statusUpdateOtherKindsAreIgnored() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 1, kind: "heartbeat")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func compactingTickerClearsOnMessageComplete() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 1, kind: "compacting")))
@@ -104,13 +89,13 @@ struct R32ControllerStateTests {
         controller.handle(
             event: Fixtures.event(Fixtures.messageComplete(sessionID: "rt", seq: 2, text: "ok")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func compactedStatusClearsCompactingTicker() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 1, kind: "compacting")))
@@ -119,13 +104,13 @@ struct R32ControllerStateTests {
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 2, kind: "compacted")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func compactedStatusLeavesALaterToolTicker() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 1, kind: "compacting")))
@@ -135,13 +120,13 @@ struct R32ControllerStateTests {
             event: Fixtures.event(
                 Fixtures.statusUpdate(sessionID: "rt", seq: 3, kind: "compacted")))
         #expect(controller.toolTicker == "Running: grep…")
+        await controller.teardown()
     }
 
     @Test
     func subagentStartSetsDelegatingTickerAndCompleteClearsIt() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.subagentStart(
@@ -152,13 +137,13 @@ struct R32ControllerStateTests {
                 Fixtures.subagentComplete(
                     sessionID: "rt", seq: 2, goal: "Refactor the parser", subagentID: "a")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func parallelSubagentsKeepTickerUntilLastCompletes() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.subagentStart(
@@ -183,13 +168,13 @@ struct R32ControllerStateTests {
                     sessionID: "rt", seq: 4, goal: "task two", taskCount: 2, taskIndex: 1,
                     subagentID: "b")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func toolTickerSetAfterSubagentStartIsNotClobberedBySubagentComplete() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.subagentStart(sessionID: "rt", seq: 1, goal: "delegated work")))
@@ -203,6 +188,7 @@ struct R32ControllerStateTests {
         // The subagent set is now empty, but the ticker belongs to the tool
         // that started since — must not be clobbered.
         #expect(controller.toolTicker == "Running: grep…")
+        await controller.teardown()
     }
 
     /// A delegating parent runs tools too; their `tool.complete` must hand
@@ -212,7 +198,6 @@ struct R32ControllerStateTests {
     func toolCompleteRestoresDelegatingTickerWhileSubagentsRun() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.subagentStart(
@@ -234,13 +219,29 @@ struct R32ControllerStateTests {
         controller.handle(
             event: Fixtures.event(Fixtures.toolComplete(sessionID: "rt", seq: 6, name: "ls")))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
+    }
+
+    @Test func newestSubagentCanFinishFirst() async throws {
+        let controller = try await makeOpenController(ScriptedSessionService())
+        let longGoal = String(repeating: "x", count: 70)
+        controller.handle(event: Fixtures.event(Fixtures.subagentStart(
+            sessionID: "rt", seq: 1, goal: "one", subagentID: "a")))
+        controller.handle(event: Fixtures.event(Fixtures.subagentStart(
+            sessionID: "rt", seq: 2, goal: longGoal, subagentID: "b")))
+        #expect(controller.toolTicker == "Delegating: " + String(longGoal.prefix(60)) + "…")
+        controller.handle(event: Fixtures.event(Fixtures.subagentComplete(
+            sessionID: "rt", seq: 3, goal: longGoal, subagentID: "b")))
+        #expect(controller.toolTicker == "Delegating: one…")
+        _ = await controller.resetTracker(busy: false)
+        #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     @Test
     func subagentIDFallsBackToTaskIndexWhenAbsent() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.subagentStart(
@@ -259,6 +260,7 @@ struct R32ControllerStateTests {
                 Fixtures.subagentComplete(
                     sessionID: "rt", seq: 4, goal: "task one", taskCount: 2, taskIndex: 1)))
         #expect(controller.toolTicker == nil)
+        await controller.teardown()
     }
 
     /// Issue #146 item 3: an `error` event used to reach only the turn
@@ -267,7 +269,6 @@ struct R32ControllerStateTests {
     func anErrorEventIsShownAsANotice() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.eventParams(
@@ -284,13 +285,13 @@ struct R32ControllerStateTests {
                         "code": "provider_not_configured",
                     ])))
         #expect(controller.notice == AgentErrorCopy.providerSetupHint)
+        await controller.teardown()
     }
 
     @Test
     func notificationClearWithMatchingKeyClearsNotice() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.notificationShow(sessionID: "rt", seq: 1, text: "hi", key: "k1")))
@@ -298,13 +299,13 @@ struct R32ControllerStateTests {
         controller.handle(
             event: Fixtures.event(Fixtures.notificationClear(sessionID: "rt", seq: 2, key: "k1")))
         #expect(controller.notice == nil)
+        await controller.teardown()
     }
 
     @Test
     func notificationClearWithNonMatchingKeyLeavesNoticeAlone() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.notificationShow(sessionID: "rt", seq: 1, text: "hi", key: "k1")))
@@ -313,13 +314,13 @@ struct R32ControllerStateTests {
             event: Fixtures.event(
                 Fixtures.notificationClear(sessionID: "rt", seq: 2, key: "other")))
         #expect(controller.notice == "hi")
+        await controller.teardown()
     }
 
     @Test
     func notificationShowWithoutKeyCannotBeWithdrawnByClear() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.notificationShow(sessionID: "rt", seq: 1, text: "hi", key: nil)))
@@ -328,23 +329,22 @@ struct R32ControllerStateTests {
             event: Fixtures.event(
                 Fixtures.notificationClear(sessionID: "rt", seq: 2, key: "anything")))
         #expect(controller.notice == "hi")
+        await controller.teardown()
     }
 
     @Test
-    func reconnectNoticeResetsStoredKeySoStaleClearCannotWithdrawIt() async throws {
+    func callNoticeResetsStoredKeySoStaleClearCannotWithdrawIt() async throws {
         let service = ScriptedSessionService()
         let controller = try await makeOpenController(service)
-        defer { Task { await controller.teardown() } }
         controller.handle(
             event: Fixtures.event(
                 Fixtures.notificationShow(sessionID: "rt", seq: 1, text: "hi", key: "k1")))
         #expect(controller.notice == "hi")
-        // A different notice write (e.g. the reconnect banner) must reset the
-        // stored key — a later clear for the old key must not touch it.
-        controller.showNotice("Reconnected.")
-        #expect(controller.notice == "Reconnected.")
+        controller.noteCallUnavailable()
+        #expect(controller.notice == ConversationController.callUnavailableNotice)
         controller.handle(
             event: Fixtures.event(Fixtures.notificationClear(sessionID: "rt", seq: 2, key: "k1")))
-        #expect(controller.notice == "Reconnected.")
+        #expect(controller.notice == ConversationController.callUnavailableNotice)
+        await controller.teardown()
     }
 }

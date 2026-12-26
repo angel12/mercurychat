@@ -12,7 +12,7 @@ struct BotAdvancedEditorTests {
     /// Scripted gateway state. `@unchecked` because access is lock-guarded.
     final class GatewayScript: @unchecked Sendable {
         private let lock = NSLock()
-        private var profiles: [String: JSONValue]
+        private let profiles = ["scout": GatewayScript.scout]
         private var describeError: (name: String, code: Int, message: String)?
         /// Answers to `profiles.configure`, consumed in order; once empty,
         /// the default rule (every sent section applied) takes over.
@@ -20,15 +20,6 @@ struct BotAdvancedEditorTests {
         /// When set, every subsequent `profiles.configure` fails with this
         /// RPC error instead of returning a reply.
         private var configureError: (code: Int, message: String)?
-        private var modelInventoryReply: JSONValue
-
-        init(
-            profiles: [String: JSONValue] = ["scout": GatewayScript.scout],
-            modelInventory: JSONValue = GatewayScript.inventory
-        ) {
-            self.profiles = profiles
-            self.modelInventoryReply = modelInventory
-        }
 
         static let scout: JSONValue = [
             "name": "scout",
@@ -103,7 +94,7 @@ struct BotAdvancedEditorTests {
                     }
                     return ["ok": true, "applied": .object(applied)]
                 case "model.options":
-                    return modelInventoryReply
+                    return Self.inventory
                 default:
                     return [:]
                 }
@@ -180,11 +171,7 @@ struct BotAdvancedEditorTests {
         #expect(requests("profiles.describe", in: server) == [["name": "scout"]])
     }
 
-    /// The pinned MercuryKit maps `RPCCode.profileUnavailable` (4064) to a
-    /// fixed, spoken-safe copy ("That profile isn't available on this
-    /// server.") rather than echoing the backend's raw message — verified
-    /// against `HermesError.errorDescription` at the exact pinned tag
-    /// (0.3.0). `loadBotProfile` surfaces that mapped copy.
+    /// A missing profile must never expose the backend’s raw error message.
     @Test func aMissingBotShowsTheUnavailableMessage() async throws {
         let script = GatewayScript()
         script.failDescribe(name: "ghost", code: 4064, message: "Profile 'ghost' not found")
@@ -196,7 +183,7 @@ struct BotAdvancedEditorTests {
         case .success:
             Issue.record("expected a failure for an unknown profile")
         case .failure(let error):
-            #expect(error.message.contains("available"))
+            #expect(error.message == "That profile isn't available on this server.")
         }
     }
 

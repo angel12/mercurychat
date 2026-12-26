@@ -125,8 +125,7 @@ struct RoutinesSheet: View {
                 ? list.jobs : list.jobs.filter { $0.belongsToBot(named: profile) }
             errorMessage = nil
         } catch {
-            errorMessage = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -137,8 +136,7 @@ struct RoutinesSheet: View {
                 jobID: job.jobID, enabled: enabled, profile: profile)
             await load()
         } catch {
-            errorMessage = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -148,8 +146,7 @@ struct RoutinesSheet: View {
             try await connection.removeCronJob(jobID: job.jobID, profile: profile)
             await load()
         } catch {
-            errorMessage = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -204,6 +201,7 @@ struct NewBotSheet: View {
                     }
                 }
             }
+            .disabled(creating)
             .navigationTitle("New Bot")
             #if !os(macOS)
                 .navigationBarTitleDisplayMode(.inline)
@@ -412,24 +410,6 @@ enum BotAvatarEncoder {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
             CGImageSourceGetCount(source) > 0
         else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-        ]
-        guard
-            let scaled = CGImageSourceCreateThumbnailAtIndex(
-                source, 0, options as CFDictionary)
-        else { return nil }
-        let encoded = NSMutableData()
-        guard
-            let destination = CGImageDestinationCreateWithData(
-                encoded, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return nil }
-        CGImageDestinationAddImage(
-            destination, scaled,
-            [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return encoded as Data
+        return ImageAttachmentPreparer.jpeg(from: source, maxPixelSize: maxPixelSize, quality: 0.85)
     }
 }

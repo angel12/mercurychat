@@ -1,6 +1,47 @@
 import Foundation
 import MercuryKit
 
+/// Keep an open prompt stable while other requests arrive. Once it clears,
+/// immediately present the next pending request, including after reconnect.
+enum ChatSheet: Identifiable, Equatable {
+    case clarify(ClarifyRequest)
+    case sudo(SudoRequest)
+    case secret(SecretRequest)
+
+    static func next(current: ChatSheet?, pending: [ChatSheet]) -> ChatSheet? {
+        pending.first { $0.id == current?.id } ?? pending.first
+    }
+
+    var id: String {
+        switch self {
+        case .clarify(let request): return "clarify-\(request.requestID)"
+        case .sudo(let request): return "sudo-\(request.requestID)"
+        case .secret(let request): return "secret-\(request.requestID)"
+        }
+    }
+}
+
+/// Typing replaces picks and picking replaces text. An empty text-field
+/// update (including one caused by clearing the field) leaves picks alone.
+struct ClarifyDraft: Equatable {
+    var text = "" {
+        didSet { if !text.isEmpty { selected.removeAll() } }
+    }
+    private(set) var selected: Set<String> = []
+
+    mutating func toggle(_ choice: String, multiSelect: Bool) {
+        text = ""
+        if selected.remove(choice) == nil {
+            if !multiSelect { selected.removeAll() }
+            selected.insert(choice)
+        }
+    }
+
+    var answer: String {
+        selected.isEmpty ? text : selected.sorted().joined(separator: ", ")
+    }
+}
+
 /// Paging state for a batch `clarify` server request (contract ≥ 7,
 /// `ClarifyRequest.questions` non-empty), presented one question at a time
 /// (issue #125 Task 5).
@@ -50,6 +91,15 @@ struct ClarifyBatch: Equatable {
         answers[question.qid] = answer
         index += 1
         return current == nil ? answers : nil
+    }
+
+    /// A lock behind the current page can change its index without
+    /// changing its question. Only discard input when the qid changes.
+    mutating func rebase(lockedAnswers: [String: String], draft: inout ClarifyDraft) -> [String: String]? {
+        let previous = current?.qid
+        let completed = rebase(lockedAnswers: lockedAnswers)
+        if current?.qid != previous { draft = ClarifyDraft() }
+        return completed
     }
 
     /// Absorbs locks that arrived while the sheet is up — another client's

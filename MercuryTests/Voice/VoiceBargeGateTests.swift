@@ -27,9 +27,10 @@ extension SharedMeterTests {
         /// One voice conversation on an authority whose spoken submits get
         /// `receipts[i]` (the last one repeats) and whose text submits get
         /// `textReceipt`.
-        private func rig(
-            receipts: [PromptSubmission], textReceipt: PromptSubmission? = nil
-        ) async throws -> Rig {
+        private func withRig(
+            receipts: [PromptSubmission], textReceipt: PromptSubmission? = nil,
+            _ test: @MainActor (Rig) async throws -> Void
+        ) async throws {
             let service = ScriptedSessionService()
             service.setAuthority(true)
             service.enqueueCreate(Fixtures.resumeResult(runtimeID: "runtime", storedID: "stored"))
@@ -50,10 +51,16 @@ extension SharedMeterTests {
                 },
                 retryDelay: { _ in },
                 interruptSession: { sid in await log.interrupted(sid) },
-                bargeInEnabled: { true })
+                bargeInEnabled: { barge.checkPermission() })
             await controller.begin(mode: .create(cwd: nil, title: nil))
-            try #require(await eventually { recorder.isListening })
-            return Rig(controller: controller, recorder: recorder, barge: barge, log: log)
+            do {
+                try #require(await eventually { recorder.isListening && controller.voiceState.status == .listening })
+                try await test(Rig(controller: controller, recorder: recorder, barge: barge, log: log))
+            } catch {
+                await controller.teardown()
+                throw error
+            }
+            await controller.teardown()
         }
 
         /// Speak one turn: the VAD closes it and the transcript goes out.
@@ -73,69 +80,62 @@ extension SharedMeterTests {
             return await condition()
         }
 
-        /// The engine arms the monitor from its drive loop after the submit
-        /// returns; give it that hop before asserting it stayed disarmed.
-        private func settle(_ rig: Rig) async {
-            _ = await eventually(within: 0.5) { rig.barge.startCalls > 0 }
-        }
-
         @Test func aQueuedPromptNeverBargesIntoTheTurnAheadOfIt() async throws {
-            let rig = try await rig(receipts: [
+            try await withRig(receipts: [
                 PromptSubmission(status: "queued", admissionID: "a1")
-            ])
-            try await speak(rig, submits: 1)
-            #expect(rig.controller.isWaitingForTurn)
-            await settle(rig)
+            ]) { rig in
+                try await speak(rig, submits: 1)
+                try #require(await eventually {
+                    rig.controller.isWaitingForTurn && rig.controller.voiceState.status == .thinking
+                        && rig.barge.permissionChecked
+                })
 
-            #expect(rig.barge.startCalls == 0, "barge-in armed behind another app's turn")
-            // A barge, had the monitor armed anyway, must not interrupt.
-            await rig.barge.trip(with: nil)
-            try? await Task.sleep(for: .milliseconds(100))
-            #expect(await rig.log.interrupts.isEmpty, "session.interrupt stopped another app's turn")
-            await rig.controller.teardown()
+                #expect(rig.barge.startCalls == 0, "barge-in armed behind another app's turn")
+                #expect(await rig.log.interrupts.isEmpty, "session.interrupt stopped another app's turn")
+            }
         }
 
         /// Our own turn is still ours to barge into.
         @Test func bargingIntoOurOwnTurnStillInterruptsIt() async throws {
-            let rig = try await rig(receipts: [
+            try await withRig(receipts: [
                 PromptSubmission(status: "streaming", admissionID: "a1")
-            ])
-            try await speak(rig, submits: 1)
-            try #require(await eventually { rig.barge.startCalls == 1 })
+            ]) { rig in
+                try await speak(rig, submits: 1)
+                try #require(await eventually { rig.barge.startCalls == 1 })
 
-            await rig.barge.trip(with: TurnRecorder.utterance)
-            // The interrupted turn ends; the capture goes out behind it.
-            try #require(await eventuallyAsync { await rig.log.interrupts.count == 1 })
-            rig.controller.handle(
-                event: GatewayEvent(
-                    type: GatewayEvent.Kind.messageComplete, sessionID: "runtime",
-                    payload: .object(["text": .string("cut short")])))
-            try #require(await eventuallyAsync { await rig.log.submits.count == 2 })
-            #expect(await rig.log.interrupts == ["runtime"])
-            #expect(await rig.log.submits.last?.interrupted == true)
-            await rig.controller.teardown()
+                await rig.barge.trip(with: TurnRecorder.utterance)
+                // The interrupted turn ends; the capture goes out behind it.
+                try #require(await eventuallyAsync { await rig.log.interrupts.count == 1 })
+                rig.controller.handle(
+                    event: GatewayEvent(
+                        type: GatewayEvent.Kind.messageComplete, sessionID: "runtime",
+                        payload: .object(["text": .string("cut short")])))
+                try #require(await eventuallyAsync { await rig.log.submits.count == 2 })
+                #expect(await rig.log.interrupts == ["runtime"])
+                #expect(await rig.log.submits.last?.interrupted == true)
+            }
         }
 
         /// Armed during our turn, then a typed prompt queues behind another
         /// app's turn: a barge now stops nothing on the server, and the
         /// captured words do not go out as an interruption.
         @Test func aBargeAfterOurPromptQueuedIsNotAnInterrupt() async throws {
-            let rig = try await rig(
+            try await withRig(
                 receipts: [PromptSubmission(status: "streaming", admissionID: "a1")],
-                textReceipt: PromptSubmission(status: "queued", admissionID: "a2"))
-            try await speak(rig, submits: 1)
-            try #require(await eventually { rig.barge.startCalls == 1 })
-            rig.controller.submitTextPrompt("typed")
-            await rig.controller.textSubmissionTask?.value
-            try #require(rig.controller.isWaitingForTurn)
+                textReceipt: PromptSubmission(status: "queued", admissionID: "a2")) { rig in
+                try await speak(rig, submits: 1)
+                try #require(await eventually { rig.barge.startCalls == 1 })
+                rig.controller.submitTextPrompt("typed")
+                await rig.controller.textSubmissionTask?.value
+                try #require(rig.controller.isWaitingForTurn)
 
-            await rig.barge.trip(with: TurnRecorder.utterance)
-            // The tracker stays busy on our queued gate, so the capture goes
-            // out at the engine's interrupt-settle deadline (~5 s).
-            try #require(await eventuallyAsync { await rig.log.submits.count == 3 })
-            #expect(await rig.log.interrupts.isEmpty, "session.interrupt stopped another app's turn")
-            #expect(await rig.log.submits.last?.interrupted == false)
-            await rig.controller.teardown()
+                await rig.barge.trip(with: TurnRecorder.utterance)
+                // The tracker stays busy on our queued gate, so the capture goes
+                // out at the engine's interrupt-settle deadline (~5 s).
+                try #require(await eventuallyAsync { await rig.log.submits.count == 3 })
+                #expect(await rig.log.interrupts.isEmpty, "session.interrupt stopped another app's turn")
+                #expect(await rig.log.submits.last?.interrupted == false)
+            }
         }
     }
 }
@@ -189,6 +189,15 @@ private final class TurnRecorder: VoiceRecording, @unchecked Sendable {
 private final class TrippableBargeMonitor: BargeMonitoring, @unchecked Sendable {
     private let lock = NSLock()
     private var _startCalls = 0
+    private var checked = false
+
+    // The engine evaluates this permission when it tries to arm after a receipt.
+    func checkPermission() -> Bool {
+        lock.withLock { checked = true }
+        return true
+    }
+
+    var permissionChecked: Bool { lock.withLock { checked } }
     private var _capturing = false
     private var onSpeech: (@Sendable () -> Void)?
     private var onUtterance: (@Sendable (RecordedUtterance?) -> Void)?

@@ -50,10 +50,28 @@ public enum SessionBranchTree {
             rowsByID[session.storedID] = session
         }
         var parentOf: [String: String] = [:]
+        for (id, session) in rowsByID {
+            parentOf[id] = forkParentID(session, rowsByID: rowsByID)
+        }
+        // Follow each parent chain once. Only detach the loop itself, so a
+        // branch leading into a cycle stays under its original parent.
+        var visited = Set<String>()
+        for start in rowsByID.keys where !visited.contains(start) {
+            var path = Set<String>()
+            var id = start
+            while let parent = parentOf[id], visited.insert(id).inserted {
+                path.insert(id)
+                id = parent
+            }
+            if path.contains(id) {
+                while let parent = parentOf.removeValue(forKey: id) {
+                    id = parent
+                }
+            }
+        }
         var children: [String: [(offset: Int, row: SessionSummary)]] = [:]
         for (offset, session) in sessions.enumerated() {
-            guard let parent = forkParentID(session, rowsByID: rowsByID) else { continue }
-            parentOf[session.storedID] = parent
+            guard let parent = parentOf[session.storedID] else { continue }
             children[parent, default: []].append((offset, session))
         }
         for key in children.keys {
@@ -76,9 +94,6 @@ public enum SessionBranchTree {
             }
         }
         for session in sessions where parentOf[session.storedID] == nil {
-            emit(session, nested: false, parentTitle: nil)
-        }
-        for session in sessions where !emitted.contains(session.storedID) {
             emit(session, nested: false, parentTitle: nil)
         }
         return rows

@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import MercuryKit
 import Network
+import Testing
 
 /// One JSON-RPC request captured off the scripted WebSocket.
 struct TestRPCRequest: Sendable {
@@ -26,7 +27,7 @@ final class TestReplyGate: @unchecked Sendable {
     private let opened = DispatchSemaphore(value: 0)
 
     func open() { opened.signal() }
-    fileprivate func waitUntilOpen() { _ = opened.wait(timeout: .now() + 10) }
+    fileprivate func waitUntilOpen() { waitForRelease(opened) }
 }
 
 /// The request/response pair for the scripted REST surface.
@@ -43,6 +44,7 @@ struct TestHTTPRequest: Sendable {
 struct TestHTTPResponse: Sendable {
     var status: Int
     var body: String
+    var afterClientEOF: (@Sendable () -> Void)?
     /// Extra response headers (e.g. a login's `Set-Cookie`).
     var headers: [String: String]
 
@@ -124,8 +126,13 @@ final class HermesTestServer: @unchecked Sendable {
             listener: listener, rpcHandler: rpc, rpcErrorHandler: rpcError,
             rpcReplyHandler: rpcReply, rpcHoldHandler: rpcHold, handler: handler)
         server.replayEpoch = replayEpoch
-        try await server.waitUntilReady()
-        return server
+        do {
+            try await server.waitUntilReady()
+            return server
+        } catch {
+            server.stop()
+            throw error
+        }
     }
 
     private init(
@@ -185,8 +192,11 @@ final class HermesTestServer: @unchecked Sendable {
                     } else {
                         box.resume(.failure(URLError(.cannotConnectToHost)))
                     }
-                // `.waiting` would retry on its own schedule: fail the test
-                // now rather than suspend it past its time limit.
+                case .waiting(.posix(.ENETDOWN)):
+                    // Bound recovery if the runner is still bringing up loopback.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak box] in
+                        box?.resume(.failure(URLError(.timedOut)))
+                    }
                 case .failed(let error), .waiting(let error):
                     box.resume(.failure(error))
                 case .cancelled:
@@ -200,10 +210,7 @@ final class HermesTestServer: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock {
-            for connection in connections { connection.cancel() }
-            connections = []
-        }
+        dropSockets()
         listener.cancel()
     }
 
@@ -360,6 +367,25 @@ final class HermesTestServer: @unchecked Sendable {
 
             answered = true
             buffer.removeAll()
+            if let observed = response.afterClientEOF {
+                if !isComplete {
+                    nwConnection.receive(minimumIncompleteLength: 1, maximumLength: 1) {
+                        [weak self] data, _, complete, error in
+                        guard complete, error == nil, data?.isEmpty != false else {
+                            self?.cancel()
+                            return
+                        }
+                        observed()
+                        self?.sendResponse(response)
+                    }
+                    return
+                }
+                observed()
+            }
+            sendResponse(response)
+        }
+
+        private func sendResponse(_ response: TestHTTPResponse) {
             let reason = response.status == 200 ? "OK" : "Error"
             let text =
                 "HTTP/1.1 \(response.status) \(reason)\r\n"
@@ -441,7 +467,9 @@ final class HermesTestServer: @unchecked Sendable {
                 if let data { error["data"] = data }
                 response["error"] = .object(error)
             case .held:
-                return  // Holds don't nest.
+                Issue.record("A test RPC reply cannot have two holds")
+                response["error"] = ["code": -32603, "message": "Nested test holds"]
+                gate = nil
             }
             guard let data = try? JSONEncoder().encode(JSONValue.object(response)),
                 let text = String(data: data, encoding: .utf8)
@@ -457,21 +485,26 @@ final class HermesTestServer: @unchecked Sendable {
             }
         }
 
-        /// Send one unmasked server→client text frame (payloads here are
-        /// always tiny).
         private func sendText(_ text: String) {
-            let payload = Data(text.utf8)
-            var frame = Data([0x81])
-            if payload.count < 126 {
-                frame.append(UInt8(payload.count))
-            } else {
-                frame.append(126)
-                frame.append(UInt8(payload.count >> 8))
-                frame.append(UInt8(payload.count & 0xFF))
-            }
-            frame.append(payload)
-            nwConnection.send(content: frame, isComplete: true, completion: .idempotent)
+            nwConnection.send(content: HermesTestServer.textFrame(text), isComplete: true, completion: .idempotent)
         }
+    }
+
+    static func textFrame(_ text: String) -> Data {
+        let payload = Data(text.utf8)
+        var frame = Data([0x81])
+        switch payload.count {
+        case 0..<126:
+            frame.append(UInt8(payload.count))
+        case 126...65535:
+            frame.append(126)
+            withUnsafeBytes(of: UInt16(payload.count).bigEndian) { frame.append(contentsOf: $0) }
+        default:
+            frame.append(127)
+            withUnsafeBytes(of: UInt64(payload.count).bigEndian) { frame.append(contentsOf: $0) }
+        }
+        frame.append(payload)
+        return frame
     }
 }
 
@@ -510,12 +543,47 @@ private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
 func eventually(
     within seconds: TimeInterval = 30, _ condition: @MainActor () -> Bool
 ) async -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while Date() < deadline {
+    let deadline = ContinuousClock.now + .seconds(seconds)
+    while ContinuousClock.now < deadline {
         if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
+        do { try await Task.sleep(for: .milliseconds(10)) } catch { return false }
     }
     return condition()
+}
+
+/// Snapshot the UserDefaults keys a ready-time save writes.
+@MainActor
+func snapshotDefaults() -> [(String, Any?)] {
+    ["lastServer", "savedServers"].map { ($0, UserDefaults.standard.object(forKey: $0)) }
+}
+
+@MainActor
+func restoreDefaults(_ prior: [(String, Any?)]) {
+    for (key, value) in prior {
+        if let value {
+            UserDefaults.standard.set(value, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+}
+
+/// A held reply must never become a passing test just because its deadline elapsed.
+func waitForRelease(_ semaphore: DispatchSemaphore, sourceLocation: SourceLocation = #_sourceLocation) {
+    if semaphore.wait(timeout: .now() + 10) == .timedOut {
+        Issue.record("Server hold was not released within 10 seconds", sourceLocation: sourceLocation)
+    }
+}
+
+/// Holds one scripted HTTP answer until the test releases it.
+final class RequestHold: @unchecked Sendable {
+    let reached = TestLatch()
+    private let released = DispatchSemaphore(value: 0)
+    func release() { released.signal() }
+    func wait() {
+        reached.signal()
+        waitForRelease(released)
+    }
 }
 
 /// A one-shot cross-thread flag. The scripted server runs its handler on its
@@ -531,20 +599,19 @@ final class TestLatch: @unchecked Sendable {
         lock.unlock()
     }
 
-    private var isSet: Bool {
+    var isSet: Bool {
         lock.lock()
         defer { lock.unlock() }
         return signalled
     }
 
     /// The flag is sticky, so a late wait can't miss it; the deadline only
-    /// bounds a request that never arrives. Same default as `eventually`:
-    /// reaching the server can take a whole connect under a loaded runner.
+    /// bounds a request that never arrives. The 10 s hold is shorter than the 30 s polling deadline.
     func wait(within seconds: TimeInterval = 10) async -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < deadline {
             if isSet { return true }
-            try? await Task.sleep(for: .milliseconds(10))
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return false }
         }
         return isSet
     }

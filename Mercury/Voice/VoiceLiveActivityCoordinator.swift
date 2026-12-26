@@ -41,17 +41,20 @@ final class VoiceLiveActivityCoordinator {
     /// live host; it is observed until the conversation ends.
     func conversationStarted(content: @escaping @MainActor @Sendable () -> VoiceActivityContent?) {
         conversationEnded()
-        guard let system, let initial = content() else { return }
-        generation += 1
-        do {
-            currentID = try system.start(startedAt: now(), content: initial)
-            lastContent = initial
-        } catch {
-            // The conversation and its call don't depend on the activity.
-            Self.log.error("Live Activity didn't start: \(error.localizedDescription, privacy: .public)")
-            return
+        guard let system else { return }
+        let generation = self.generation
+        let startedAt = now()
+        let start = { @MainActor [weak self] in
+            guard let self, generation == self.generation, let initial = content() else { return }
+            do {
+                self.currentID = try system.start(startedAt: startedAt, content: initial)
+                self.lastContent = initial
+                self.observe(content, generation: generation)
+            } catch {
+                Self.log.error("Live Activity didn't start: \(error.localizedDescription, privacy: .public)")
+            }
         }
-        observe(content, generation: generation)
+        if queue == nil { start() } else { enqueue(start) }
     }
 
     /// The conversation ended (any path). Synchronous: later changes are dropped.

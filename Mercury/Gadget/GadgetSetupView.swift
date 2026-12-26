@@ -10,7 +10,8 @@
         enum Step: Equatable { case scan, wifi, server, result(ProvisionOutcome) }
         @State private var step: Step = .scan
         @State private var id: UUID?
-        @State private var busy = false
+        @State private var operation: Task<Void, Never>?
+        private var busy: Bool { operation != nil }
         @State private var error: String?
         @State private var ssid = ""
         @State private var password = ""
@@ -30,9 +31,9 @@
                 .disabled(busy)
                 .overlay { if busy { ProgressView() } }
                 .navigationTitle("Add Gadget")
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { stopSetup(); dismiss() } } }
                 .onAppear { gadgets.startScanning() }
-                .onDisappear { gadgets.stopScanning() }
+                .onDisappear { stopSetup() }
             }
         }
 
@@ -58,7 +59,9 @@
                 Section {
                     Button("Check again") {
                         run {
-                            if try await gadgets.refreshStatus(id!).network { step = .server }
+                            let status = try await gadgets.refreshStatus(id!)
+                            try Task.checkCancellation()
+                            if let outcome = ProvisionOutcome.current(status) { finish(outcome, next: .server) }
                             else { error = "The gadget isn't on Wi-Fi yet." }
                         }
                     }
@@ -86,30 +89,20 @@
             }
         }
 
-        @ViewBuilder private var serverStep: some View {
-            if localOnly.contains("server") {
-                Section {
+        private var serverStep: some View {
+            Section {
+                if localOnly.contains("server") {
                     Text("This gadget takes its Hermes address only over USB. Connect it to a computer, open its console (`hermes-gadget console`), and run:")
                     Text("set server \(server.isEmpty ? "<address>" : server)").font(.body.monospaced()).textSelection(.enabled)
                     Button("Check again") {
                         run { finish(try await gadgets.waitForHermes(id!, timeout: GadgetManager.provisionTimeout), next: nil) }
                     }
-                } header: {
-                    Text("Hermes address")
-                } footer: {
-                    Text("Run `hermes gadget info` on the Hermes computer for this address.")
-                }
-            } else {
-                serverForm
-            }
-        }
-
-        private var serverForm: some View {
-            Section {
-                TextField("ws://192.168.1.20:8765/gadget", text: $server)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                Button("Connect to Hermes") {
-                    run { try await finish(gadgets.setServer(server, on: id!), next: nil) }
+                } else {
+                    TextField("ws://192.168.1.20:8765/gadget", text: $server)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    Button("Connect to Hermes") {
+                        run { try await finish(gadgets.setServer(server, on: id!), next: nil) }
+                    }
                 }
             } header: {
                 Text("Hermes address")
@@ -127,19 +120,27 @@
                 Section("Approve on the Hermes computer") {
                     Text("hermes pairing approve gadget \(code)").font(.body.monospaced()).textSelection(.enabled)
                     HStack { ProgressView(); Text("Waiting for approval…") }
+                    Button("Change Wi-Fi") { step = .wifi }
+                    Button("Change Hermes address") { step = .server }
+                }
+                .onChange(of: id.flatMap { gadgets.entry($0)?.status?.pairingCode }) { _, latest in
+                    if let latest { step = .result(.needsHermesApproval(code: latest)) }
                 }
                 .task {
                     guard let id else { return }
-                    do { step = .result(try await gadgets.waitForApproval(id)) }
-                    catch is CancellationError {}
-                    catch {
+                    do {
+                        let outcome = try await gadgets.waitForApproval(id)
+                        try Task.checkCancellation()
+                        step = .result(outcome)
+                    } catch is CancellationError {
+                    } catch {
+                        guard !Task.isCancelled else { return }
                         // Leave the spinner for the failure screen and its retry buttons.
                         let phase = gadgets.entry(id)?.status?.phase ?? .handshake
                         step = .result(.failed(phase: phase, reason: GadgetText.error(error)))
                     }
                 }
             case .networkUp:
-                // `finish` moves on to the server step, so this shows only briefly.
                 Section { Label("The gadget is on Wi-Fi.", systemImage: "wifi") }
             case .failed(let phase, let reason):
                 Section {
@@ -153,29 +154,39 @@
         private func pair(_ found: DiscoveredGadget) async throws {
             let newID: UUID
             do { newID = try await gadgets.pair(found) } catch {
-                gadgets.startScanning()
+                if !Task.isCancelled { gadgets.startScanning() }
                 throw error
             }
+            try Task.checkCancellation()
             id = newID
             let status = gadgets.entry(newID)?.status
             server = status?.server ?? ""
-            if let status, status.phase == .online && status.paired { step = .result(.online) }
-            else if status?.network == true { step = .server }
+            if let outcome = status.flatMap(ProvisionOutcome.current) { finish(outcome, next: .server) }
             else { step = .wifi }
         }
 
         /// Only `.networkUp` (on Wi-Fi, not yet with Hermes) moves on to
         /// `next`; online, an approval code or a failure shows its result.
         private func finish(_ outcome: ProvisionOutcome, next: Step?) {
+            guard !Task.isCancelled else { return }
             if outcome == .networkUp, let next { step = next } else { step = .result(outcome) }
         }
 
+        private func stopSetup() {
+            operation?.cancel()
+            operation = nil
+            gadgets.stopScanning()
+        }
+
         private func run(_ work: @escaping @MainActor () async throws -> Void) {
+            guard !busy else { return }
             error = nil
-            busy = true
-            Task {
-                defer { busy = false }
-                do { try await work() } catch { self.error = GadgetText.error(error) }
+            operation = Task {
+                guard !Task.isCancelled else { return }
+                do { try await work() } catch {
+                    if !Task.isCancelled { self.error = GadgetText.error(error) }
+                }
+                if !Task.isCancelled { operation = nil }
             }
         }
     }

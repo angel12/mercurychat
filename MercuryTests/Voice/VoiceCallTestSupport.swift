@@ -37,5 +37,7 @@ final class RecordingCallDelegate: VoiceCallCenterDelegate {
     func voiceCallAudioResumed() { resumed += 1 }
 }
 
-/// Never returns within a test: the activation timeout stays out of the way.
-let neverSleep: @Sendable (Duration) async -> Void = { _ in try? await Task.sleep(for: .seconds(3600)) }
+/// Bound a missing activation even when the test is awaiting the outcome itself.
+let testActivationTimeout: @Sendable (Duration) async -> Void = { _ in
+    try? await Task.sleep(for: .seconds(10))
+}

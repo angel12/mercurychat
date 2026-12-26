@@ -11,15 +11,13 @@ import Testing
 @Suite("AppModel token endpoint binding", .timeLimit(.minutes(1)))
 @MainActor
 struct AppModelTokenEndpointBindingTests {
-    /// Every session-token header a server saw, in arrival order.
-    final class SeenTokens: @unchecked Sendable {
+    final class Requests: @unchecked Sendable {
         private let lock = NSLock()
-        private var tokens: [String] = []
+        private var requests: [TestHTTPRequest] = []
         func record(_ request: TestHTTPRequest) {
-            guard let token = request.headers["x-hermes-session-token"] else { return }
-            lock.withLock { tokens.append(token) }
+            lock.withLock { requests.append(request) }
         }
-        var all: [String] { lock.withLock { tokens } }
+        var all: [TestHTTPRequest] { lock.withLock { requests } }
     }
 
     @Test func autofilledTokenForAIsNotSentToB() async throws {
@@ -42,7 +40,7 @@ struct AppModelTokenEndpointBindingTests {
     private func assertBNeverSeesAToken(
         fill: (inout ConnectFormState, UInt16) -> Void
     ) async throws {
-        let seenByA = SeenTokens()
+        let seenByA = Requests()
         let serverA = try await HermesTestServer.start { request in
             seenByA.record(request)
             switch request.path {
@@ -51,7 +49,7 @@ struct AppModelTokenEndpointBindingTests {
             }
         }
         defer { serverA.stop() }
-        let seenByB = SeenTokens()
+        let seenByB = Requests()
         let serverB = try await HermesTestServer.start { request in
             seenByB.record(request)
             switch request.path {
@@ -61,40 +59,34 @@ struct AppModelTokenEndpointBindingTests {
         }
         defer { serverB.stop() }
 
-        let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let endpoints = try [serverA, serverB].map {
             try ServerEndpoint.parse("http://127.0.0.1:\($0.port)").endpoint
         }
-        defer { for endpoint in endpoints { try? store.deleteToken(for: endpoint) } }
-        // B reaching ready persists it: restore whatever this domain held.
-        let priorDefaults = ["lastServer", "savedServers"].map {
-            ($0, UserDefaults.standard.object(forKey: $0))
-        }
-        defer {
-            for (key, value) in priorDefaults {
-                if let value {
-                    UserDefaults.standard.set(value, forKey: key)
-                } else {
-                    UserDefaults.standard.removeObject(forKey: key)
-                }
-            }
-        }
 
-        let model = AppModel(tokenStore: store)
-        defer { model.disconnect() }
+        let fixture = LoginFixture(endpoints)
+        defer { fixture.cleanUp() }
+        let model = fixture.model
         var form = ConnectFormState()
 
         fill(&form, serverA.port)
         form.recordAttempt()
         await model.connect(input: form.server, token: form.connectToken)
         #expect(model.connectError != nil, "A was scripted to reject the token")
-        #expect(seenByA.all.contains("synthetic-a"), "A never received its own token")
+        #expect(seenByA.all.contains { $0.headers["x-hermes-session-token"] == "synthetic-a" }, "A never received its own token")
 
-        form.setServer("http://127.0.0.1:\(serverB.port)")
+        form.setServer(form.server.replacingOccurrences(of: ":\(serverA.port)", with: ":\(serverB.port)"))
         #expect(form.tokenWasCleared)
         form.recordAttempt()
         await model.connect(input: form.server, token: form.connectToken)
 
-        #expect(!seenByB.all.contains("synthetic-a"), "B received A's token: \(seenByB.all)")
+        try #require(await eventually { model.phase == .ready(isReconnect: false) })
+        let requests = seenByB.all
+        #expect(requests.contains { $0.method == "GET" && $0.path == "/api/profiles/active" })
+        #expect(requests.contains { $0.headers["upgrade"]?.lowercased() == "websocket" })
+        for request in requests {
+            #expect(request.headers["x-hermes-session-token"] == nil)
+            let query = try #require(URLComponents(string: "?" + request.query))
+            #expect(query.queryItems?.contains { $0.name == "token" } != true)
+        }
     }
 }

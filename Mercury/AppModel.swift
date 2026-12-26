@@ -5,6 +5,21 @@ import Network
 import Observation
 import SwiftUI
 
+struct StoredSessionKey: Hashable {
+    let profile: String?
+    let storedID: String
+}
+
+extension SessionSummary {
+    var storedKey: StoredSessionKey { StoredSessionKey(profile: profile, storedID: storedID) }
+
+    func scoped(to fallback: String?) -> Self {
+        var copy = self
+        copy.profile = profile ?? fallback
+        return copy
+    }
+}
+
 /// Root app state: saved servers, the live connection, and the sidebar's
 /// browse data (profiles, projects, recent sessions).
 @MainActor
@@ -44,22 +59,18 @@ final class AppModel {
         "Couldn't save credentials to the Keychain — you may need to sign in again next launch."
 
     /// Whether the gateway speaks the `profiles.*` RPC family Bot Mode is
-    /// built on. `nil` until probed (or when the probe failed on transport) —
-    /// the future Bots tab gates on `== true`.
+    /// built on. Nil until probed or if the probe failed on transport.
     private(set) var botModeSupported: Bool?
 
     var isConnected: Bool {
-        if case .ready = phase { return true }
-        // Stay on the browse screen through transient reconnects — and
-        // through a give-up, where the banner offers the retry.
-        if case .connecting = phase, connection != nil { return true }
-        if case .disconnected = phase, connection != nil { return true }
-        if case .unreachable = phase, connection != nil { return true }
-        // A refused connection (WS 4403 Host/Origin/peer guard) has stopped
-        // for good; stay put so the banner can show why. The embedded kit
-        // reported this as a final `.disconnected(reason:)`.
-        if case .refused = phase, connection != nil { return true }
-        return false
+        switch phase {
+        case .ready: return true
+        // Stay on Browse through reconnects so the banner can offer a retry
+        // when unreachable or explain why the gateway refused the connection.
+        case .connecting, .disconnected, .unreachable, .refused:
+            return connection != nil
+        default: return false
+        }
     }
 
     // MARK: Browse data
@@ -122,11 +133,7 @@ final class AppModel {
     /// exactly one more read instead of the request being dropped (#106).
     private var botsRefreshTask: Task<Void, Never>?
     private var botsRefreshPending = false
-    /// Reads started / finished (published or failed), counting up. A caller
-    /// waits for read `botsReadsStarted + 1` as of its call — one that began
-    /// after it, so a post-write caller never sees pre-write rows (#106).
-    private var botsReadsStarted = 0
-    private var botsReadsFinished = 0
+    @ObservationIgnored var onBotRefreshQueuedForTesting: (() -> Void)?
     /// At most one trailing read for events that landed inside the throttle
     /// window, so the last one isn't simply lost (#106).
     private var botsTrailingRefresh: Task<Void, Never>?
@@ -140,8 +147,13 @@ final class AppModel {
     /// Captured by rows and requests. Session IDs can repeat across profiles.
     private(set) var inboxGeneration = 0
     var inboxAvailable: Bool { inbox != nil }
-    /// Optimistic read flips awaiting the server, id -> the `unread` we showed.
-    private var inboxPendingUnread: [String: Bool] = [:]
+    private struct InboxWrite {
+        let unread: Bool
+        let result: Task<Bool, Never>
+    }
+    private var inboxWrites: [String: InboxWrite] = [:]
+    private var inboxReadSequence = 0
+    private var settledDuringRefresh: [String: Bool] = [:]
     private var inboxTrailingRefresh: Task<Void, Never>?
     private var inboxPollTask: Task<Void, Never>?
 
@@ -255,8 +267,8 @@ final class AppModel {
     /// cancelled), so a disconnect can land first (#48).
     func openChat(profile: String?) -> ChatController? {
         guard let connection else { return nil }
-        let controller = ChatController(
-            connection: connection, profile: profile ?? selectedProfile)
+        let owner = profile ?? selectedProfile
+        let controller = ChatController(connection: connection, profile: owner)
         // The backend hands a second resume of a live stored session the
         // SAME runtime, and `session.close` kills it with no viewer check —
         // so a chat may only close what no other open chat holds (#112).
@@ -288,7 +300,7 @@ final class AppModel {
             self?.claimPushSession(storedID: storedID, profile: profile)
         }
         controller.sessionTools = sessionTools
-        controller.forkPointLookup = { [weak self] storedID in self?.forkPoint(for: storedID) }
+        controller.forkPointLookup = { [weak self] storedID in self?.forkPoint(for: storedID, profile: owner) }
         openChats.append(controller)
         return controller
     }
@@ -306,11 +318,12 @@ final class AppModel {
     /// closed only if no chat still open holds or is opening the same
     /// session; that check runs inside `teardown`, on a later hop, so a
     /// successor whose `.task` registered in between counts too.
-    func closeChat(_ controller: ChatController) {
-        guard let index = openChats.firstIndex(where: { $0 === controller }) else { return }
+    @discardableResult
+    func closeChat(_ controller: ChatController) -> Task<Void, Never>? {
+        guard let index = openChats.firstIndex(where: { $0 === controller }) else { return nil }
         openChats.remove(at: index)
         controller.invalidate()
-        Task {
+        return Task {
             await controller.teardown()
             await refreshProjects()
         }
@@ -329,7 +342,6 @@ final class AppModel {
         if let current = voiceConversation, current.shows(target) { return }
         guard let connection else { return }
         endVoice(refresh: false, keepingVoiceRoutes: true)
-        voiceGeneration += 1
         let generation = voiceGeneration
         let profile = target.profile ?? selectedProfile
         let controller = makeVoiceController(connection, profile)
@@ -483,10 +495,8 @@ final class AppModel {
             guard let self, let controller, let host = self.voiceConversation,
                 host.controller === controller
             else { return }
-            let title =
-                controller.sessionTitle.flatMap { $0.isEmpty ? nil : $0 } ?? host.callDisplayName
             self.voicePromptNotifier.promptChanged(
-                prompt, title: title, storedSessionID: controller.storedSessionID)
+                prompt, title: host.displayTitle, storedSessionID: controller.storedSessionID)
         }
         controller.onSetupError = { [weak self, weak controller] _ in
             guard let self, let controller, self.voiceConversation?.controller === controller
@@ -530,7 +540,10 @@ final class AppModel {
     private let tokenStore: KeychainTokenStore
     /// Mercury Push: pairing, per-server choices, and tap resolution.
     let push: PushCoordinator
-    private var updatePump: Task<Void, Never>?
+    private let defaults: UserDefaults
+    // Tests retain these handles across a switch to await the superseded work.
+    @ObservationIgnored private(set) var updatePump: Task<Void, Never>?
+    @ObservationIgnored private(set) var profileLoad: Task<Void, Never>?
 
     /// The Keychain service Mercury Chat's saved credentials live under.
     /// Keep this exact string: it predates the app's rename, and a new
@@ -541,9 +554,13 @@ final class AppModel {
     /// the real `com.mercury.tokens` items, and an isolated push coordinator.
     init(
         tokenStore: KeychainTokenStore = KeychainTokenStore(service: AppModel.keychainService),
-        push: PushCoordinator? = nil
+        push: PushCoordinator? = nil,
+        defaults: UserDefaults = .standard
     ) {
         self.tokenStore = tokenStore
+        self.defaults = defaults
+        self.savedServers = (try? JSONDecoder().decode(
+            [SavedServer].self, from: defaults.data(forKey: "savedServers") ?? Data())) ?? []
         self.push = push ?? PushCoordinator.live(system: PushSystemFactory.make())
         self.push.onReregistered = { [weak self] in
             Task { await self?.syncPush() }
@@ -564,14 +581,11 @@ final class AppModel {
         var id: String { urlString }
     }
 
-    private(set) var savedServers: [SavedServer] =
-        (try? JSONDecoder().decode(
-            [SavedServer].self,
-            from: UserDefaults.standard.data(forKey: "savedServers") ?? Data())) ?? []
+    private(set) var savedServers: [SavedServer]
 
     private func persistServers() {
         if let data = try? JSONEncoder().encode(savedServers) {
-            UserDefaults.standard.set(data, forKey: "savedServers")
+            defaults.set(data, forKey: "savedServers")
         }
     }
 
@@ -607,8 +621,8 @@ final class AppModel {
 
     /// Endpoint keys the user has explicitly opted into plaintext HTTP for.
     private var insecureAllowedServers: [String] {
-        get { UserDefaults.standard.stringArray(forKey: "insecureAllowedServers") ?? [] }
-        set { UserDefaults.standard.set(newValue, forKey: "insecureAllowedServers") }
+        get { defaults.stringArray(forKey: "insecureAllowedServers") ?? [] }
+        set { defaults.set(newValue, forKey: "insecureAllowedServers") }
     }
 
     /// User accepted the plaintext-HTTP warning: remember the opt-in for
@@ -636,10 +650,11 @@ final class AppModel {
     }
     private(set) var pendingPasswordLogin: PendingPasswordLogin?
 
-    /// `lastServer` is injectable for tests (parallel tests share the real default).
-    func autoConnectOnLaunch(
-        lastServer: String? = UserDefaults.standard.string(forKey: "lastServer")
-    ) async {
+    func autoConnectOnLaunch() async {
+        await autoConnectOnLaunch(lastServer: defaults.string(forKey: "lastServer"))
+    }
+
+    func autoConnectOnLaunch(lastServer: String?) async {
         // Once per launch, not per window (#112): every new window's root
         // runs this `.task`, and a second run would re-dial the last server
         // after a deliberate disconnect — or, mid-connect (connection still
@@ -687,7 +702,6 @@ final class AppModel {
 
     private func openConnection(endpoint: ServerEndpoint, credentials: ServerCredentials?) async {
         disconnect()
-        connectGeneration += 1
         let generation = connectGeneration
         connectError = nil
         // A sign-in form belongs to the server that presented it; a connect
@@ -792,8 +806,7 @@ final class AppModel {
             await connect(endpoint: pending.endpoint, credentials: .password(session))
         } catch {
             guard generation == passwordLoginGeneration else { return }
-            connectError = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            connectError = error.localizedDescription
         }
     }
 
@@ -822,41 +835,33 @@ final class AppModel {
         flow.task.cancel()
         Task { await flow.listener.cancel() }
         oauthFlow = nil
-        oauthBrowserURL = nil
     }
 
     // MARK: Native PKCE (RFC 8252)
 
     private var oauthFlow: (listener: LoopbackRedirectListener, task: Task<Void, Never>)?
 
-    /// URL the connect screen must open in the system browser, published
-    /// when `signInWithBrowser` starts.
-    private(set) var oauthBrowserURL: URL?
-
-    /// Run the native-PKCE flow: loopback listener → browser → code
-    /// exchange → connect with bearer tokens.
-    func signInWithBrowser() async {
-        guard let pending = pendingOAuthLogin else { return }
+    /// Install the cancellable flow before yielding to listener startup.
+    @discardableResult
+    func signInWithBrowser(open: @escaping @MainActor (URL) -> Void) -> Task<Void, Never>? {
+        guard let pending = pendingOAuthLogin else { return nil }
         connectError = nil
         cancelOAuthFlow()
 
-        let listener = LoopbackRedirectListener()
         let challenge = PKCEChallenge.generate()
-        do {
-            let redirectURI = try await listener.start()
-            oauthBrowserURL = HermesAuthenticator.nativeAuthorizeURL(
-                endpoint: pending.endpoint,
-                provider: pending.providerName,
-                challenge: challenge,
-                redirectURI: redirectURI)
-        } catch {
-            connectError = error.localizedDescription
-            return
-        }
-
+        let listener = LoopbackRedirectListener(expectedState: challenge.state)
         let task = Task { [weak self] in
             do {
+                try Task.checkCancellation()
+                let redirectURI = try await listener.start()
+                try Task.checkCancellation()
+                open(HermesAuthenticator.nativeAuthorizeURL(
+                    endpoint: pending.endpoint,
+                    provider: pending.providerName,
+                    challenge: challenge,
+                    redirectURI: redirectURI))
                 let redirect = try await listener.waitForRedirect()
+                try Task.checkCancellation()
                 guard redirect.state == challenge.state else {
                     throw HermesError.malformedResponse(
                         "sign-in state mismatch — try again")
@@ -866,7 +871,6 @@ final class AppModel {
                     code: redirect.code,
                     verifier: challenge.verifier)
                 guard let self, !Task.isCancelled else { return }
-                self.oauthBrowserURL = nil
                 self.pendingOAuthLogin = nil
                 // Release the finished flow before connect(): connect's
                 // disconnect() tears down any still-pending flow, and this
@@ -876,14 +880,13 @@ final class AppModel {
                     endpoint: pending.endpoint, credentials: .password(session))
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                self.oauthBrowserURL = nil
                 self.oauthFlow = nil
-                self.connectError = (error as? HermesError)?.errorDescription
-                    ?? (error as? LocalizedError)?.errorDescription
+                self.connectError = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
             }
         }
         oauthFlow = (listener, task)
+        return task
     }
 
     /// Set when a gated server is OAuth-only but advertises `native_pkce`:
@@ -935,6 +938,7 @@ final class AppModel {
         stopPathMonitor()
         updatePump?.cancel()
         updatePump = nil
+        profileLoad = nil
         let connection = connection
         let voice = releaseVoice()
         let priorTeardown = pendingVoiceTeardown
@@ -956,6 +960,7 @@ final class AppModel {
         } else if let connection {
             Task { await connection.stop() }
         }
+        pendingPushSwitch = nil
         phase = .stopped
         sessionTools.connectionStopped()
         for window in liveWindows { window.route = nil }
@@ -1155,8 +1160,7 @@ final class AppModel {
                 storedID: session.storedID, title: title, profile: session.profile)
             await refreshProjects()
         } catch {
-            browseError = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            browseError = error.localizedDescription
         }
     }
 
@@ -1169,8 +1173,7 @@ final class AppModel {
             // which would swallow the refusal.
             await refreshProjects()
         } catch {
-            browseError = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            browseError = error.localizedDescription
         }
     }
 
@@ -1185,34 +1188,35 @@ final class AppModel {
             // which would swallow the refusal.
             await refreshProjects()
         } catch {
-            browseError = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            browseError = error.localizedDescription
         }
     }
 
     func deleteSession(_ session: SessionSummary) async {
         guard let connection else { return }
+        let generation = connectGeneration
         do {
             try await connection.rest.deleteSession(
                 storedID: session.storedID, profile: session.profile)
+            guard generation == connectGeneration else { return }
             // Close it wherever it's shown — and only there (#112).
             for window in liveWindows {
                 if case .session(let selected) = window.route,
-                    selected.storedID == session.storedID
+                    selected.storedKey == session.storedKey
                 {
                     window.route = nil
                 }
             }
             // The voice conversation on it ends too: its session is gone.
-            if let voice = voiceConversation?.controller,
-                voice.sessionClaims.contains(.stored(session.storedID))
+            if let host = voiceConversation, host.profile == session.profile,
+                host.controller.sessionClaims.contains(.stored(session.storedID))
             {
                 endVoice(refresh: false)
             }
             await refreshProjects()
         } catch {
-            browseError = (error as? HermesError)?.errorDescription
-                ?? error.localizedDescription
+            guard generation == connectGeneration else { return }
+            browseError = error.localizedDescription
         }
     }
 
@@ -1220,28 +1224,33 @@ final class AppModel {
 
     /// Every session row the lists hold: recents, then workspace previews.
     var knownSessionRows: [SessionSummary] {
-        var seen = Set<String>()
+        var seen = Set<StoredSessionKey>()
         let previews = projectTree?.projects.flatMap(\.previewSessions) ?? []
-        return (recentSessions + previews).filter { seen.insert($0.storedID).inserted }
+        return (recentSessions + previews).map { $0.scoped(to: selectedProfile) }
+            .filter { seen.insert($0.storedKey).inserted }
     }
 
     /// The listed row for `storedID`, else a bare summary that opens it.
     func sessionSummary(for storedID: String, profile: String?) -> SessionSummary? {
-        if let known = knownSessionRows.first(where: { $0.storedID == storedID }) { return known }
+        let profile = profile ?? selectedProfile
+        if let known = knownSessionRows.first(where: {
+            $0.storedID == storedID && (profile == nil || profile == $0.profile)
+        }) { return known }
         var fields: [String: JSONValue] = ["session_id": .string(storedID)]
         if let profile { fields["profile"] = .string(profile) }
         return SessionSummary(json: .object(fields))
     }
 
     /// The fork point of a listed branch (the transcript's fork marker).
-    func forkPoint(for storedID: String) -> ForkPoint? {
-        SessionBranchTree.forkPoint(for: storedID, in: knownSessionRows)
+    func forkPoint(for storedID: String, profile: String? = nil) -> ForkPoint? {
+        let rows = knownSessionRows.filter { profile == nil || $0.profile == profile }
+        return SessionBranchTree.forkPoint(for: storedID, in: rows)
     }
 
     /// The chats with a branch in flight (branch plus list refresh). A
     /// second Branch or Retry for one of them is ignored, so a double tap
     /// doesn't make two server branches (the kit coalesces too).
-    private(set) var branchesInFlight: Set<String> = []
+    private(set) var branchesInFlight: Set<StoredSessionKey> = []
 
     /// Branch a chat: the canonical branch, then a list refresh so the
     /// branch shows nested under its parent. A branch of the window's open
@@ -1251,8 +1260,9 @@ final class AppModel {
         guard let connection else {
             return .failed(HermesError.notConnected.errorDescription ?? "Not connected.")
         }
-        guard branchesInFlight.insert(request.sessionID).inserted else { return .ignored }
-        defer { branchesInFlight.remove(request.sessionID) }
+        let key = StoredSessionKey(profile: request.profile, storedID: request.sessionID)
+        guard branchesInFlight.insert(key).inserted else { return .ignored }
+        defer { branchesInFlight.remove(key) }
         let startRoute = navigation.route
         let result: BranchResult
         do {
@@ -1280,7 +1290,7 @@ final class AppModel {
     /// The same destination: one stored session (its summary may have been
     /// refreshed meanwhile), else an equal route.
     private static func sameDestination(_ a: Route?, _ b: Route?) -> Bool {
-        if case .session(let x)? = a, case .session(let y)? = b { return x.storedID == y.storedID }
+        if case .session(let x)? = a, case .session(let y)? = b { return x.storedKey == y.storedKey }
         return a == b
     }
 
@@ -1421,15 +1431,13 @@ final class AppModel {
         } catch {
             keychainNotice = Self.keychainWriteFailureNotice
         }
-        UserDefaults.standard.set(endpoint.key, forKey: "lastServer")
+        defaults.set(endpoint.key, forKey: "lastServer")
         if !savedServers.contains(where: { $0.urlString == endpoint.key }) {
             savedServers.append(SavedServer(urlString: endpoint.key))
             persistServers()
         }
     }
 
-    /// Connection-level events (session-scoped ones are routed by the chat
-    /// controller in Milestone 3).
     private func handleGlobalEvent(_ event: GatewayEvent) {
         switch event.type {
         case GatewayEvent.Kind.sessionsChanged:
@@ -1462,7 +1470,7 @@ final class AppModel {
         // never block the sessions list.
         if profiles.isEmpty {
             profilesLoading = true
-            Task {
+            profileLoad = Task {
                 let loaded = try? await connection.rest.profiles()
                 guard generation == connectGeneration else { return }
                 profilesLoading = false
@@ -1557,12 +1565,8 @@ final class AppModel {
                     hidingScheduled: ScheduledSessionFilter.isHiding())),
             isCurrent()
         else { return }
-        var groups: [String: [SessionSummary]] = [:]
-        for session in sessions {
-            let key = session.gitRepoRoot ?? session.cwd ?? ProjectInfo.noProjectID
-            groups[key, default: []].append(session)
-        }
-        let projects = groups.map { key, _ -> ProjectInfo in
+        let keys = Set(sessions.map { $0.gitRepoRoot ?? $0.cwd ?? ProjectInfo.noProjectID })
+        let projects = keys.map { key -> ProjectInfo in
             var json: [String: JSONValue] = [
                 "id": .string(key),
                 "name": .string(
@@ -1593,7 +1597,8 @@ final class AppModel {
     private func resetInbox() {
         inboxGeneration += 1
         inbox = nil
-        inboxPendingUnread = [:]
+        inboxWrites = [:]
+        settledDuringRefresh = [:]
     }
 
     /// Reload the active profile's inbox. A failure keeps the old value; a
@@ -1602,6 +1607,9 @@ final class AppModel {
         guard let connection else { return }
         let generation = inboxGeneration
         let profile = selectedProfile
+        inboxReadSequence += 1
+        let sequence = inboxReadSequence
+        settledDuringRefresh.removeAll()
         let page: InboxPage?
         do {
             page = try await connection.inboxList(profile: profile)
@@ -1609,16 +1617,19 @@ final class AppModel {
             return  // transient failure: keep what we have
         }
         // Dropped if the server or profile changed while the read was out.
-        guard generation == inboxGeneration else { return }
+        guard generation == inboxGeneration, sequence == inboxReadSequence else { return }
         inbox = page.map(applyingPendingInbox)
     }
 
     /// A refresh that lands mid-write must not undo the optimistic flip.
     private func applyingPendingInbox(_ page: InboxPage) -> InboxPage {
-        guard !inboxPendingUnread.isEmpty else { return page }
+        guard !inboxWrites.isEmpty || !settledDuringRefresh.isEmpty else { return page }
         var page = page
         for i in page.items.indices {
-            if let unread = inboxPendingUnread[page.items[i].id] { page.items[i].unread = unread }
+            let id = page.items[i].id
+            if let unread = inboxWrites[id]?.unread ?? settledDuringRefresh[id] {
+                page.items[i].unread = unread
+            }
         }
         page.unreadCount = page.items.filter(\.unread).count
         return page
@@ -1672,17 +1683,25 @@ final class AppModel {
         page.items[index].unread = !read
         page.unreadCount = page.items.filter(\.unread).count
         inbox = page
-        inboxPendingUnread[id] = !read
         let profile = selectedProfile
-        let settled: Bool
-        do {
-            settled = try await connection.markInboxRead(
-                sessionID: item.sessionID, read: read, profile: profile)
-        } catch {
-            settled = before  // roll back this item only
+        // Each write rolls back to the preceding server result, never to a
+        // speculative flip. Only the last queued intent owns the visible row.
+        let previous = inboxWrites[id]?.result
+        let write = Task {
+            let confirmed = await previous?.value ?? before
+            guard generation == inboxGeneration else { return confirmed }
+            do {
+                return try await connection.markInboxRead(
+                    sessionID: item.sessionID, read: read, profile: profile)
+            } catch {
+                return confirmed
+            }
         }
-        guard generation == inboxGeneration else { return }
-        inboxPendingUnread[id] = nil
+        inboxWrites[id] = InboxWrite(unread: !read, result: write)
+        let settled = await write.value
+        guard generation == inboxGeneration, inboxWrites[id]?.result == write else { return }
+        inboxWrites[id] = nil
+        settledDuringRefresh[id] = settled
         guard var current = inbox, let i = current.items.firstIndex(where: { $0.id == id })
         else { return }
         current.items[i].unread = settled
@@ -1712,31 +1731,25 @@ final class AppModel {
             }
         }
         let generation = connectGeneration
-        let needed = botsReadsStarted + 1
         if botsRefreshTask != nil {
             botsRefreshPending = true
+            onBotRefreshQueuedForTesting?()
         } else {
-            botsRefreshTask = Task { await runBotReads(on: connection) }
+            botsRefreshTask = Task { await runBotReads(on: connection, generation: generation) }
         }
-        while botsReadsFinished < needed, generation == connectGeneration,
-            let task = botsRefreshTask
-        {
-            await task.value
-        }
+        await botsRefreshTask?.value
     }
 
     /// The single roster read loop: one `profiles.list` per pass, another
     /// pass while a request arrived meanwhile. Only this generation's loop
     /// publishes, owns `botsLoading`, or clears the task slot (#95, #106).
-    private func runBotReads(on connection: HermesConnection) async {
+    private func runBotReads(on connection: HermesConnection, generation: Int) async {
         // A listing outliving a server switch belongs to the old roster —
         // neither its bots nor its failure are the new server's (#95).
-        let generation = connectGeneration
+        guard generation == connectGeneration else { return }
         botsLoading = true
         repeat {
             botsRefreshPending = false
-            botsReadsStarted += 1
-            let read = botsReadsStarted
             lastBotsRefresh = Date()
             do {
                 let listed = try await connection.listBots()
@@ -1746,10 +1759,8 @@ final class AppModel {
             } catch {
                 guard generation == connectGeneration else { return }
                 // Keep the stale roster visible; surface the failure alongside.
-                botsError = (error as? HermesError)?.errorDescription
-                    ?? error.localizedDescription
+                botsError = error.localizedDescription
             }
-            botsReadsFinished = read
         } while botsRefreshPending
         botsLoading = false
         botsRefreshTask = nil
@@ -1827,16 +1838,14 @@ final class AppModel {
     /// image and roster row. Returns nil on success, else a failure message.
     func saveBotAvatar(_ bot: BotSummary, jpegData: Data?) async -> String? {
         guard let connection else { return "Not connected." }
+        let generation = connectGeneration
         do {
             let dataURL = jpegData.map {
                 "data:image/jpeg;base64,\($0.base64EncodedString())"
             }
             try await connection.setProfileAvatar(name: bot.name, dataURL: dataURL)
-            if let jpegData {
-                botAvatars[bot.name] = jpegData
-            } else {
-                botAvatars.removeValue(forKey: bot.name)
-            }
+            guard generation == connectGeneration else { return "Server changed." }
+            botAvatars[bot.name] = jpegData
             await loadBots(force: true)
             return nil
         } catch {
@@ -2007,6 +2016,7 @@ final class AppModel {
     // MARK: Push
 
     /// A push tap for a route that can't open yet (cold launch, or mid-switch).
+    private var pushNavigation = 0
     private var pendingPushRoute: PushTapRoute?
 
     /// Filled by a push tap for a server with no saved credentials; ConnectView consumes it.
@@ -2030,13 +2040,8 @@ final class AppModel {
 
     /// A running turn or an unsent draft in any open chat.
     var hasWorkAtRisk: Bool {
-        openChats.contains { $0.store.running || $0.hasUnsentDraft }
-    }
-
-    func isShowingSession(_ id: String) -> Bool {
-        liveWindows.contains { window in
-            if case .session(let session)? = window.route { return session.storedID == id }
-            return false
+        voiceConversation != nil || openChats.contains {
+            $0.store.running || $0.hasUnsentDraft || $0.attachments.isBusyPreparing || !$0.attachments.items.isEmpty
         }
     }
 
@@ -2045,11 +2050,20 @@ final class AppModel {
     func shouldPresentPush(_ route: PushTapRoute, appActive: Bool) -> Bool {
         guard appActive, let id = route.sessionID else { return true }
         if let key = route.serverKey, key != endpoint?.key { return true }
-        if let stored = voiceConversation?.controller.storedSessionID, stored == id { return false }
-        return !isShowingSession(id)
+        if let host = voiceConversation, host.controller.storedSessionID == id,
+            (host.profile ?? "default") == route.profile { return false }
+        return !liveWindows.contains { window in
+            guard case .session(let session)? = window.route else { return false }
+            return session.storedID == id && (session.profile ?? "default") == route.profile
+        }
     }
 
     func openPushRoute(_ route: PushTapRoute) async {
+        pushNavigation += 1
+        let navigation = pushNavigation
+        let generation = connectGeneration
+        pendingPushSwitch = nil
+        pendingPushRoute = nil
         guard launchSettled else {
             pendingPushRoute = route
             return
@@ -2071,17 +2085,23 @@ final class AppModel {
         if route.profile != selectedProfile, profiles.contains(where: { $0.name == route.profile }) {
             await selectProfile(route.profile)
         }
-        guard let id = route.sessionID, let window = liveWindows.first,
+        guard navigation == pushNavigation, generation == connectGeneration,
+            let id = route.sessionID, let window = liveWindows.first,
             let session = SessionSummary(
                 json: .object(["session_id": .string(id), "profile": .string(route.profile)]))
         else { return }
         window.route = .session(session)
     }
 
-    func confirmPushSwitch() async {
-        guard let pending = pendingPushSwitch else { return }
+    func confirmPushSwitch(_ pending: PendingPushSwitch) {
+        guard pendingPushSwitch == pending else { return }
         pendingPushSwitch = nil
-        await switchServer(for: pending.route)
+        let navigation = pushNavigation
+        let generation = connectGeneration
+        Task {
+            guard navigation == pushNavigation, generation == connectGeneration else { return }
+            await switchServer(for: pending.route)
+        }
     }
 
     func cancelPushSwitch() {
@@ -2095,11 +2115,12 @@ final class AppModel {
             connectPrefill = key
             return
         }
+        let navigation = pushNavigation
         pendingPushRoute = route
         await openConnection(endpoint: target, credentials: credentials)
         // Failed, or stopped at a sign-in / plaintext prompt: drop the tap so it
         // can't fire on some later, unrelated connection.
-        if connection == nil, pendingPushRoute == route { pendingPushRoute = nil }
+        if navigation == pushNavigation, connection == nil, pendingPushRoute == route { pendingPushRoute = nil }
     }
 
     /// Launch finished connecting. Connected: the profiles-loaded path opens a

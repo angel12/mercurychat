@@ -13,24 +13,12 @@ import Testing
 @Suite("Older page generation", .timeLimit(.minutes(1)))
 @MainActor
 struct OlderPageGenerationTests {
-    /// One held HTTP response. Each REST request is its own connection, so
-    /// blocking the handler holds only that request.
-    final class Hold: @unchecked Sendable {
-        let reached = TestLatch()
-        private let released = DispatchSemaphore(value: 0)
-        func release() { released.signal() }
-        func wait() {
-            reached.signal()
-            _ = released.wait(timeout: .now() + 10)
-        }
-    }
-
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var resumedStoredID = "stored-1"
         private var paths: [String] = []
-        let olderPage = Hold()
-        let continuationPage = Hold()
+        let olderPage = RequestHold()
+        let continuationPage = RequestHold()
         private var holdContinuation = false
 
         func reanchor(holdingItsHistory hold: Bool) {
@@ -95,11 +83,16 @@ struct OlderPageGenerationTests {
             rpc: { method, _ in
                 switch method {
                 case "session.resume": return script.resume()
+                case "session.events.since":
+                    return ["events": [], "latest_seq": 10, "truncated": false, "count": 0,
+                            "epoch": "e1", "open_requests": []]
                 case "session.create": return ["session_id": "rt-probe", "info": ["desktop_contract": 8]]
                 default: return .object([:])
                 }
-            }
+            }, replayEpoch: "e1"
         ) { request in script.http(request) }
+        var cleanupOnFailure: (() -> Void)? = { server.stop() }
+        defer { cleanupOnFailure?() }
         let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
         let store = KeychainTokenStore(service: "com.mercury.tokens.tests")
         let model = AppModel(tokenStore: store)
@@ -110,6 +103,7 @@ struct OlderPageGenerationTests {
             server.stop()
             try? store.deleteToken(for: endpoint)
         }
+        cleanupOnFailure = cleanup
         await model.connect(endpoint: endpoint, credentials: nil)
         let ready = await eventually {
             if case .ready = model.phase { return true }
@@ -124,7 +118,8 @@ struct OlderPageGenerationTests {
             if retry { await chat.retryHistory() }
             else { await chat.loadOlderMessages() }
         }
-        #expect(await script.olderPage.reached.wait(), "the older page was never requested")
+        try #require(await script.olderPage.reached.wait(), "the older page was never requested")
+        cleanupOnFailure = nil
         return (chat, script, loadingOlder, cleanup)
     }
 
@@ -136,6 +131,23 @@ struct OlderPageGenerationTests {
             default: return nil
             }
         }
+    }
+
+    @Test func aSuccessfulReplayReleasesSupersededPaging() async throws {
+        let (chat, script, loadingOlder, cleanup) = try await pagingChat()
+        defer { cleanup() }
+        try #require(chat.isLoading)
+        chat.handle(event: GatewayEvent(type: "session.info", sessionID: "rt-1", payload: ["running": false], seq: 10))
+        await chat.connectionBecameReady(isReconnect: true)
+        script.olderPage.release()
+        await loadingOlder.value
+
+        #expect(!chat.isLoading)
+        #expect(!texts(chat).contains("stale older 0"))
+        #expect(script.requestedPaths.filter { $0.contains("/messages") }.count == 2)
+        script.olderPage.release()
+        await chat.loadOlderMessages()
+        #expect(texts(chat).first == "stale older 0")
     }
 
     @Test(arguments: [false, true])
@@ -160,7 +172,7 @@ struct OlderPageGenerationTests {
         let resuming = Task {
             await chat.begin(.resume(SessionSummary(json: ["id": "stored-1"])!))
         }
-        #expect(await script.continuationPage.reached.wait(), "the continuation page was never requested")
+        try #require(await script.continuationPage.reached.wait(), "the continuation page was never requested")
         #expect(chat.isLoading)
 
         script.olderPage.release()
@@ -195,14 +207,10 @@ struct OlderPageGenerationTests {
         // Paging continues from the continuation's own offset, not one the
         // stale page inflated.
         let before = script.requestedPaths.count
-        let nextPage = Task { await chat.loadOlderMessages() }
-        let requested = await eventually {
-            script.requestedPaths.dropFirst(before).contains { $0.hasPrefix("/api/sessions/stored-2/messages") }
-        }
-        #expect(requested)
+        await chat.loadOlderMessages()
         let olderRequest = script.requestedPaths.dropFirst(before)
-            .first { $0.hasPrefix("/api/sessions/stored-2/messages") }
-        #expect(olderRequest?.contains("offset=100") == true, "requested: \(olderRequest ?? "none")")
-        await nextPage.value
+            .first { $0.hasPrefix("/api/sessions/stored-2/messages?") }
+        let query = olderRequest.flatMap { URLComponents(string: $0)?.queryItems }
+        #expect(query?.contains(URLQueryItem(name: "offset", value: "100")) == true, "requested: \(olderRequest ?? "none")")
     }
 }

@@ -95,11 +95,32 @@ struct RelayFrameQueueTests {
         #expect(Self.drain(&q) == Data([1, 1, 1, 3]))
     }
 
+    @Test func blockedUrgentTrafficExhaustsTheReserveWithoutSplittingTheHead() {
+        var q = RelayFrameQueue(capacity: 4)
+        q.push(Data([1, 2, 3, 4]), urgent: false)
+        q.advance(1)
+        let pong = Data(repeating: 5, count: 8)
+        for _ in 0..<(RelayFrameQueue.urgentReserve / pong.count) {
+            let accepted = q.push(pong, urgent: true)
+            #expect(accepted)
+        }
+        let refused = q.push(pong, urgent: true)
+        #expect(!refused)
+        #expect(q.byteCount == 3 + RelayFrameQueue.urgentReserve)
+        #expect(q.withNextBytes { Array($0) } == [2, 3, 4])
+        q.discardUnstarted()
+        #expect(q.byteCount == 3)
+        #expect(Self.drain(&q) == Data([2, 3, 4]))
+    }
+
     @Test func slicesQueueFromTheirOwnStart() {
         var q = RelayFrameQueue(capacity: 100)
         let big = Data([0, 0, 5, 6])
         q.push(big.dropFirst(2), urgent: false)
         #expect(q.withNextBytes { Array($0) } == [5, 6])
-        #expect(Self.drain(&q) == Data([5, 6]))
+        #expect(Self.take(&q, max: 1) == Data([5]))
+        #expect(q.withNextBytes { Array($0) } == [6])
+        #expect(Self.drain(&q) == Data([6]))
+        #expect(q.withNextBytes { Array($0) } == nil)
     }
 }

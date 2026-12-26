@@ -125,6 +125,19 @@ struct BotRefreshCoalescingTests {
         server.rpcRequests.filter { $0.method == "profiles.list" }.count
     }
 
+    @MainActor
+    private final class Followers {
+        private var count = 0
+
+        init(_ model: AppModel) {
+            model.onBotRefreshQueuedForTesting = { self.count += 1 }
+        }
+
+        func requireQueued(_ expected: Int = 1) async throws {
+            try #require(await eventually(within: 5) { self.count == expected })
+        }
+    }
+
     /// Hold an older (pull-to-refresh) read, save a new title: the save's
     /// forced refresh must wait for a read that started after the write, and
     /// the older pre-write reply must not be what the roster ends up with.
@@ -136,20 +149,27 @@ struct BotRefreshCoalescingTests {
         let bot = try #require(model.bots.first)
 
         let gate = script.holdNextList()
+        defer { gate.open() }
         let staleRead = Task { await model.loadBots(force: true) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
+        let queued = Followers(model)
 
-        let save = Task { await model.saveBotLook(bot, title: "New") }
-        try #require(
-            await eventually { server.rpcRequests.contains { $0.method == "profiles.configure" } })
+        let save = Task {
+            let error = await model.saveBotLook(bot, title: "New")
+            let row = model.bots.first
+            return (error, row?.metaTitle, row?.uiMetaRevision)
+        }
+        try await queued.requireQueued()
+        try #require(server.rpcRequests.contains { $0.method == "profiles.configure" })
         gate.open()
-        #expect(await save.value == nil)
+        let (error, title, revision) = await save.value
+        #expect(error == nil)
         await staleRead.value
 
         // The save returned with the post-write row — title and the CAS
         // revision the next edit is armed with.
-        #expect(model.bots.first?.metaTitle == "New")
-        #expect(model.bots.first?.uiMetaRevision == 2)
+        #expect(title == "New")
+        #expect(revision == 2)
         #expect(listCount(server) == baseline + 2)
 
         // So the next edit isn't a spurious "edited from another device".
@@ -166,8 +186,10 @@ struct BotRefreshCoalescingTests {
         let baseline = listCount(server)
 
         let gate = script.holdNextList()
+        defer { gate.open() }
         let staleRead = Task { await model.loadBots(force: true) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
+        let queued = Followers(model)
         script.remoteEdit(title: "Remote")
 
         let forcedReturned = TestLatch()
@@ -175,7 +197,8 @@ struct BotRefreshCoalescingTests {
             await model.loadBots(force: true)
             forcedReturned.signal()
         }
-        #expect(await !forcedReturned.wait(within: 0.2))
+        try await queued.requireQueued()
+        #expect(!forcedReturned.isSet)
         #expect(model.bots.first?.metaTitle == "Old")
 
         gate.open()
@@ -195,12 +218,14 @@ struct BotRefreshCoalescingTests {
 
         script.failNextList()
         let gate = script.holdNextList()
+        defer { gate.open() }
         let failing = Task { await model.loadBots(force: true) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
+        let queued = Followers(model)
         script.remoteEdit(title: "Remote")
 
         let forced = Task { await model.loadBots(force: true) }
-        try? await Task.sleep(for: .milliseconds(100))
+        try await queued.requireQueued()
         gate.open()
         await forced.value
         await failing.value
@@ -218,10 +243,12 @@ struct BotRefreshCoalescingTests {
         let baseline = listCount(server)
 
         let gate = script.holdNextList()
+        defer { gate.open() }
         let first = Task { await model.loadBots(force: true) }
-        #expect(await gate.reached.wait())
+        try #require(await gate.reached.wait())
+        let queued = Followers(model)
         let followers = (0..<3).map { _ in Task { await model.loadBots(force: true) } }
-        try? await Task.sleep(for: .milliseconds(100))
+        try await queued.requireQueued(followers.count)
         gate.open()
         for follower in followers { await follower.value }
         await first.value

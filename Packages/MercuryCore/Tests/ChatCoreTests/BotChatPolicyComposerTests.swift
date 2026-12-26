@@ -3,10 +3,7 @@ import Testing
 
 @testable import ChatCore
 
-/// The canonical Bot Chat's composer rule. It lives in ChatCore, not
-/// MercuryKit: turning `/new`, `/reset` and `/compact` into compression is a
-/// UI decision, so the shared kit leaves it to the app. Moved from Chat's
-/// embedded `MercuryKitTests/BotRosterTests.swift` unchanged.
+/// Canonical Bot Chat routes session resets to compression in the composer.
 @Suite("BotChatPolicy composer")
 struct BotChatPolicyComposerTests {
     @Test func compactCommandsAreIntercepted() {

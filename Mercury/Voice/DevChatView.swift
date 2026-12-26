@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// Hidden text-path screen: proves the RPC layer without audio, and doubles
-/// as a debugging console during voice conversations.
 struct DevChatView: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var controller: ConversationController
