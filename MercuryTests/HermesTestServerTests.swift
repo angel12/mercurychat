@@ -1,5 +1,5 @@
 import Foundation
-import Network
+import Darwin
 import Testing
 
 /// The scripted server must answer each HTTP request exactly once. It used
@@ -71,73 +71,59 @@ struct HermesTestServerTests {
         #expect(frame == Data(header) + Data(repeating: 97, count: count))
     }
 
-    /// Sends `request` then FIN, and collects the reply until the server closes.
-    /// Loopback can briefly report ENETDOWN while resolving the path on CI.
-    /// Allow recovery within the exchange deadline, but fail immediately on
-    /// other errors such as exhausted ephemeral ports.
+    /// Keep the read side open independently of Network.framework's
+    /// connection state after FIN. Run blocking socket calls off the executor.
     private static func exchange(_ request: Data, port: UInt16) async throws -> Data {
-        let parameters = NWParameters.tcp
-        parameters.requiredInterfaceType = .loopback
-        let connection = NWConnection(
-            host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: parameters)
-        defer { connection.cancel() }
-        return try await withCheckedThrowingContinuation { continuation in
-            let reply = Reply(continuation)
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .waiting(.posix(.ENETDOWN)): break
-                case .waiting(let error), .failed(let error): reply.finish(throwing: error)
-                default: break
-                }
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(with: Result { try sendAndHalfClose(request, port: port) })
             }
-            @Sendable func next() {
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
-                    data, _, isComplete, error in
-                    if let data { reply.append(data) }
-                    if let error {
-                        reply.finish(throwing: error)
-                    } else if isComplete {
-                        reply.finish()
-                    } else {
-                        next()
-                    }
-                }
-            }
-            connection.start(queue: DispatchQueue(label: "test.hermes-client"))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak reply] in
-                reply?.finish(throwing: URLError(.timedOut))
-            }
-            connection.send(content: request, contentContext: .finalMessage, isComplete: true,
-                completion: .contentProcessed { error in
-                    if let error { reply.finish(throwing: error) }
-                })
-            next()
         }
     }
 
-    /// The bytes read so far, and the continuation resumed exactly once.
-    private final class Reply: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-        private var continuation: CheckedContinuation<Data, Error>?
+    private static func sendAndHalfClose(_ request: Data, port: UInt16) throws -> Data {
+        func socketError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw socketError() }
+        defer { close(fd) }
 
-        init(_ continuation: CheckedContinuation<Data, Error>) {
-            self.continuation = continuation
+        var enabled: Int32 = 1
+        var seconds: Int32 = 10
+        var timeout = timeval(tv_sec: 10, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &seconds, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+        else { throw socketError() }
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
-
-        func append(_ bytes: Data) { lock.withLock { data.append(bytes) } }
-
-        func finish(throwing error: Error? = nil) {
-            let (taken, collected) = lock.withLock {
-                let taken = continuation
-                continuation = nil
-                return (taken, data)
+        guard connected == 0 else { throw socketError() }
+        try request.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let n = send(fd, bytes.baseAddress?.advanced(by: sent), bytes.count - sent, 0)
+                guard n > 0 else { throw socketError() }
+                sent += n
             }
-            if let error {
-                taken?.resume(throwing: error)
-            } else {
-                taken?.resume(returning: collected)
-            }
+        }
+        guard shutdown(fd, SHUT_WR) == 0 else { throw socketError() }
+
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(fd, &buffer, buffer.count, 0)
+            guard n >= 0 else { throw socketError() }
+            if n == 0 { return reply }
+            reply.append(contentsOf: buffer.prefix(n))
         }
     }
 }
