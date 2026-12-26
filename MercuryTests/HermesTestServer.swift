@@ -126,8 +126,13 @@ final class HermesTestServer: @unchecked Sendable {
             listener: listener, rpcHandler: rpc, rpcErrorHandler: rpcError,
             rpcReplyHandler: rpcReply, rpcHoldHandler: rpcHold, handler: handler)
         server.replayEpoch = replayEpoch
-        try await server.waitUntilReady()
-        return server
+        do {
+            try await server.waitUntilReady()
+            return server
+        } catch {
+            server.stop()
+            throw error
+        }
     }
 
     private init(
@@ -187,8 +192,11 @@ final class HermesTestServer: @unchecked Sendable {
                     } else {
                         box.resume(.failure(URLError(.cannotConnectToHost)))
                     }
-                // `.waiting` would retry on its own schedule: fail the test
-                // now rather than suspend it past its time limit.
+                case .waiting(.posix(.ENETDOWN)):
+                    // Bound recovery if the runner is still bringing up loopback.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak box] in
+                        box?.resume(.failure(URLError(.timedOut)))
+                    }
                 case .failed(let error), .waiting(let error):
                     box.resume(.failure(error))
                 case .cancelled:

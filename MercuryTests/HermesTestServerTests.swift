@@ -72,18 +72,20 @@ struct HermesTestServerTests {
     }
 
     /// Sends `request` then FIN, and collects the reply until the server closes.
-    /// A connection that can't proceed fails the exchange instead of leaving
-    /// it suspended: `.waiting` retries forever (EADDRINUSE, once repeated
-    /// runs exhaust loopback's ephemeral ports), and a wait that never resumes
-    /// outlives the time limit and hangs the whole test process.
+    /// Loopback can briefly report ENETDOWN while resolving the path on CI.
+    /// Allow recovery within the exchange deadline, but fail immediately on
+    /// other errors such as exhausted ephemeral ports.
     private static func exchange(_ request: Data, port: UInt16) async throws -> Data {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
         let connection = NWConnection(
-            host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+            host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: parameters)
         defer { connection.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             let reply = Reply(continuation)
             connection.stateUpdateHandler = { state in
                 switch state {
+                case .waiting(.posix(.ENETDOWN)): break
                 case .waiting(let error), .failed(let error): reply.finish(throwing: error)
                 default: break
                 }
