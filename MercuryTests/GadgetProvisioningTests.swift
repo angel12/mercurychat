@@ -119,27 +119,32 @@ struct GadgetProvisioningTests {
         let before = link.completedSends
         link.sendGate = gate
         link.queue("status", GadgetFixtures.status())
-        let timeout: Duration = cancel ? .seconds(45) : .milliseconds(500)
-        var completed = false
+        // Approval settles before polling. Allow the full two-second settle
+        // plus scheduling time before the real provisioning deadline.
+        let timeout: Duration = cancel ? .seconds(45) : .seconds(5)
+        let earliestDeadline = ContinuousClock.now + timeout
+        var completedAt: ContinuousClock.Instant?
         let wait = Task {
-            defer { completed = true }
+            defer { completedAt = .now }
             return try await (approval
                 ? manager.waitForApproval(id, timeout: timeout)
                 : manager.waitForHermes(id, timeout: timeout))
         }
         let entered = await gate.entered.wait()
-        let pendingAtEntry = !completed
+        let pendingAtEntry = completedAt == nil
         if cancel { wait.cancel() }
         // Release even if a regression makes the caller wait for Bluetooth.
-        let returned = await eventually(within: 3) { completed }
+        let returned = await eventually(within: cancel ? 3 : 8) { completedAt != nil }
         let stillBlocked = link.completedSends == before
         await gate.release()
-        try #require(await eventually(within: 3) { self.link.completedSends == before + 1 })
         try #require(entered && pendingAtEntry)
+        try #require(await eventually(within: 3) { self.link.completedSends == before + 1 })
         try #require(returned && stillBlocked)
         if cancel {
             await #expect(throws: CancellationError.self) { try await wait.value }
         } else {
+            let finished = try #require(completedAt)
+            #expect(finished >= earliestDeadline)
             #expect(try await wait.value == .failed(phase: .boot, reason: nil))
         }
         #expect(manager.entry(id)?.status?.phase == .noNetwork)
