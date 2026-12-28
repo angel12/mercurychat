@@ -2242,7 +2242,7 @@ final class ConversationController {
     /// Non-nil after a response failed to send; shown inside the prompt sheet.
     private(set) var promptSendError: String?
 
-    func respondApproval(choice: String, displayedKey: String? = nil) {
+    func respondApproval(choice: String, displayedKey: String? = nil, include: [Int]? = nil) {
         if let displayedKey, displayedKey != frontPrompt?.key { return }
         guard let request = approval, !promptResponseInFlight else { return }
         let epoch = approvalEpoch
@@ -2252,9 +2252,10 @@ final class ConversationController {
             // the backend has already moved on, so the sheet closes.
             if let serverRequestID = request.serverRequestID {
                 return try await $0.answerServerRequest(
-                    id: serverRequestID, result: .object(["choice": .string(choice)]))
+                    id: serverRequestID,
+                    result: ServerRequestResult.approval(choice: choice, include: include))
             }
-            try await $0.respondApproval(request, choice: choice)
+            try await $0.respondApproval(request, choice: choice, include: include)
             return nil
         } onConfirmed: { [weak self] in
             guard let self, self.approvalEpoch == epoch else { return }

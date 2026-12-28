@@ -30,7 +30,7 @@ Packages/MercuryCore/
                                  Bot Chat composer rule
 ```
 
-The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.16.0` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
+The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.17.0` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
 
 Saved credentials live in the Keychain under the service `com.mercury.tokens` (`AppModel.keychainService`). Keep that string: it predates the rename to Mercury Chat, and changing it strands every saved sign-in.
 
@@ -54,6 +54,9 @@ Both test workflows fetch MercuryKit from GitHub.
 ## Deviations from the desktop app / spec notes
 
 - Blocking prompts (approval, clarify, sudo, secret) arrive as contract-7 server requests and are answered with `request.answer`: `{choice}`, `{answer}` and `{value}` results. Batch clarify locks each answer with `clarify.lock`. A late answer returns `{"status":"expired"}`, which leaves a transcript notice. A reconnect restores open prompts from `open_requests`.
+- Scheduled-job approvals (hermes v1.1.0+) show the job, or each change to it. A card with several jobs lists them with switches, and an allow keeps only the ones left on.
+- Stop also pauses the chat's running goal on a session authority: it always sends `hold_queue`, true only when messages are queued.
+- Forgetting a server also ends its browser sign-in on the gateway (`/auth/native/logout`, hermes v1.1.0+), if the gateway can be reached.
 - Requests Chat doesn't answer (`vault.*`, `terminal.read`, `tour`, `display.install.sudo`, …) are left open for another attached client, such as Hermes Desktop. If Chat is the only client, the agent waits out that request's deadline.
 - Connection operations (`connection.request`: MCP installs, connector sign-ins, catalog plugins and skills) can only be skipped from Chat, which lets the agent continue without them.
 - Subagent activity (`subagent.start/tool/complete` on the parent session) is flattened to labeled tool rows in v1, not rendered as a nested spawn tree.
@@ -67,7 +70,8 @@ Both test workflows fetch MercuryKit from GitHub.
 
 ## Connection recipes
 
-- **Same Mac (token mode):** run `hermes serve`, paste the dashboard URL (the `?token=` is lifted automatically). The token dies with the server process.
+- **Remote (recommended):** the gateway's Webapp on port 9120 behind Tailscale Serve or a Cloudflare Tunnel, with Nous sign-in. Follow steps 1 to 4 of the [Hermes Mobile guide](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/mobile.md), then connect to the `https://` address with no port.
+- **Same Mac (token mode):** start `hermes serve` with `HERMES_DASHBOARD_SESSION_TOKEN` set to a token you choose, then connect to `http://127.0.0.1:9119/?token=<token>` (the token is lifted automatically). Without the variable the token is random and never shown: the link Hermes prints is a one-use browser link, which can't sign Mercury in.
 - **Tailscale:** `tailscale serve` on the Mac presents a loopback peer, so token mode works across devices.
 - **SSH tunnel:** `ssh -L 9119:127.0.0.1:9119 user@mac` then connect to `localhost:9119` with the token.
 - **Gated server (non-loopback bind):** username/password or PKCE sign-in; WS dials mint a single-use 30 s ticket per attempt.

@@ -437,27 +437,35 @@ struct ApprovalSheet: View {
     let request: ApprovalRequest
     let displayedKey: String
     let controller: ConversationController
+    @State private var selectedJobs: Set<Int>
+
+    init(request: ApprovalRequest, displayedKey: String, controller: ConversationController) {
+        self.request = request
+        self.displayedKey = displayedKey
+        self.controller = controller
+        _selectedJobs = State(initialValue: Set(request.jobs.map(\.index)))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ApprovalKindDetails(request: request, headlineFont: .title2.bold())
-            if let command = request.command {
-                ScrollView(.horizontal) {
-                    Text(command)
-                        .font(.system(.callout, design: .monospaced))
-                        .padding(8)
-                }
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            // Only the details scroll when a list of jobs outgrows the sheet:
+            // the choices stay visible.
+            ViewThatFits(in: .vertical) {
+                details
+                ScrollView(.vertical) { details }
             }
             VStack(spacing: 8) {
                 ForEach(request.choices, id: \.self) { choice in
                     Button {
-                        controller.respondApproval(choice: choice, displayedKey: displayedKey)
+                        controller.respondApproval(
+                            choice: choice, displayedKey: displayedKey,
+                            include: request.include(keeping: selectedJobs))
                     } label: {
                         Text(ApprovalChoiceCopy.label(for: choice, kind: request.kind)).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(choice == "deny" ? .red : .accentColor)
+                    .disabled(!request.canChoose(choice, keeping: selectedJobs))
                 }
             }
             .disabled(controller.promptResponseInFlight)
@@ -469,6 +477,22 @@ struct ApprovalSheet: View {
         #else
             .presentationDetents([.medium])
         #endif
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ApprovalKindDetails(
+                request: request, selectedJobs: $selectedJobs, headlineFont: .title2.bold())
+            if let command = request.displayedCommand {
+                ScrollView(.horizontal) {
+                    Text(command)
+                        .font(.system(.callout, design: .monospaced))
+                        .padding(8)
+                }
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

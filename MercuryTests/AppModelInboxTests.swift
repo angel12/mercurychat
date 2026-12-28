@@ -235,6 +235,12 @@ struct ApprovalChoiceCopyTests {
         }
     }
 
+    @Test func alwaysOnAScheduleCardCoversOnlyNewJobs() {
+        #expect(ApprovalChoiceCopy.label(for: "once", kind: .schedule) == "Allow")
+        #expect(ApprovalChoiceCopy.label(for: "always", kind: .schedule) == "Always allow new jobs")
+        #expect(ApprovalChoiceCopy.label(for: "once", kind: .scheduleEdit) == "Allow")
+    }
+
     @Test func commandKeepsTitleCase() {
         #expect(ApprovalChoiceCopy.label(for: "once", kind: .command) == "Allow Once")
         #expect(ApprovalChoiceCopy.label(for: "always", kind: .command) == "Always Allow")

@@ -102,6 +102,50 @@ struct AppModelCredentialPersistenceTests {
         #expect(saved.accessToken == "fresh-at")
         #expect(saved.refreshToken == "fresh-rt")
     }
+
+    private final class Logouts: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bodies: [JSONValue] = []
+        var all: [JSONValue] { lock.withLock { bodies } }
+        func record(_ body: Data) {
+            guard let json = try? JSONDecoder().decode(JSONValue.self, from: body) else { return }
+            lock.withLock { bodies.append(json) }
+        }
+    }
+
+    /// Forgetting a server also ends its sign-in there (hermes v1.1.0+).
+    @Test func forgettingAServerEndsItsSignIn() async throws {
+        let logouts = Logouts()
+        let server = try await HermesTestServer.start { request in
+            switch (request.method, request.path) {
+            case ("GET", "/api/status"):
+                return TestHTTPResponse(200, #"{"auth_required": true}"#)
+            case ("POST", "/api/auth/ws-ticket"):
+                return TestHTTPResponse(200, #"{"ticket": "tik-1"}"#)
+            case ("POST", "/auth/native/logout"):
+                logouts.record(request.body)
+                return TestHTTPResponse(200, #"{"revoked": true}"#)
+            default:
+                return TestHTTPResponse(200, "{}")
+            }
+        }
+        defer { server.stop() }
+        let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        await model.connect(
+            endpoint: endpoint,
+            credentials: .password(PasswordSession(
+                provider: "nous", username: "u", accessToken: "at", refreshToken: "rt", loginID: "native:1")))
+        #expect(await eventually { model.savedServers.contains { $0.urlString == endpoint.key } })
+
+        model.forgetServer(try #require(model.savedServers.first))
+
+        #expect(model.savedCredentials(for: endpoint) == nil)
+        #expect(await eventually { !logouts.all.isEmpty })
+        #expect(logouts.all == [["login_id": "native:1", "token": "rt", "access_token": "at"]])
+    }
 }
 
 /// Each suspended test owns its defaults, token service and push state.
