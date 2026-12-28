@@ -120,6 +120,27 @@ enum ApprovalContextCopy {
     }
 }
 
+/// An approval's details, above its choices. Only the details scroll when they
+/// outgrow their space (keyboard up, large text, small phone): the choices
+/// stay visible. The note stays too, as the cut can fall between two rows and
+/// leave the card looking complete.
+struct ApprovalDetailsArea<Details: View>: View {
+    @ViewBuilder let details: Details
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            details
+            VStack(alignment: .leading, spacing: 4) {
+                ScrollView(.vertical) { details }
+                    .scrollBounceBehavior(.basedOnSize)
+                Label("Scroll for more details", systemImage: "arrow.up.and.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 /// Where the command runs, and whether it can right now. What it can reach
 /// there follows the command (`ApprovalContextDetails`).
 struct ApprovalRunsOnView: View {

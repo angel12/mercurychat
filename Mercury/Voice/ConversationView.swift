@@ -453,13 +453,7 @@ struct ApprovalSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // Only the details scroll when a list of jobs outgrows the sheet:
-            // the choices stay visible.
-            ViewThatFits(in: .vertical) {
-                details
-                ScrollView(.vertical) { details }
-                    .scrollIndicatorsFlash(onAppear: true)
-            }
+            ApprovalDetailsArea { details }
             VStack(spacing: 8) {
                 ForEach(request.choices, id: \.self) { choice in
                     Button {

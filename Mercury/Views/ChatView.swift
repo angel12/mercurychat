@@ -1386,15 +1386,7 @@ private struct ApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Only the details scroll when the card outgrows its space (keyboard
-            // up, large text, small phone): the choices below stay pinned and
-            // visible, so approving never needs a scroll first.
-            ViewThatFits(in: .vertical) {
-                details
-                ScrollView(.vertical) { details }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .scrollIndicatorsFlash(onAppear: true)
-            }
+            ApprovalDetailsArea { details }
             choices
         }
         .padding(12)
