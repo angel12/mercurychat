@@ -27,24 +27,6 @@ enum ApprovalContextCopy {
         }
     }
 
-    /// Hermes lists writable and configured folders first, then its own
-    /// read-only ones, often a dozen.
-    static let shownPaths = 6
-
-    /// Every writable folder, and read-only ones up to `shownPaths`: a long
-    /// list must not push the command off the card.
-    static func paths(_ paths: [String]) -> String {
-        func isReadOnly(_ path: String) -> Bool { path.hasSuffix(" (read-only)") }
-        var room = max(0, shownPaths - paths.filter { !isReadOnly($0) }.count)
-        let shown = paths.filter { path in
-            guard isReadOnly(path) else { return true }
-            room -= 1
-            return room >= 0
-        }
-        let hidden = paths.count - shown.count
-        return (shown + (hidden > 0 ? ["+\(hidden) more marked read-only"] : [])).joined(separator: ", ")
-    }
-
     private static let notReported = "Not reported"
 
     /// Says when a fact was only read from settings, not checked. An unknown
@@ -63,7 +45,9 @@ enum ApprovalContextCopy {
                 switch boundary.mountPaths {
                 case nil: notReported
                 case []?: "No folders mounted"
-                case let listed?: paths(listed)
+                // All of them: the list follows the command, so its length
+                // hides nothing, and each is something the command can read.
+                case let paths?: paths.joined(separator: ", ")
                 }
             }
         if boundary.hostAccess { files += " · host access enabled" }
