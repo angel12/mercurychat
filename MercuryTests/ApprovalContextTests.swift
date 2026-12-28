@@ -26,8 +26,8 @@ struct ApprovalContextTests {
     @Test func aLongPathListNeverHidesAWritableFolder() {
         let writable = (1...7).map { "/w\($0)" }
         let readOnly = (1...8).map { "/r\($0) (read-only)" }
-        #expect(ApprovalContextCopy.paths(writable + readOnly) == (writable + ["+8 more (read-only)"]).joined(separator: ", "))
-        #expect(ApprovalContextCopy.paths(["/w"] + readOnly) == (["/w"] + readOnly.prefix(5) + ["+3 more (read-only)"]).joined(separator: ", "))
+        #expect(ApprovalContextCopy.paths(writable + readOnly) == (writable + ["+8 more marked read-only"]).joined(separator: ", "))
+        #expect(ApprovalContextCopy.paths(["/w"] + readOnly) == (["/w"] + readOnly.prefix(5) + ["+3 more marked read-only"]).joined(separator: ", "))
     }
 
     @Test func onlyACheckedPlaceGoesWithoutACaveat() {

@@ -42,7 +42,7 @@ enum ApprovalContextCopy {
             return room >= 0
         }
         let hidden = paths.count - shown.count
-        return (shown + (hidden > 0 ? ["+\(hidden) more (read-only)"] : [])).joined(separator: ", ")
+        return (shown + (hidden > 0 ? ["+\(hidden) more marked read-only"] : [])).joined(separator: ", ")
     }
 
     private static let notReported = "Not reported"
