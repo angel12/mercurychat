@@ -597,11 +597,17 @@ final class AppModel {
         savedServers.removeAll { $0.urlString == server.urlString }
         persistServers()
         if let parsed = try? ServerEndpoint.parse(server.urlString) {
+            let credentials = savedCredentials(for: parsed.endpoint)
             // Best effort, as before: a failed delete must not block
             // forgetting the server.
             try? tokenStore.deleteToken(for: parsed.endpoint)
             insecureAllowedServers.removeAll { $0 == parsed.endpoint.key }
             if endpoint?.key == parsed.endpoint.key { disconnect() }
+            // End the sign-in on the server too, so its tokens stop working.
+            // Best effort: an unreachable server is still forgotten here.
+            if case .password(let session)? = credentials {
+                Task { try? await HermesAuthenticator.logOut(endpoint: parsed.endpoint, session: session) }
+            }
         }
     }
 
@@ -1096,7 +1102,9 @@ final class AppModel {
     func handleVoiceNotification(promptKey: String, action: VoiceNotificationAction) {
         guard let controller = voiceConversation?.controller else { return }
         if action != .open, let front = controller.frontPrompt, front.kind == .approval,
-            front.key == promptKey
+            front.key == promptKey,
+            // Allowing several jobs means picking them, which needs the sheet.
+            action == .deny || controller.approval?.jobs.isEmpty != false
         {
             controller.respondApproval(choice: action == .approveOnce ? "once" : "deny")
             return

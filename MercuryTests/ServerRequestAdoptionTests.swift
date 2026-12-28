@@ -197,6 +197,24 @@ struct ServerRequestAdoptionTests {
         #expect(chat.store.pendingApproval == nil)
     }
 
+    @Test func aBatchedScheduleApprovalNamesTheKeptJobs() async throws {
+        let script = GatewayScript(contract: 8)
+        let id = "srq-aaaaaaaaaaa9"
+        script.setResumeExtras(["running": true, "open_requests": [[
+            "id": .string(id), "method": "approval",
+            "params": [
+                "session_id": "rt-1", "request_id": "r9", "kind": "schedule", "choices": ["once", "deny"],
+                "jobs": [["index": 1, "name": "News", "summary": ""], ["index": 2, "name": "Report", "summary": ""]],
+            ],
+        ]]])
+        let (model, server, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let chat = try await resumedChat(model)
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(await chat.respondApproval(approval, choice: "once", include: approval.include(keeping: [1])))
+        #expect(last("request.answer", in: server) == ["id": .string(id), "result": ["choice": "once", "include": [1]]])
+    }
+
     @Test func clarifySudoAndSecretAnswerTheServerRequest() async throws {
         let (model, server, cleanup) = try await connectedModel(GatewayScript(contract: 8))
         defer { cleanup() }

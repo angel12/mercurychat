@@ -695,6 +695,8 @@ private struct ChatContentView: View {
     private var promptCards: some View {
         if let approval = controller.store.pendingApproval {
             ApprovalCard(controller: controller, request: approval)
+                // A new approval starts with its own jobs picked.
+                .id(approval.id)
                 .padding(.horizontal)
                 .padding(.bottom, 4)
                 // Size the card before the transcript List: otherwise both are
@@ -1366,12 +1368,19 @@ private struct ApprovalCard: View {
     let request: ApprovalRequest
     @State private var isSubmitting = false
     @State private var showsFullCommand = false
+    @State private var selectedJobs: Set<Int>
     /// About six rows of callout monospaced text, tracking Dynamic Type.
     @ScaledMetric(relativeTo: .callout) private var scaledCommandHeight: CGFloat = 130
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     /// Capped so the choices stay on screen at accessibility text sizes.
     private var collapsedCommandHeight: CGFloat { min(scaledCommandHeight, 200) }
+
+    init(controller: ChatController, request: ApprovalRequest) {
+        self.controller = controller
+        self.request = request
+        _selectedJobs = State(initialValue: Set(request.jobs.map(\.index)))
+    }
 
     /// At accessibility sizes the four choices can't share one row: an HStack
     /// squeezes them into one-letter-wide columns.
@@ -1401,8 +1410,8 @@ private struct ApprovalCard: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ApprovalKindDetails(request: request)
-            if let command = request.command {
+            ApprovalKindDetails(request: request, selectedJobs: $selectedJobs)
+            if let command = request.displayedCommand {
                 commandView(command)
             }
         }
@@ -1419,12 +1428,14 @@ private struct ApprovalCard: View {
                     guard !isSubmitting else { return }
                     isSubmitting = true
                     Task {
-                        await controller.respondApproval(request, choice: choice)
+                        await controller.respondApproval(
+                            request, choice: choice,
+                            include: request.include(keeping: selectedJobs))
                         isSubmitting = false
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(isSubmitting)
+                .disabled(isSubmitting || !request.canChoose(choice, keeping: selectedJobs))
             }
         }
         // Never let the fixed-height command box squeeze the choices into
@@ -1491,6 +1502,8 @@ private struct ApprovalCard: View {
 /// caller, which lays it out for its own surface.
 struct ApprovalKindDetails: View {
     let request: ApprovalRequest
+    /// The jobs an allow keeps, on a card that lists several.
+    @Binding var selectedJobs: Set<Int>
     var headlineFont: Font = .headline
 
     var body: some View {
@@ -1517,8 +1530,30 @@ struct ApprovalKindDetails: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
             }
+        case .schedule:
+            Label(
+                request.jobs.isEmpty ? "Schedule this job?" : "Schedule these jobs?",
+                systemImage: "calendar.badge.clock")
+                .font(headlineFont)
+        case .scheduleEdit:
+            Label("Change this job?", systemImage: "calendar.badge.clock")
+                .font(headlineFont)
         }
-        if let description = request.description, !description.isEmpty {
+        ForEach(request.jobs) { job in
+            Toggle(isOn: isSelected(job)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.name.isEmpty ? "Job \(job.index)" : job.name)
+                        .font(.callout)
+                    if !job.summary.isEmpty {
+                        Text(job.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        // The jobs above already say it all; their description repeats them.
+        if request.jobs.isEmpty, let description = request.description, !description.isEmpty {
             Text(description)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1528,6 +1563,14 @@ struct ApprovalKindDetails: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func isSelected(_ job: ApprovalJob) -> Binding<Bool> {
+        Binding(
+            get: { selectedJobs.contains(job.index) },
+            set: { on in
+                if on { selectedJobs.insert(job.index) } else { selectedJobs.remove(job.index) }
+            })
     }
 }
 

@@ -245,6 +245,45 @@ struct AuthorityChatTests {
         #expect(chat.store.pendingApproval == nil)
     }
 
+    @Test func aBatchedScheduleApprovalNamesTheKeptJobs() async throws {
+        let script = Script()
+        script.set("approval.respond", .result(["status": "resolved"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        server.pushEvent(
+            "approval.request", sessionID: "local-abc",
+            payload: [
+                "kind": "approval", "approval_kind": "schedule", "prompt_id": "p1", "execution_generation": 2,
+                "command": "<cronjob_manage> create", "choices": ["once", "deny"],
+                "jobs": [["index": 1, "name": "News", "summary": "daily"], ["index": 2, "name": "Report", "summary": "weekly"]],
+            ])
+        try await waitForMarker(server, chat)
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(approval.kind == .schedule)
+        #expect(approval.displayedCommand == nil)
+        #expect(!approval.canChoose("once", keeping: []))
+        #expect(approval.canChoose("deny", keeping: []))
+        #expect(await chat.respondApproval(approval, choice: "once", include: approval.include(keeping: [2])))
+        #expect(requests(server, "approval.respond").last?.params == [
+            "session_id": "local-abc", "execution_generation": 2, "prompt_id": "p1", "choice": "once", "include": [2],
+        ])
+    }
+
+    @Test func stopIsAlwaysMarkedAsAPersons() async throws {
+        let script = Script()
+        script.set("session.interrupt", .result(["session_id": "local-abc", "execution_generation": 2]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        server.pushEvent(
+            "session.info", sessionID: "local-abc",
+            payload: ["pending": [], "queue_held": false, "execution_generation": 2])
+        try await waitForMarker(server, chat)
+        await chat.interrupt()
+        #expect(requests(server, "session.interrupt").last?.params["hold_queue"] == false)
+    }
+
     @Test func editAndRemoveReachTheOwner() async throws {
         let script = Script()
         script.set("prompt.submit", .result(["status": "queued", "admission_id": "a1"]))

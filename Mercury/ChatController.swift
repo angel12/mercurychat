@@ -1631,6 +1631,8 @@ final class ChatController: Identifiable {
 
     func interrupt() async {
         guard let runtimeID else { return }
+        // Sent either way: it marks the interrupt as a person's Stop, which
+        // also pauses the chat's running goal.
         let hold = !store.visibleQueue.filter { $0.status == .queued }.isEmpty
         try? await connection.interruptSession(sessionID: runtimeID, holdQueue: hold)
     }
@@ -1712,14 +1714,17 @@ final class ChatController: Identifiable {
         case failed
     }
 
+    /// `include`: the jobs an allow keeps, for a card that lists `jobs`.
     @discardableResult
-    func respondApproval(_ request: ApprovalRequest, choice: String) async -> Bool {
+    func respondApproval(
+        _ request: ApprovalRequest, choice: String, include: [Int]? = nil
+    ) async -> Bool {
         guard let id = request.serverRequestID else {
-            return await respondAuthorityApproval(request, choice: choice)
+            return await respondAuthorityApproval(request, choice: choice, include: include)
         }
         // Expired choices also close the card.
         let outcome = await deliver(
-            id, ServerRequestResult.approval(choice: choice), what: "choice",
+            id, ServerRequestResult.approval(choice: choice, include: include), what: "choice",
             clear: { self.store.clearApproval(matching: request) })
         return outcome != .failed
     }
@@ -1814,12 +1819,14 @@ final class ChatController: Identifiable {
 
     /// A session authority raised this approval as an event: answer it by
     /// `prompt_id` and the generation it was raised in.
-    private func respondAuthorityApproval(_ request: ApprovalRequest, choice: String) async -> Bool {
+    private func respondAuthorityApproval(
+        _ request: ApprovalRequest, choice: String, include: [Int]?
+    ) async -> Bool {
         guard let promptID = request.requestID else { return false }
         do {
             try await connection.respondApproval(
                 sessionID: request.sessionID, choice: choice, requestID: promptID,
-                executionGeneration: request.executionGeneration)
+                executionGeneration: request.executionGeneration, include: include)
             store.clearApproval(matching: request)
             return true
         } catch {
@@ -1963,8 +1970,30 @@ final class ChatController: Identifiable {
     }
 }
 
-/// Button copy for approval choices, kind-aware: access and network cards
-/// use sentence case; command cards keep title case.
+extension ApprovalRequest {
+    /// The command to show, if any: a schedule card's is a synthetic string,
+    /// and its description or jobs say what will happen.
+    var displayedCommand: String? {
+        switch kind {
+        case .schedule, .scheduleEdit: nil
+        case .command, .access, .network: command
+        }
+    }
+
+    /// The `include` an answer needs: the picked jobs, in card order, or nil
+    /// for a card that lists none.
+    func include(keeping selected: Set<Int>) -> [Int]? {
+        jobs.isEmpty ? nil : jobs.map(\.index).filter(selected.contains)
+    }
+
+    /// Allowing nothing isn't an answer Hermes takes; Deny is.
+    func canChoose(_ choice: String, keeping selected: Set<Int>) -> Bool {
+        choice == "deny" || include(keeping: selected)?.isEmpty != true
+    }
+}
+
+/// Button copy for approval choices, kind-aware: command cards keep title
+/// case; the others use sentence case.
 enum ApprovalChoiceCopy {
     static func accessLevel(readWrite: Bool) -> String {
         readWrite ? "Read & write" : "Read only"
@@ -1974,7 +2003,9 @@ enum ApprovalChoiceCopy {
         switch choice {
         case "once": return kind == .command ? "Allow Once" : "Allow"
         case "session": return kind == .command ? "Allow This Session" : "Allow for this chat"
-        case "always": return kind == .command ? "Always Allow" : "Always allow"
+        case "always":
+            if kind == .schedule { return "Always allow new jobs" }
+            return kind == .command ? "Always Allow" : "Always allow"
         case "deny": return "Deny"
         default: return choice.capitalized
         }

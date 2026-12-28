@@ -215,7 +215,7 @@ final class ScriptedSessionService: SessionServicing, @unchecked Sendable {
         return .closed
     }
 
-    func respondApproval(_ approval: ApprovalRequest, choice: String) async throws {
+    func respondApproval(_ approval: ApprovalRequest, choice: String, include: [Int]?) async throws {
         lock.withLock {
             _promptResponses.append(
                 .approvalRespond(sessionID: approval.sessionID, choice: choice))

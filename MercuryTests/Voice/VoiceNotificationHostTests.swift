@@ -33,6 +33,27 @@ extension SharedMeterTests {
             }
         }
 
+        /// Allowing several jobs means picking them, so the action opens Voice.
+        @Test func approveActionOnSeveralJobsDoesNotAnswer() async throws {
+            try await withVoiceHost { h in
+                await h.model.startVoice(.new(cwd: nil, profile: nil, request: UUID()))
+                let controller = try #require(h.model.voiceConversation?.controller)
+                controller.handle(event: GatewayEvent(
+                    type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-v0",
+                    payload: [
+                        "request_id": "req-1", "kind": "schedule", "choices": ["once", "deny"],
+                        "jobs": [["index": 1, "name": "A"], ["index": 2, "name": "B"]],
+                    ]))
+                let key = try #require(controller.frontPrompt?.key)
+                h.model.handleVoiceNotification(promptKey: key, action: .approveOnce)
+                #expect(!controller.promptResponseInFlight)
+                h.model.handleVoiceNotification(promptKey: key, action: .deny)
+                await controller.awaitPromptResponse()
+                #expect(h.voices.launches[0].service.promptResponses == [.approvalRespond(sessionID: "rt-v0", choice: "deny")])
+                h.model.endVoice()
+            }
+        }
+
         @Test func staleActionDoesNotAnswer() async throws {
             try await withVoiceHost { h in
                 await h.model.startVoice(.new(cwd: nil, profile: nil, request: UUID()))

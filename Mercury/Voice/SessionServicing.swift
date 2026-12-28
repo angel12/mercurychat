@@ -36,7 +36,7 @@ protocol SessionServicing: Sendable {
     @discardableResult
     func closeSession(sessionID: String) async -> SessionCloseOutcome
 
-    func respondApproval(_ approval: ApprovalRequest, choice: String) async throws
+    func respondApproval(_ approval: ApprovalRequest, choice: String, include: [Int]?) async throws
     func respondClarify(_ clarify: ClarifyRequest, answer: String) async throws
     @discardableResult
     func answerServerRequest(id: String, result: JSONValue) async throws -> PromptResponseStatus
@@ -65,10 +65,10 @@ extension HermesConnection: SessionServicing {
             storedID: storedID, profile: profile, omitMessages: true, deferHistory: true)
     }
 
-    func respondApproval(_ approval: ApprovalRequest, choice: String) async throws {
+    func respondApproval(_ approval: ApprovalRequest, choice: String, include: [Int]?) async throws {
         try await respondApproval(
             sessionID: approval.sessionID, choice: choice, requestID: approval.requestID,
-            executionGeneration: approval.executionGeneration)
+            executionGeneration: approval.executionGeneration, include: include)
     }
 
     // The legacy (contract-6) path, as Voice used it; the status is discarded.
