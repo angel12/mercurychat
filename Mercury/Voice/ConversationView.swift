@@ -491,6 +491,7 @@ struct ApprovalSheet: View {
                 }
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
             }
+            ApprovalContextDetails(request: request)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

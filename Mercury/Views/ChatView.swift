@@ -1367,14 +1367,8 @@ private struct ApprovalCard: View {
     let controller: ChatController
     let request: ApprovalRequest
     @State private var isSubmitting = false
-    @State private var showsFullCommand = false
     @State private var selectedJobs: Set<Int>
-    /// About six rows of callout monospaced text, tracking Dynamic Type.
-    @ScaledMetric(relativeTo: .callout) private var scaledCommandHeight: CGFloat = 130
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    /// Capped so the choices stay on screen at accessibility text sizes.
-    private var collapsedCommandHeight: CGFloat { min(scaledCommandHeight, 200) }
 
     init(controller: ChatController, request: ApprovalRequest) {
         self.controller = controller
@@ -1412,8 +1406,15 @@ private struct ApprovalCard: View {
         VStack(alignment: .leading, spacing: 8) {
             ApprovalKindDetails(request: request, selectedJobs: $selectedJobs)
             if let command = request.displayedCommand {
-                commandView(command)
+                ApprovalReviewBox(text: command, noun: "command") {
+                    Text(command)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
+            ApprovalContextDetails(request: request)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1442,58 +1443,6 @@ private struct ApprovalCard: View {
         // truncated one-line labels ("Alway…").
         .fixedSize(horizontal: false, vertical: true)
     }
-
-    /// The whole command is always reachable before a choice is made (#103):
-    /// a short one renders in full; a long one scrolls inside a bounded box
-    /// (the card is pinned above the composer, so it can't grow unbounded),
-    /// says how long it is, and can expand to a taller box.
-    @ViewBuilder
-    private func commandView(_ command: String) -> some View {
-        let preview = ApprovalCommandPreview(command: command)
-        let text = Text(command)
-            .font(.callout.monospaced())
-            .textSelection(.enabled)
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        if preview.needsExpansion {
-            ScrollView(.vertical) { text }
-                .scrollIndicators(.visible)
-                // Fixed, not max, heights: the transcript List above is also
-                // flexible, and a max-only frame loses most of the space to
-                // it, so expanding barely grew the box on iPhone.
-                .frame(height: showsFullCommand ? max(320, collapsedCommandHeight) : collapsedCommandHeight)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    commandLengthNote(preview)
-                    Spacer()
-                    fullCommandToggle
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    commandLengthNote(preview)
-                    fullCommandToggle
-                }
-            }
-        } else {
-            text.background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-        }
-    }
-
-    private func commandLengthNote(_ preview: ApprovalCommandPreview) -> some View {
-        Text(preview.lineCount == 1
-            ? "Long command — scroll to review all of it"
-            : "\(preview.lineCount) lines — scroll to review all of them")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-    }
-
-    private var fullCommandToggle: some View {
-        Button(showsFullCommand ? "Show Less" : "Show Full Command") {
-            showsFullCommand.toggle()
-        }
-        .font(.caption)
-        .buttonStyle(.borderless)
-    }
 }
 
 /// The kind-specific header, path / level / host, description and risk of an
@@ -1509,8 +1458,14 @@ struct ApprovalKindDetails: View {
     var body: some View {
         switch request.kind {
         case .command:
-            Label("Approval needed", systemImage: "exclamationmark.shield")
-                .font(headlineFont)
+            if request.fileDiff != nil {
+                Label("Allow this file change?", systemImage: "doc.badge.gearshape")
+                    .font(headlineFont)
+            } else {
+                Label("Approval needed", systemImage: "exclamationmark.shield")
+                    .font(headlineFont)
+            }
+            ApprovalBoundaryView(request: request)
         case .access(let path, let readWrite):
             Label("Folder access", systemImage: "folder")
                 .font(headlineFont)
@@ -1562,6 +1517,9 @@ struct ApprovalKindDetails: View {
             Text(risk)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
+        if let change = request.fileDiff {
+            ApprovalFileDiffView(change: change)
         }
     }
 

@@ -1972,9 +1972,11 @@ final class ChatController: Identifiable {
 
 extension ApprovalRequest {
     /// The command to show, if any: a schedule card's is a synthetic string,
-    /// and its description or jobs say what will happen.
+    /// and its description or jobs say what will happen. A file write's is a
+    /// shortened copy of the diff on the card.
     var displayedCommand: String? {
-        switch kind {
+        if fileDiff != nil { return nil }
+        return switch kind {
         case .schedule, .scheduleEdit: nil
         case .command, .access, .network: command
         }
