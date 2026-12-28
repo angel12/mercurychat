@@ -11,7 +11,9 @@ public struct ApprovalDiffLine: Equatable, Sendable {
 
     public init(_ line: some StringProtocol) {
         text = String(line)
-        kind = switch line.first {
+        // By scalar: a line that starts with a combining mark joins it to its
+        // sign as one Character, which would then match neither.
+        kind = switch line.unicodeScalars.first {
         case "+": .added
         case "-": .removed
         case "@": .hunk
@@ -26,9 +28,11 @@ public struct ApprovalDiffLine: Equatable, Sendable {
     /// Spoken by VoiceOver, which doesn't read the tint and may skip the sign.
     public var accessibilityText: String {
         switch kind {
-        case .added: "Added: \(text.dropFirst())"
-        case .removed: "Removed: \(text.dropFirst())"
+        case .added: "Added: \(content)"
+        case .removed: "Removed: \(content)"
         case .hunk, .context: text
         }
     }
+
+    private var content: String { String(text.unicodeScalars.dropFirst()) }
 }

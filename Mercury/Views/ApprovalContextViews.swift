@@ -27,17 +27,43 @@ enum ApprovalContextCopy {
         }
     }
 
+    /// Hermes lists writable and configured folders first, then its own
+    /// read-only ones, often a dozen.
+    static let shownPaths = 6
+
+    /// Every writable folder, and read-only ones up to `shownPaths`: a long
+    /// list must not push the command off the card.
+    static func paths(_ paths: [String]) -> String {
+        func isReadOnly(_ path: String) -> Bool { path.hasSuffix(" (read-only)") }
+        var room = max(0, shownPaths - paths.filter { !isReadOnly($0) }.count)
+        let shown = paths.filter { path in
+            guard isReadOnly(path) else { return true }
+            room -= 1
+            return room >= 0
+        }
+        let hidden = paths.count - shown.count
+        return (shown + (hidden > 0 ? ["+\(hidden) more (read-only)"] : [])).joined(separator: ", ")
+    }
+
+    private static let notReported = "Not reported"
+
+    /// Says when a fact was only read from settings, not checked. An unknown
+    /// one already reads "Not reported".
+    private static func sourced(_ value: String, _ source: ApprovalBoundary.Source) -> String {
+        source == .configured && value != notReported ? value + " · configured" : value
+    }
+
     static func facts(_ boundary: ApprovalBoundary) -> [Fact] {
         var files =
             switch boundary.mountScope {
             case .host: "That entire host"
             case .device: "Your whole computer"
-            case .unknown: "Not reported"
+            case .unknown: notReported
             case .listed:
                 switch boundary.mountPaths {
-                case nil: "Not reported"
+                case nil: notReported
                 case []?: "No folders mounted"
-                case let paths?: paths.joined(separator: ", ")
+                case let listed?: paths(listed)
                 }
             }
         if boundary.hostAccess { files += " · host access enabled" }
@@ -46,9 +72,18 @@ enum ApprovalContextCopy {
             case .unrestricted: "No sandbox limit"
             case .on: "On"
             case .off: "Off"
-            case .unknown: "Not reported"
+            case .unknown: notReported
             }
-        return [Fact(label: "Files", value: files), Fact(label: "Network", value: network)]
+        let facts = [
+            Fact(label: "Files", value: sourced(files, boundary.mountSource)),
+            Fact(label: "Network", value: sourced(network, boundary.networkSource)),
+        ]
+        // `.unavailable` has its own warning.
+        return switch boundary.availability {
+        case .verified, .unavailable: facts
+        case .configured: [Fact(label: "Available", value: "Configured, not checked yet")] + facts
+        case .unknown: [Fact(label: "Available", value: "Unknown")] + facts
+        }
     }
 
     static func facts(_ effect: ApprovalEffect) -> [Fact] {
@@ -81,6 +116,15 @@ enum ApprovalContextCopy {
         return effect.action == .draft ? "Saved as a draft. Nothing is sent. \(undo)" : undo
     }
 
+    /// What a file write does and to which file: the first line of `command`
+    /// ("write_file (new file) /path"), which alone tells a new file from a
+    /// change. Just the path when that line isn't about it.
+    static func operation(_ change: ApprovalFileDiff, command: String?) -> String {
+        guard let line = command?.split(whereSeparator: \.isNewline).first, line.hasSuffix(change.path)
+        else { return change.path }
+        return String(line)
+    }
+
     /// `why` with the saved rules it quotes in backticks set as code.
     static func why(_ text: String) -> AttributedString {
         text.split(separator: "`", omittingEmptySubsequences: false).enumerated()
@@ -92,8 +136,9 @@ enum ApprovalContextCopy {
     }
 }
 
-/// Where the command runs and what it can reach there.
-struct ApprovalBoundaryView: View {
+/// Where the command runs, and whether it can right now. What it can reach
+/// there follows the command (`ApprovalContextDetails`).
+struct ApprovalRunsOnView: View {
     let request: ApprovalRequest
 
     var body: some View {
@@ -102,13 +147,10 @@ struct ApprovalBoundaryView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label(runsOn, systemImage: isDevice ? "desktopcomputer" : "server.rack")
                     .font(.callout.weight(isDevice ? .semibold : .regular))
-                if let boundary = request.boundary {
-                    if boundary.availability == .unavailable {
-                        Label(ApprovalContextCopy.unavailable, systemImage: "exclamationmark.triangle")
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                    }
-                    ApprovalFactsView(facts: ApprovalContextCopy.facts(boundary))
+                if request.boundary?.availability == .unavailable {
+                    Label(ApprovalContextCopy.unavailable, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.red)
                 }
             }
         }
@@ -130,14 +172,16 @@ struct ApprovalEffectView: View {
     }
 }
 
-/// What follows the command: what a connector call will do, and why Hermes
-/// asked. Below the command so the thing to approve comes first.
+/// What the command can reach where it runs, and why Hermes asked. Goes last:
+/// on a short sheet these must not push the thing to approve out of view.
 struct ApprovalContextDetails: View {
     let request: ApprovalRequest
 
     var body: some View {
-        if let effect = request.effect {
-            ApprovalEffectView(effect: effect)
+        if let boundary = request.boundary, ApprovalContextCopy.runsOn(request.runsOn) != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                ApprovalFactsView(facts: ApprovalContextCopy.facts(boundary))
+            }
         }
         if let why = request.why {
             Text(ApprovalContextCopy.why(why))
@@ -162,13 +206,23 @@ private struct ApprovalFactsView: View {
 /// The change a file write would make.
 struct ApprovalFileDiffView: View {
     let change: ApprovalFileDiff
+    let command: String?
+    @Binding var showsAll: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(change.path)
+            Text(ApprovalContextCopy.operation(change, command: command))
                 .font(.callout.monospaced())
                 .textSelection(.enabled)
-            ApprovalReviewBox(text: change.diff, noun: "change") {
+                // Never cut the file's name off in a tight card.
+                .fixedSize(horizontal: false, vertical: true)
+            if change.isPartial {
+                Label(
+                    "This change is too long to show in full: its middle is left out.",
+                    systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+            }
+            ApprovalReviewBox(text: change.diff, noun: "change", showsAll: $showsAll) {
                 let lines = ApprovalDiffLine.lines(of: change.diff)
                 // Lazy: a diff can be 40,000 characters. Lines wrap, so none
                 // of one is hidden off to the side.
@@ -186,12 +240,6 @@ struct ApprovalFileDiffView: View {
                 }
                 .textSelection(.enabled)
                 .padding(.vertical, 8)
-            }
-            if change.isPartial {
-                Label(
-                    "This change is too long to show in full: its middle is left out.",
-                    systemImage: "exclamationmark.triangle")
-                    .font(.caption)
             }
         }
     }
@@ -213,12 +261,15 @@ struct ApprovalReviewBox<Content: View>: View {
     let preview: ApprovalCommandPreview
     /// What the text is, in the length note and the expand button.
     let noun: String
+    /// Owned by the card: it lays its details out in a `ViewThatFits`, and
+    /// state in here would be lost when expanding makes it switch layouts.
+    @Binding var showsAll: Bool
     @ViewBuilder let content: Content
-    @State private var showsAll = false
     /// About six rows of callout monospaced text, tracking Dynamic Type.
     @ScaledMetric(relativeTo: .callout) private var scaledHeight: CGFloat = 130
 
-    init(text: String, noun: String, @ViewBuilder content: () -> Content) {
+    init(text: String, noun: String, showsAll: Binding<Bool>, @ViewBuilder content: () -> Content) {
+        _showsAll = showsAll
         preview = ApprovalCommandPreview(command: text)
         self.noun = noun
         self.content = content()

@@ -1367,6 +1367,7 @@ private struct ApprovalCard: View {
     let controller: ChatController
     let request: ApprovalRequest
     @State private var isSubmitting = false
+    @State private var showsAll = false
     @State private var selectedJobs: Set<Int>
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -1392,6 +1393,7 @@ private struct ApprovalCard: View {
                 details
                 ScrollView(.vertical) { details }
                     .scrollBounceBehavior(.basedOnSize)
+                    .scrollIndicatorsFlash(onAppear: true)
             }
             choices
         }
@@ -1404,9 +1406,9 @@ private struct ApprovalCard: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ApprovalKindDetails(request: request, selectedJobs: $selectedJobs)
+            ApprovalKindDetails(request: request, selectedJobs: $selectedJobs, showsAll: $showsAll)
             if let command = request.displayedCommand {
-                ApprovalReviewBox(text: command, noun: "command") {
+                ApprovalReviewBox(text: command, noun: "command", showsAll: $showsAll) {
                     Text(command)
                         .font(.callout.monospaced())
                         .textSelection(.enabled)
@@ -1453,6 +1455,8 @@ struct ApprovalKindDetails: View {
     let request: ApprovalRequest
     /// The jobs an allow keeps, on a card that lists several.
     @Binding var selectedJobs: Set<Int>
+    /// Whether a long file change is expanded.
+    @Binding var showsAll: Bool
     var headlineFont: Font = .headline
 
     var body: some View {
@@ -1465,7 +1469,7 @@ struct ApprovalKindDetails: View {
                 Label("Approval needed", systemImage: "exclamationmark.shield")
                     .font(headlineFont)
             }
-            ApprovalBoundaryView(request: request)
+            ApprovalRunsOnView(request: request)
         case .access(let path, let readWrite):
             Label("Folder access", systemImage: "folder")
                 .font(headlineFont)
@@ -1519,7 +1523,10 @@ struct ApprovalKindDetails: View {
                 .foregroundStyle(.secondary)
         }
         if let change = request.fileDiff {
-            ApprovalFileDiffView(change: change)
+            ApprovalFileDiffView(change: change, command: request.command, showsAll: $showsAll)
+        }
+        if let effect = request.effect {
+            ApprovalEffectView(effect: effect)
         }
     }
 

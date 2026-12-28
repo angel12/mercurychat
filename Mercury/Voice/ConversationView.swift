@@ -437,6 +437,7 @@ struct ApprovalSheet: View {
     let request: ApprovalRequest
     let displayedKey: String
     let controller: ConversationController
+    @State private var showsAll = false
     @State private var selectedJobs: Set<Int>
 
     init(request: ApprovalRequest, displayedKey: String, controller: ConversationController) {
@@ -453,6 +454,7 @@ struct ApprovalSheet: View {
             ViewThatFits(in: .vertical) {
                 details
                 ScrollView(.vertical) { details }
+                    .scrollIndicatorsFlash(onAppear: true)
             }
             VStack(spacing: 8) {
                 ForEach(request.choices, id: \.self) { choice in
@@ -475,14 +477,15 @@ struct ApprovalSheet: View {
         #if os(macOS)
             .frame(minWidth: 420)
         #else
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         #endif
     }
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 16) {
             ApprovalKindDetails(
-                request: request, selectedJobs: $selectedJobs, headlineFont: .title2.bold())
+                request: request, selectedJobs: $selectedJobs, showsAll: $showsAll,
+                headlineFont: .title2.bold())
             if let command = request.displayedCommand {
                 ScrollView(.horizontal) {
                     Text(command)

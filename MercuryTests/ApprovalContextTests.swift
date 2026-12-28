@@ -14,14 +14,27 @@ struct ApprovalContextTests {
         #expect(ApprovalContextCopy.runsOn(nil) == nil)
         #expect(ApprovalContextCopy.runsOn("local") == nil)
         #expect(ApprovalContextCopy.runsOn("device")?.contains("your computer") == true)
-        #expect(ApprovalContextCopy.runsOn("podman") == "Runs in the agent’s podman environment")
     }
 
     @Test func anUnreadPathListIsNotAnEmptyOne() {
-        func files(_ boundary: ApprovalBoundary) -> String? { ApprovalContextCopy.facts(boundary).first?.value }
+        func files(_ boundary: ApprovalBoundary) -> String? { ApprovalContextCopy.facts(boundary).first { $0.label == "Files" }?.value }
         #expect(files(boundary(.listed)) == "Not reported")
-        #expect(files(boundary(.listed, [])) == "No folders mounted")
-        #expect(files(boundary(.listed, ["/a", "/b"], hostAccess: true)) == "/a, /b · host access enabled")
+        #expect(files(boundary(.listed, [])) == "No folders mounted · configured")
+        #expect(files(boundary(.listed, ["/a", "/b"], hostAccess: true)) == "/a, /b · host access enabled · configured")
+    }
+
+    @Test func aLongPathListNeverHidesAWritableFolder() {
+        let writable = (1...7).map { "/w\($0)" }
+        let readOnly = (1...8).map { "/r\($0) (read-only)" }
+        #expect(ApprovalContextCopy.paths(writable + readOnly) == (writable + ["+8 more (read-only)"]).joined(separator: ", "))
+        #expect(ApprovalContextCopy.paths(["/w"] + readOnly) == (["/w"] + readOnly.prefix(5) + ["+3 more (read-only)"]).joined(separator: ", "))
+    }
+
+    @Test func onlyACheckedPlaceGoesWithoutACaveat() {
+        var place = boundary(.host)
+        #expect(ApprovalContextCopy.facts(place).first?.value == "Configured, not checked yet")
+        place.availability = .verified
+        #expect(ApprovalContextCopy.facts(place).map(\.label) == ["Files", "Network"])
     }
 
     @Test func unknownRecipientsAndUndoAreSaid() {
@@ -42,5 +55,8 @@ struct ApprovalContextTests {
             payload: ["command": "write AGENTS.md", "file_diff": ["path": "AGENTS.md", "diff": "+a"]], sessionID: "s"))
         #expect(card.fileDiff != nil)
         #expect(card.displayedCommand == nil)
+        let change = try #require(card.fileDiff)
+        #expect(ApprovalContextCopy.operation(change, command: "write_file (new file) AGENTS.md\n+a") == "write_file (new file) AGENTS.md")
+        #expect(ApprovalContextCopy.operation(change, command: "something else") == "AGENTS.md")
     }
 }

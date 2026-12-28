@@ -9,4 +9,9 @@ struct ApprovalDiffLineTests {
         #expect(lines[1].text == "--- ask first")
         #expect(lines[1].accessibilityText == "Removed: -- ask first")
     }
+
+    @Test func aCombiningMarkDoesNotHideTheSign() {
+        #expect(ApprovalDiffLine("+\u{301}a").kind == .added)
+        #expect(ApprovalDiffLine("-\u{301}a").accessibilityText == "Removed: \u{301}a")
+    }
 }
