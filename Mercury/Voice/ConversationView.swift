@@ -439,12 +439,16 @@ struct ApprovalSheet: View {
     let controller: ConversationController
     @State private var showsAll = false
     @State private var selectedJobs: Set<Int>
+    @State private var detent: PresentationDetent
 
     init(request: ApprovalRequest, displayedKey: String, controller: ConversationController) {
         self.request = request
         self.displayedKey = displayedKey
         self.controller = controller
         _selectedJobs = State(initialValue: Set(request.jobs.map(\.index)))
+        // At half height the four choices can push what the command reaches
+        // below the fold, and the sheet would look complete without it.
+        _detent = State(initialValue: request.needsRoom ? .large : .medium)
     }
 
     var body: some View {
@@ -477,7 +481,7 @@ struct ApprovalSheet: View {
         #if os(macOS)
             .frame(minWidth: 420)
         #else
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.medium, .large], selection: $detent)
         #endif
     }
 

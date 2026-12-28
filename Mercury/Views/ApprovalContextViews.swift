@@ -222,7 +222,7 @@ struct ApprovalFileDiffView: View {
                     systemImage: "exclamationmark.triangle")
                     .font(.caption)
             }
-            ApprovalReviewBox(text: change.diff, noun: "change", showsAll: $showsAll) {
+            ApprovalReviewBox(text: change.diff, noun: "change", isPartial: change.isPartial, showsAll: $showsAll) {
                 let lines = ApprovalDiffLine.lines(of: change.diff)
                 // Lazy: a diff can be 40,000 characters. Lines wrap, so none
                 // of one is hidden off to the side.
@@ -261,6 +261,8 @@ struct ApprovalReviewBox<Content: View>: View {
     let preview: ApprovalCommandPreview
     /// What the text is, in the length note and the expand button.
     let noun: String
+    /// `text` itself is incomplete, so nothing here may offer all of it.
+    let isPartial: Bool
     /// Owned by the card: it lays its details out in a `ViewThatFits`, and
     /// state in here would be lost when expanding makes it switch layouts.
     @Binding var showsAll: Bool
@@ -268,7 +270,11 @@ struct ApprovalReviewBox<Content: View>: View {
     /// About six rows of callout monospaced text, tracking Dynamic Type.
     @ScaledMetric(relativeTo: .callout) private var scaledHeight: CGFloat = 130
 
-    init(text: String, noun: String, showsAll: Binding<Bool>, @ViewBuilder content: () -> Content) {
+    init(
+        text: String, noun: String, isPartial: Bool = false, showsAll: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.isPartial = isPartial
         _showsAll = showsAll
         preview = ApprovalCommandPreview(command: text)
         self.noun = noun
@@ -307,15 +313,17 @@ struct ApprovalReviewBox<Content: View>: View {
     }
 
     private var lengthNote: some View {
-        Text(preview.lineCount == 1
-            ? "Long \(noun) — scroll to review all of it"
-            : "\(preview.lineCount) lines — scroll to review all of them")
+        Text(isPartial
+            ? "\(preview.lineCount) lines shown — scroll to review them"
+            : preview.lineCount == 1
+                ? "Long \(noun) — scroll to review all of it"
+                : "\(preview.lineCount) lines — scroll to review all of them")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
 
     private var toggle: some View {
-        Button(showsAll ? "Show Less" : "Show Full \(noun.capitalized)") {
+        Button(showsAll ? "Show Less" : isPartial ? "Show More" : "Show Full \(noun.capitalized)") {
             showsAll.toggle()
         }
         .font(.caption)

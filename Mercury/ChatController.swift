@@ -1982,6 +1982,12 @@ extension ApprovalRequest {
         }
     }
 
+    /// The card has more to read than a command: where it runs and what it
+    /// can reach, whom it reaches, or a file change.
+    var needsRoom: Bool {
+        fileDiff != nil || effect != nil || (boundary != nil && runsOn != "local")
+    }
+
     /// The `include` an answer needs: the picked jobs, in card order, or nil
     /// for a card that lists none.
     func include(keeping selected: Set<Int>) -> [Int]? {

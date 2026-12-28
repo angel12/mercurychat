@@ -53,7 +53,6 @@ struct ApprovalContextTests {
     @Test func aFileChangeReplacesItsShortenedCommand() throws {
         let card = try #require(ApprovalRequest(
             payload: ["command": "write AGENTS.md", "file_diff": ["path": "AGENTS.md", "diff": "+a"]], sessionID: "s"))
-        #expect(card.fileDiff != nil)
         #expect(card.displayedCommand == nil)
         let change = try #require(card.fileDiff)
         #expect(ApprovalContextCopy.operation(change, command: "write_file (new file) AGENTS.md\n+a") == "write_file (new file) AGENTS.md")
