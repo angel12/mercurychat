@@ -910,6 +910,22 @@ private struct ComposerView: View {
             || !attachments.items.isEmpty) && !attachments.isBusyPreparing
     }
 
+    /// Hermes's guess at the next message, while the composer is empty.
+    private var suggestion: String? {
+        guard text.isEmpty, attachments.items.isEmpty, !attachments.isBusyPreparing,
+            controller.replyTarget == nil, !controller.store.running,
+            controller.store.pendingApproval == nil, controller.store.pendingClarify == nil
+        else { return nil }
+        return controller.store.suggestion
+    }
+
+    /// Fills the field to edit or send; it never sends.
+    private func useSuggestion() {
+        guard let suggestion else { return }
+        text = suggestion
+        focused = true
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             if let attachmentError = attachments.error {
@@ -945,9 +961,10 @@ private struct ComposerView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 attachMenu
                 TextField(
-                    controller.store.running ? "Queue a message…" : "Message",
+                    controller.store.running ? "Queue a message…" : suggestion ?? "Message",
                     text: $text, axis: .vertical
                 )
+                .accessibilityLabel(controller.store.running ? "Queue a message" : "Message")
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...6)
                 .focused($focused)
@@ -957,6 +974,13 @@ private struct ComposerView: View {
                         // ⌘⏎ / plain ⏎ sends; ⇧⏎ inserts a newline.
                         if press.modifiers.contains(.shift) { return .ignored }
                         send()
+                        return .handled
+                    }
+                    .onKeyPress(keys: [.tab, .rightArrow], phases: .down) { press in
+                        guard suggestion != nil,
+                            press.modifiers.isDisjoint(with: [.shift, .command, .option, .control])
+                        else { return .ignored }
+                        useSuggestion()
                         return .handled
                     }
                     // ⌘V is a MENU key equivalent (#4): AppKit offers it to
@@ -976,6 +1000,16 @@ private struct ComposerView: View {
                     .background(
                         PasteKeyCatcher(isActive: focused) { attachments.pasteAttachments() })
                 #endif
+
+                if let suggestion {
+                    Button(action: useSuggestion) {
+                        Image(systemName: "text.insert")
+                            .font(.title2)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Use the suggested message")
+                    .accessibilityLabel("Use suggestion: \(suggestion)")
+                }
 
                 if controller.store.running {
                     Button {

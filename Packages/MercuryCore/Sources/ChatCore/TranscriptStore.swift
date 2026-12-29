@@ -174,6 +174,20 @@ public final class TranscriptStore {
     /// and replies can arrive out of order, and the frame is newer.
     public private(set) var usageRevision = 0
 
+    /// The likely next message Hermes offers after a turn (hermes v1.1
+    /// `prompt.suggestion`), for an empty composer. Never sent by itself.
+    public private(set) var suggestion: String?
+
+    /// The turn a suggestion may still arrive for.
+    private var suggestionTurnID: String?
+
+    /// Drops the suggestion, and any still on its way: what it followed is no
+    /// longer the chat's end.
+    public func clearSuggestion() {
+        suggestion = nil
+        suggestionTurnID = nil
+    }
+
     /// Latest turn error (`message.complete` with `status: "error"`).
     public private(set) var lastError: String?
 
@@ -857,6 +871,7 @@ public final class TranscriptStore {
         if running || state == .queued { turnBoundaries.deferred.insert(id) }
         unstartedEchoes.append(id)
         lastError = nil
+        clearSuggestion()
         userEchoCounter += 1
         return id
     }
@@ -1368,12 +1383,23 @@ public final class TranscriptStore {
 
     public func apply(_ event: GatewayEvent) {
         switch event.type {
+        case GatewayEvent.Kind.promptSuggestion:
+            // A replayed or late one names an older turn.
+            guard let text = event.payload["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !text.isEmpty, let turnID = event.payload["turn_id"]?.stringValue, turnID == suggestionTurnID
+            else { return }
+            suggestion = text
+
         case GatewayEvent.Kind.messageStart:
             let starting = !running
             let turnID = event.payload["turn_id"]?.stringValue
             let replayed = turnID != nil && turnID == lastStartTurnID
             if !replayed { sealedToolRows.removeAll() }
             if let turnID { lastStartTurnID = turnID }
+            if !replayed {
+                suggestion = nil
+                suggestionTurnID = turnID
+            }
             // Read before the prompt's echo stops being marked queued.
             var deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
             var fromElsewhere = false
@@ -2005,4 +2031,9 @@ extension PluginCard {
     /// plugin that draws its body, so it shows the text fallback, named by
     /// its plugin.
     var noticeLine: String { "\(pluginID): \(text)" }
+}
+
+extension GatewayEvent.Kind {
+    /// `{text, turn_id}`: the likely next message after the turn `turn_id`.
+    public static let promptSuggestion = "prompt.suggestion"
 }

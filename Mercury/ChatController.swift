@@ -306,6 +306,8 @@ final class ChatController: Identifiable {
         pendingReasoningText = ""
         heldEvents = []
         transcriptHoldActive = false
+        // Turns run while the socket was down aren't replayed to clear it.
+        store.clearSuggestion()
         // Events a superseded replay parked are covered by this resume's
         // snapshot, like the held events above.
         replayGeneration = nil
@@ -1026,6 +1028,7 @@ final class ChatController: Identifiable {
         GatewayEvent.Kind.connectionRequest,
         GatewayEvent.Kind.connectionUpdate,
         GatewayEvent.Kind.todoUpdated,
+        GatewayEvent.Kind.promptSuggestion,
     ]
 
     private func drainHeldEvents() {
@@ -1060,6 +1063,7 @@ final class ChatController: Identifiable {
             // Another viewer rewound (checkpoint restore, /undo), reset or
             // compacted this chat. A restore or compaction made here
             // refetches too; the newer reload wins.
+            store.clearSuggestion()
             Task {
                 await reloadHistory()
                 if let notice = change.notice { store.appendNotice(notice) }
@@ -1199,6 +1203,7 @@ final class ChatController: Identifiable {
             message.sendState == .failed
         else { return }
         store.setUserMessageState(id: messageID, .sending)
+        store.clearSuggestion()
         await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
     }
 
