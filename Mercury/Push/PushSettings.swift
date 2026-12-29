@@ -10,7 +10,8 @@ struct ServerPushSettings: Codable, Equatable, Sendable {
     /// Profile to device ID. MercuryKit drops its local record even if DELETE fails.
     var pendingRevocations: [String: String] = [:]
     var preferences = PushPreferences()
-    /// Which sessions notify this device: every session, or only ones it started or messaged.
+    /// Which sessions notify this device: every session, only ones it started or messaged, or those
+    /// plus the others while the user is away from their computer.
     var sessionScope = PushSessionScope.all
 }
 

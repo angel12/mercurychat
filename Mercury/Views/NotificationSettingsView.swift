@@ -73,6 +73,7 @@
                                         ) {
                                             Text("All sessions").tag(PushSessionScope.all)
                                             Text("Only this device's").tag(PushSessionScope.owned)
+                                            Text("This device's, and others when I'm away").tag(PushSessionScope.ownedOrAway)
                                         }
                                         .pickerStyle(.inline)
                                         .labelsHidden()
@@ -84,13 +85,14 @@
                                     Text("Sessions")
                                 } footer: {
                                     if model.push.supportsSessionScope {
-                                        Text("Only this device's: sessions you start or send a message in from this device. Cron and test notifications always arrive.")
+                                        Text("Only this device's: sessions you start or send a message in from this device. Away means you haven't used a computer with Hermes or Mercury Chat open for 5 minutes, or it can't alert you. Cron and test notifications always arrive.")
                                     }
                                 }
                                 .disabled(inFlight > 0)
                             }
                             Section("Notify me about") {
                                 preferenceToggle("Approvals", \.approval, choice, rest)
+                                preferenceToggle("Questions and password prompts", \.inputNeeded, choice, rest)
                                 preferenceToggle("Responses", \.responseReady, choice, rest)
                                 preferenceToggle("Failed turns", \.turnFailed, choice, rest)
                                 preferenceToggle("Delegated tasks", \.taskDone, choice, rest)

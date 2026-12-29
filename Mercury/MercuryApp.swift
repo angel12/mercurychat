@@ -7,6 +7,7 @@ struct MercuryApp: App {
     #if os(macOS)
         /// The global mute shortcut (Settings › Voice).
         @State private var hotKeys: VoiceHotKeyController
+        private let presence: MacPresence
     #endif
     #if os(iOS) || os(visionOS)
         @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -32,6 +33,7 @@ struct MercuryApp: App {
             }
             model.onVoiceActiveChanged = { [weak hotKeys] active in hotKeys?.isArmed = active }
             _hotKeys = State(initialValue: hotKeys)
+            presence = MacPresence(model: model)
         #endif
     }
 

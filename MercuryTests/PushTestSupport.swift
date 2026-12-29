@@ -100,6 +100,12 @@ final class FakePushBackend: @unchecked Sendable {
     var tokens: [String] { lock.withLock { installations.values.map(\.token) } }
     var log: [String] { lock.withLock { _log } }
     var claims: [String: String] { lock.withLock { _claims } }
+    /// False: a plugin that knows session scopes but not `owned_or_away` (422, as its schema does).
+    private var _supportsAwayScope: Bool = true
+    var supportsAwayScope: Bool {
+        get { lock.withLock { _supportsAwayScope } }
+        set { lock.withLock { _supportsAwayScope = newValue } }
+    }
     func scope(of id: String) -> String? { lock.withLock { devices[id]?.scope } }
     func setScope(_ scope: String, of id: String) { lock.withLock { devices[id]?.scope = scope } }
     func deviceIDs(profile: String) -> [String] {
@@ -157,6 +163,9 @@ final class FakePushBackend: @unchecked Sendable {
     private func plugin(_ method: String, _ path: String, _ profile: String, _ body: JSONValue) -> TestHTTPResponse {
         if let (status, text) = _pluginOverride { return TestHTTPResponse(status, text) }
         let base = "/api/plugins/mercury_push/devices"
+        if !_supportsAwayScope, body["session_scope"]?.stringValue == "owned_or_away" {
+            return TestHTTPResponse(422, #"{"detail":[{"type":"literal_error"}]}"#)
+        }
         if method == "POST", path == base {
             guard let installation = codes.removeValue(forKey: body["pairing_code"]?.stringValue ?? ""),
                 installations[installation] != nil

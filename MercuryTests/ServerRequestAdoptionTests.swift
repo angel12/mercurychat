@@ -105,7 +105,7 @@ struct ServerRequestAdoptionTests {
         let (model, server, cleanup) = try await connectedModel(GatewayScript(contract: 8))
         defer { cleanup() }
         // Two separate frames: the server_requests advertisement, and the
-        // client identity (mercury-chat, kind mobile). The identity call is
+        // client identity (mercury-chat, kind desktop on a Mac). The identity call is
         // fire-and-forget after ready, so wait for it; it repeats
         // server_requests: true so hermes v0.22.0–v0.22.4, which reset the
         // advertisement on any call that omits the key, keep prompts on.
@@ -118,7 +118,7 @@ struct ServerRequestAdoptionTests {
             #expect(frames().contains(["server_requests": true]))
             let identity = try #require(frames().first { $0["client"] != nil })
             #expect(identity["client"]?["name"] == "mercury-chat")
-            #expect(identity["client"]?["kind"] == "mobile")
+            #expect(identity["client"]?["kind"] == "desktop")
             #expect(identity["server_requests"] == true)
         }
 

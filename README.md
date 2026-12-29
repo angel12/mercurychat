@@ -30,7 +30,7 @@ Packages/MercuryCore/
                                  Bot Chat composer rule
 ```
 
-The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.18.0` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
+The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.19.0` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
 
 Saved credentials live in the Keychain under the service `com.mercury.tokens` (`AppModel.keychainService`). Keep that string: it predates the rename to Mercury Chat, and changing it strands every saved sign-in.
 
@@ -67,7 +67,7 @@ Both test workflows fetch MercuryKit from GitHub.
 - One gateway owns each chat (hermes v0.22+). A message sent while another app, bot or cron holds the turn joins that owner's queue and runs after it: Chat marks it queued and says why. An unconfirmed forward (`SESSION_OWNER_UNCONFIRMED`) may already be queued, so it offers no retry. On the dashboard socket (`hermes serve`) the queue isn't visible; it is on a gateway listener (above).
 - One socket per connection; profile scoping via the `profile` param (no per-profile socket pooling).
 - Voice supports new and resumed conversations. Speech recognition and synthesis use the server relay or configured providers as described in [the privacy policy](PRIVACY.md).
-- iOS push notifications via Mercury Push (MercuryKit 0.6.0, angel12/mercury-push). The Hermes plugin must be enabled in each profile. Each server can limit notifications to "Only this device's" sessions (mercury-push 0.2.0+): sessions created or messaged from this device are claimed for it, and claims are best effort.
+- iOS push notifications via Mercury Push (MercuryKit 0.6.0, angel12/mercury-push). The Hermes plugin must be enabled in each profile. Each server can limit notifications to "Only this device's" sessions (mercury-push 0.2.0+): sessions created or messaged from this device are claimed for it, and claims are best effort. "This device's, and others when I'm away" (mercury-push `4c77db2`+) adds the other sessions while no computer is in use: Hermes Desktop, its Webapp, or Mercury Chat on a Mac, which reports itself as a desktop client and, while it is the active app, when it was last used.
 
 ## Connection recipes
 
@@ -125,4 +125,6 @@ Push delivery follows the embedded provisioning profile. A development `aps-envi
 - [ ] With one profile switched off, events there don't push.
 - [ ] Against mercury-push 0.2.0+, Settings shows the Sessions section. Against an older plugin, it says to update the server.
 - [ ] With "Only this device's" selected, a session started or messaged from this device pushes here. A session used only from another client (CLI, desktop) does not. Cron and test notifications still arrive.
+- [ ] With "This device's, and others when I'm away" selected, a session used only on the computer doesn't push while Mercury Chat is the active app on a Mac, and does after switching to another app or 5 minutes without input.
+- [ ] With "Questions and password prompts" switched off, a question from the agent doesn't push.
 - [ ] Sending a message from another device that is set to "All sessions" moves that session's notifications to that device.

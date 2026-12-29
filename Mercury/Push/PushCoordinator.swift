@@ -395,15 +395,23 @@ final class PushCoordinator {
         _ profile: String, server: HermesRESTClient, choice: ServerPushSettings, gen: Int
     ) async throws {
         setStatus(profile, .pairing, gen)
+        // A plugin from before `.ownedOrAway` refuses the whole pairing over it. Pair as `.owned`,
+        // so its sessions notify in any case; `reconcileScope` then asks for the user's choice.
         _ = try await pairing.pair(
             server: server, profile: profile, deviceName: system.deviceName, preferences: choice.preferences,
-            sessionScope: choice.sessionScope)
+            sessionScope: choice.sessionScope == .ownedOrAway ? .owned : choice.sessionScope)
         setStatus(profile, .paired, gen)
         confirm(profile, gen)
         // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
         // scope); one read of the device can. Not worth failing a pairing that succeeded.
         if case .paired(let device)? = try? await pairing.syncPairing(server: server, profile: profile) {
-            try? await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+            do {
+                try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+            } catch {
+                // Paired, but not with the scope the settings show: say so, and let the next sync retry.
+                if gen == generation { confirmedThisConnection.remove(profile) }
+                setStatus(profile, .error(Self.message(for: error)), gen)
+            }
         }
     }
 
@@ -456,7 +464,7 @@ final class PushCoordinator {
         case .relayURLInvalid?:
             return "The server's Mercury Push relay setting is invalid"
         case .featureUnsupported?:
-            return "Update Mercury Push on the server to use this"
+            return "Update Mercury Push on the server and restart its gateway to use this"
         case .unauthorized?:
             return "Sign in to the server again"
         default:
