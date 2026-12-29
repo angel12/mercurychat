@@ -167,11 +167,7 @@
         /// The paste hands its file read to a detached task; wait for the
         /// Send gate to drop rather than guessing at a fixed delay.
         private func settle(_ composer: ComposerAttachments) async {
-            for _ in 0..<400 {
-                if !composer.isBusyPreparing { return }
-                try? await Task.sleep(nanoseconds: 5_000_000)
-            }
-            Issue.record("preparation never finished")
+            #expect(await eventually { !composer.isBusyPreparing }, "preparation never finished")
         }
 
         @Test func oversizedPastedFileIsRejectedWithoutBeingRead() async throws {

@@ -41,10 +41,7 @@ struct ComposerAttachmentsTests {
             return nil
         }
         composer.loadProviders([provider])
-        let deadline = ContinuousClock.now + .seconds(3)
-        while composer.isBusyPreparing && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try #require(await eventually { !composer.isBusyPreparing })
         #expect(composer.availableSlots == ComposerAttachments.maxAttachments)
         #expect(composer.error != nil)
         #expect(composer.items.isEmpty)

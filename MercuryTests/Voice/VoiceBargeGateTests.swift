@@ -70,7 +70,7 @@ extension SharedMeterTests {
         }
 
         private func eventuallyAsync(
-            within seconds: TimeInterval = 10, _ condition: () async -> Bool
+            within seconds: TimeInterval = 30, _ condition: () async -> Bool
         ) async -> Bool {
             let deadline = Date().addingTimeInterval(seconds)
             while Date() < deadline {

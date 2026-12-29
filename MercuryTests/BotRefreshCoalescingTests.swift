@@ -134,7 +134,7 @@ struct BotRefreshCoalescingTests {
         }
 
         func requireQueued(_ expected: Int = 1) async throws {
-            try #require(await eventually(within: 5) { self.count == expected })
+            try #require(await eventually { self.count == expected })
         }
     }
 

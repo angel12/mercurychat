@@ -134,11 +134,11 @@ struct GadgetProvisioningTests {
         let pendingAtEntry = completedAt == nil
         if cancel { wait.cancel() }
         // Release even if a regression makes the caller wait for Bluetooth.
-        let returned = await eventually(within: cancel ? 3 : 8) { completedAt != nil }
+        let returned = await eventually { completedAt != nil }
         let stillBlocked = link.completedSends == before
         await gate.release()
         try #require(entered && pendingAtEntry)
-        try #require(await eventually(within: 3) { self.link.completedSends == before + 1 })
+        try #require(await eventually { self.link.completedSends == before + 1 })
         try #require(returned && stillBlocked)
         if cancel {
             await #expect(throws: CancellationError.self) { try await wait.value }
