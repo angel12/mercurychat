@@ -8,6 +8,7 @@ struct TranscriptItemView: View {
     let item: TranscriptItem
     /// Called with the message id when the user taps retry on a failed send.
     var onRetryUser: ((String) -> Void)? = nil
+    var onDiscardUser: ((String) -> Void)? = nil
     /// "Branch in new chat" on assistant replies. A plain value (the tap
     /// goes through `\.branchAction`), so unchanged bubbles still diff out
     /// on every streamed token.
@@ -16,7 +17,7 @@ struct TranscriptItemView: View {
     var body: some View {
         switch item {
         case .user(let message):
-            UserBubble(message: message, onRetry: onRetryUser)
+            UserBubble(message: message, onRetry: onRetryUser, onDiscard: onDiscardUser)
         case .assistant(let message):
             // Bubbles sealed empty at a tool boundary render as nothing.
             if message.text.isEmpty, message.reasoning.isEmpty,
@@ -179,6 +180,7 @@ private struct MessageMenuItems: View {
 private struct UserBubble: View {
     let message: UserMessage
     var onRetry: ((String) -> Void)? = nil
+    var onDiscard: ((String) -> Void)? = nil
     @Environment(\.playClip) private var playClip
     @Environment(\.replyAction) private var replyAction
 
@@ -270,6 +272,13 @@ private struct UserBubble: View {
                 MessageMenuItems(
                     id: message.id, text: message.text,
                     reply: TranscriptItem.user(message).replyTarget == nil ? nil : replyAction)
+                if message.sendState == .failed, let onDiscard {
+                    Button(role: .destructive) {
+                        onDiscard(message.id)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
             }
         }
         .padding(.horizontal)

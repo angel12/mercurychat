@@ -238,6 +238,10 @@ final class AppModel {
     /// window's open silently took the first window's events, and closing
     /// either cleared the slot for both.
     private(set) var openChats: [ChatController] = []
+    /// Closed chats still sending. Each holds its session until it's done.
+    private var leavingChats: [ChatController] = []
+    /// What closed chats failed to send, until their session is opened again.
+    private var unsentWork: [ChatController.UnsentWork] = []
 
     /// The Voice tab's conversation (spec §1): at most one, app-wide. Every
     /// window binds to it; navigating away doesn't end it.
@@ -284,10 +288,11 @@ final class AppModel {
             {
                 return true
             }
-            return self.openChats.contains {
+            return (self.openChats + self.leavingChats).contains {
                 $0 !== controller && !$0.sessionClaims.isDisjoint(with: claims)
             }
         }
+        controller.claimUnsent = { [weak self] claims in self?.takeUnsent(claims) ?? [] }
         // One socket carries each server request once, and answering it
         // emits nothing: tell the other chats on that runtime it's settled.
         controller.serverRequestSettled = { [weak self, weak controller] requestID, runtimeID in
@@ -326,10 +331,36 @@ final class AppModel {
         guard let index = openChats.firstIndex(where: { $0 === controller }) else { return nil }
         openChats.remove(at: index)
         controller.invalidate()
+        leavingChats.append(controller)
+        let connection = connection
         return Task {
+            await controller.submissionsSettled()
+            // No suspension from here to teardown's own check, so of two
+            // chats leaving one session the last always closes it.
+            leavingChats.removeAll { $0 === controller }
+            if let connection, connection === self.connection, let unsent = controller.unsentWork() {
+                keepUnsent(unsent)
+            }
             await controller.teardown()
             await refreshProjects()
         }
+    }
+
+    /// Hand it to a chat already open on the session, else hold it.
+    private func keepUnsent(_ unsent: ChatController.UnsentWork) {
+        if let chat = openChats.first(where: {
+            $0.canRestoreUnsent && !$0.sessionClaims.isDisjoint(with: unsent.claims)
+        }) {
+            chat.restore(unsent)
+        } else {
+            unsentWork.append(unsent)
+        }
+    }
+
+    private func takeUnsent(_ claims: Set<ChatController.SessionClaim>) -> [ChatController.UnsentWork] {
+        let taken = unsentWork.filter { !$0.claims.isDisjoint(with: claims) }
+        unsentWork.removeAll { !$0.claims.isDisjoint(with: claims) }
+        return taken
     }
 
     // MARK: Voice conversation (spec §1)
@@ -472,7 +503,7 @@ final class AppModel {
             {
                 return true
             }
-            return self.openChats.contains { !$0.sessionClaims.isDisjoint(with: claims) }
+            return (self.openChats + self.leavingChats).contains { !$0.sessionClaims.isDisjoint(with: claims) }
         }
         controller.serverRequestSettled = { [weak self] requestID, runtimeID in
             guard let self else { return }
@@ -988,6 +1019,7 @@ final class AppModel {
         // window's chat, not just the newest (#112).
         for chat in openChats { chat.invalidate() }
         openChats = []
+        unsentWork = []
         profiles = []
         profilesLoading = false
         projectTree = nil
@@ -1219,6 +1251,7 @@ final class AppModel {
             try await connection.rest.deleteSession(
                 storedID: session.storedID, profile: session.profile)
             guard generation == connectGeneration else { return }
+            _ = takeUnsent([.stored(session.storedID)])
             // Close it wherever it's shown — and only there (#112).
             for window in liveWindows {
                 if case .session(let selected) = window.route,
@@ -2058,9 +2091,10 @@ final class AppModel {
         await push.sync(server: connection.rest, profiles: profiles.map(\.name), reconnected: reconnected)
     }
 
-    /// A running turn or an unsent draft in any open chat.
+    /// A running turn or an unsent draft in any open chat, or a message a
+    /// closed one is still sending or couldn't send.
     var hasWorkAtRisk: Bool {
-        voiceConversation != nil || openChats.contains {
+        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || openChats.contains {
             $0.store.running || $0.hasUnsentDraft || $0.attachments.isBusyPreparing || !$0.attachments.items.isEmpty
         }
     }

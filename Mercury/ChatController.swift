@@ -94,6 +94,9 @@ final class ChatController: Identifiable {
     /// any of these claims. `session.close` has no viewer check server-side,
     /// so closing a shared runtime would kill another window's live session.
     @ObservationIgnored var isHeldElsewhere: ((Set<SessionClaim>) -> Bool)?
+    /// Set by AppModel: takes what an earlier chat on this session failed to
+    /// send before it closed.
+    @ObservationIgnored var claimUnsent: ((Set<SessionClaim>) -> [UnsentWork])?
     /// Set by AppModel (#112): this chat settled server request `requestID`
     /// on runtime `runtimeID`. The backend emits nothing when a request is
     /// answered (only `request.cancel` on timeout/cancel), so the other
@@ -272,9 +275,104 @@ final class ChatController: Identifiable {
     /// suspended mid-RPC from publishing its results.
     func invalidate() {
         isInvalidated = true
+        draftFileIDs = Set(attachments.items.map(\.id))
         beginGeneration += 1
         processMonitor.detach()
         releaseOpenWaiters()
+    }
+
+    // MARK: Unsent work
+
+    /// What a closed chat failed to send, kept for the next chat on its
+    /// session.
+    struct UnsentWork {
+        struct Message {
+            var echo: UserMessage
+            var prompt: String?
+            var submissionID: String?
+            var attachments: [PendingAttachment]
+        }
+        /// Stored ids only: a runtime id doesn't outlive the close.
+        var claims: Set<SessionClaim>
+        var messages: [Message]
+        /// A command that wasn't run, and files it or another didn't use.
+        var command: String?
+        var files: [PendingAttachment]
+    }
+
+    /// Submits and retries that haven't finished, commands included.
+    private var submissionsInFlight = 0
+    private var submissionWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The tray when the chat closed: an unsent draft's files, which go with
+    /// the draft.
+    private var draftFileIDs: Set<String> = []
+
+    private func trackingSubmission(_ operation: () async -> Void) async {
+        submissionsInFlight += 1
+        await operation()
+        submissionsInFlight -= 1
+        guard submissionsInFlight == 0 else { return }
+        let waiters = submissionWaiters
+        submissionWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Returns once nothing the user sent is still going out. A chat closed
+    /// earlier would fail its own uploads.
+    func submissionsSettled() async {
+        guard submissionsInFlight > 0 else { return }
+        await withCheckedContinuation { submissionWaiters.append($0) }
+    }
+
+    /// What this closed chat failed to send. Nil when everything went out, or
+    /// the session never got a stored id to find it by.
+    func unsentWork() -> UnsentWork? {
+        let messages = store.items.compactMap { item -> UnsentWork.Message? in
+            guard case .user(let echo) = item, echo.sendState == .failed else { return nil }
+            return UnsentWork.Message(
+                echo: echo, prompt: promptTextForEcho[echo.id], submissionID: submissionIDs[echo.id],
+                attachments: pendingUploads[echo.id] ?? [])
+        }
+        let files = attachments.items.filter { !draftFileIDs.contains($0.id) }
+        let claims = sessionClaims.filter { if case .stored = $0 { true } else { false } }
+        guard !claims.isEmpty, !messages.isEmpty || composerPrefill != nil || !files.isEmpty else { return nil }
+        return UnsentWork(claims: claims, messages: messages, command: composerPrefill, files: files)
+    }
+
+    /// Open, with its history loaded: ready to show unsent work.
+    var canRestoreUnsent: Bool { runtimeID != nil && !isLoading && !isInvalidated }
+
+    /// Show what an earlier chat on this session failed to send: messages as
+    /// failed ones to retry, a command and its files in the composer.
+    func restore(_ unsent: UnsentWork) {
+        for message in unsent.messages {
+            // Only its reply was lost.
+            if let id = message.submissionID, store.hasStored(submissionID: id) { continue }
+            let echo = message.echo
+            let echoID = store.appendUserMessage(
+                echo.text, attachments: echo.attachments, state: .failed, replyTo: echo.replyTo)
+            if !message.attachments.isEmpty { pendingUploads[echoID] = message.attachments }
+            if let prompt = message.prompt { promptTextForEcho[echoID] = prompt }
+            if let id = message.submissionID {
+                submissionIDs[echoID] = id
+                store.bindEcho(echoID, submissionID: id)
+            }
+        }
+        if !unsent.files.isEmpty { attachments.putBack(unsent.files) }
+        if let command = unsent.command {
+            composerPrefill = command
+            store.appendNotice("This wasn't sent when you left the chat, so it's back in the composer:\n\(command)")
+        } else if !unsent.files.isEmpty {
+            store.appendNotice("A command didn't use your attachments. They're back in the composer.")
+        }
+    }
+
+    /// Delete a message that failed to send.
+    func discardFailed(messageID: String) {
+        store.discardFailedMessage(id: messageID)
+        pendingUploads[messageID] = nil
+        promptTextForEcho[messageID] = nil
+        submissionIDs[messageID] = nil
     }
 
     /// Wake every send parked behind the open; each re-checks `runtimeID`.
@@ -320,6 +418,7 @@ final class ChatController: Identifiable {
                 isLoading = false
                 openingGeneration = nil
                 releaseOpenWaiters()
+                if canRestoreUnsent { claimUnsent?(sessionClaims).forEach(restore) }
             }
         }
         // Learn the epoch this session's seqs are stamped under (#93). The
@@ -1129,6 +1228,10 @@ final class ChatController: Identifiable {
     }
 
     func submit(_ text: String, attachments: [PendingAttachment] = []) async {
+        await trackingSubmission { await performSubmit(text, attachments: attachments) }
+    }
+
+    private func performSubmit(_ text: String, attachments: [PendingAttachment]) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if let command = SlashCommand(trimmed) {
@@ -1204,7 +1307,9 @@ final class ChatController: Identifiable {
         else { return }
         store.setUserMessageState(id: messageID, .sending)
         store.clearSuggestion()
-        await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
+        await trackingSubmission {
+            await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
+        }
     }
 
     /// One id per user send, kept across its retries.
@@ -1244,7 +1349,8 @@ final class ChatController: Identifiable {
     }
 
     private func send(text: String, echoID: String, runtimeID: String) async {
-        guard self.runtimeID == runtimeID, !isInvalidated else {
+        // A closed chat still sends: its session stays open until this ends.
+        guard self.runtimeID == runtimeID else {
             store.setUserMessageState(id: echoID, .failed)
             return
         }

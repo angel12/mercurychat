@@ -470,6 +470,7 @@ private struct ChatContentView: View {
         TranscriptItemView(
             item: item,
             onRetryUser: { id in Task { await controller.retrySend(messageID: id) } },
+            onDiscardUser: { controller.discardFailed(messageID: $0) },
             branch: branchState(for: item))
     }
 

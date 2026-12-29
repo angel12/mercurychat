@@ -1,3 +1,4 @@
+import ChatCore
 import Foundation
 import MercuryKit
 import Testing
@@ -24,6 +25,11 @@ struct MultiWindowChatTests {
         func holdNextResume(of storedID: String, _ gate: TestReplyGate) {
             lock.withLock { holdNextResumeOf = (storedID, gate) }
         }
+
+        private var replies: [String: TestRPCReply] = [:]
+        /// Answer `method` with `reply` from now on; nil as before.
+        func set(_ method: String, _ reply: TestRPCReply?) { lock.withLock { replies[method] = reply } }
+        func reply(_ method: String) -> TestRPCReply? { lock.withLock { replies[method] } }
 
         func resumeCount(_ storedID: String) -> Int {
             lock.withLock { resumes[storedID] ?? 0 }
@@ -81,7 +87,8 @@ struct MultiWindowChatTests {
                     return createGate
                 }
                 return script.hold(method: method, params: params)
-            }
+            },
+            rpcReply: { method, _ in script.reply(method) }
         ) { request in
             switch (request.method, request.path) {
             case ("GET", "/api/status"):
@@ -240,6 +247,124 @@ struct MultiWindowChatTests {
         #expect(b.runtimeID == "rt-a")
         try await Task.sleep(for: .milliseconds(200))
         #expect(closes(server, "rt-a") == 0)
+    }
+
+    // MARK: Leaving while a message goes out
+
+    private static let note = PendingAttachment(id: "n", filename: "n.txt", data: Data([1]), kind: .file)
+
+    private func users(_ chat: ChatController) -> [UserMessage] {
+        chat.store.items.compactMap { if case .user(let message) = $0 { message } else { nil } }
+    }
+
+    /// Send `text` with a file, and close the chat while the file uploads.
+    private func closedWhileUploading(
+        _ text: String, _ model: AppModel, _ script: Script
+    ) async throws -> (TestReplyGate, Task<Void, Never>, Task<Void, Never>) {
+        let gate = TestReplyGate()
+        let uploaded: JSONValue = ["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]
+        script.set("file.attach", .held(.result(uploaded), gate))
+        let chat = try await resumedChat(model, "stored-a")
+        let sent = Task { await chat.submit(text, attachments: [Self.note]) }
+        try #require(await gate.reached.wait())
+        let closed = try #require(model.closeChat(chat))
+        script.set("file.attach", .result(uploaded))
+        return (gate, sent, closed)
+    }
+
+    @Test func aChatStaysOpenUntilItsMessageIsSent() async throws {
+        let script = Script()
+        let (model, server, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let (gate, sent, closed) = try await closedWhileUploading("read this", model, script)
+        defer { gate.open() }
+        #expect(model.hasWorkAtRisk)
+
+        // Another chat that opens and closes the session doesn't close it either.
+        let visitor = try await resumedChat(model, "stored-a")
+        await model.closeChat(visitor)?.value
+        #expect(closes(server, "rt-a") == 0)
+
+        gate.open()
+        await sent.value
+        await closed.value
+        let wire = server.rpcRequests.filter { ["prompt.submit", "session.close"].contains($0.method) }
+            .filter { $0.params["session_id"] == "rt-a" }
+        #expect(wire.map(\.method) == ["prompt.submit", "session.close"])
+        #expect(!model.hasWorkAtRisk)
+        #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
+    }
+
+    @Test func aMessageThatFailsAfterItsChatClosedWaitsInTheNextOne() async throws {
+        let script = Script()
+        let (model, server, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        script.set("prompt.submit", .error(code: 5000, message: "no"))
+        let (gate, sent, closed) = try await closedWhileUploading("read this", model, script)
+        gate.open()
+        await sent.value
+        await closed.value
+        #expect(model.hasWorkAtRisk)
+
+        // Only its own session gets it.
+        #expect(users(try await resumedChat(model, "stored-b")).isEmpty)
+        let next = try await resumedChat(model, "stored-a")
+        let failed = try #require(users(next).first)
+        #expect(failed.text == "read this" && failed.sendState == .failed)
+        #expect(failed.attachments.map(\.filename) == ["n.txt"])
+
+        // It's still there after leaving again, and Retry sends its file too.
+        await model.closeChat(next)?.value
+        let last = try await resumedChat(model, "stored-a")
+        script.set("prompt.submit", nil)
+        await last.retrySend(messageID: try #require(users(last).first).id)
+        #expect(users(last).map(\.sendState) == [.sent])
+        let texts = server.rpcRequests.filter { $0.method == "prompt.submit" }.map { $0.params["text"] }
+        #expect(texts == ["read this\n@file:/s/n.txt", "read this\n@file:/s/n.txt"])
+        await model.closeChat(last)?.value
+        #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
+    }
+
+    @Test func aFailureReachesAChatAlreadyOpenAndCanBeDeleted() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        script.set("prompt.submit", .error(code: 5000, message: "no"))
+        let (gate, sent, closed) = try await closedWhileUploading("read this", model, script)
+        let next = try await resumedChat(model, "stored-a")
+        #expect(users(next).isEmpty)
+        gate.open()
+        await sent.value
+        await closed.value
+        let failed = try #require(users(next).first)
+        #expect(failed.sendState == .failed)
+
+        next.discardFailed(messageID: failed.id)
+        await model.closeChat(next)?.value
+        #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
+    }
+
+    @Test func aCommandThatFailsAfterItsChatClosedGoesBackInTheComposer() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let gate = TestReplyGate()
+        script.set("slash.exec", .held(.error(code: 5000, message: "no"), gate))
+        script.set("command.dispatch", .error(code: 5000, message: "no"))
+        let chat = try await resumedChat(model, "stored-a")
+        let draft = PendingAttachment(id: "d", filename: "d.txt", data: Data([1]), kind: .file)
+        chat.attachments.items = [draft]
+        let sent = Task { await chat.submit("/plan this", attachments: [Self.note]) }
+        try #require(await gate.reached.wait())
+        let closed = model.closeChat(chat)
+        gate.open()
+        await sent.value
+        await closed?.value
+
+        // Only what was sent comes back, not the files of an unsent draft.
+        let next = try await resumedChat(model, "stored-a")
+        #expect(next.composerPrefill == "/plan this")
+        #expect(next.attachments.items.map(\.id) == ["n"])
     }
 
     /// #111's relinquish of an abandoned create is guarded the same way: a

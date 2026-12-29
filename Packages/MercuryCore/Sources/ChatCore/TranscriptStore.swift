@@ -876,6 +876,18 @@ public final class TranscriptStore {
         return id
     }
 
+    /// Remove a prompt that failed to send, at the user's request.
+    public func discardFailedMessage(id: String) {
+        items.removeAll {
+            guard case .user(let message) = $0 else { return false }
+            return message.id == id && message.sendState == .failed
+        }
+        unstartedEchoes.removeAll { $0 == id }
+    }
+
+    /// Whether the loaded history holds the prompt sent under `submissionID`.
+    public func hasStored(submissionID: String) -> Bool { storedSubmissions.contains(submissionID) }
+
     /// Update one echo's delivery state (identity-keyed: a retry mid-flight
     /// must not repaint a different message with the same text).
     public func setUserMessageState(id: String, _ state: UserMessage.SendState) {

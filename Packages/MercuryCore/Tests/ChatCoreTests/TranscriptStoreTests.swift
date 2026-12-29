@@ -1912,3 +1912,26 @@ struct TranscriptToolDetailTests {
         return nil
     }
 }
+
+/// A chat reopened after a failed send shows it again only if history lacks it.
+@MainActor
+@Suite("Failed messages")
+struct FailedMessageTests {
+    @Test func historyNamesTheSubmissionsItHolds() throws {
+        let store = TranscriptStore()
+        let row = try #require(
+            TranscriptMessage(json: ["id": 1, "role": "user", "content": "hi", "display_metadata": ["submission_id": "s1"]]))
+        store.hydrate([row])
+        #expect(store.hasStored(submissionID: "s1"))
+        #expect(!store.hasStored(submissionID: "s2"))
+    }
+
+    @Test func onlyAFailedMessageCanBeDiscarded() {
+        let store = TranscriptStore()
+        let sent = store.appendUserMessage("sent")
+        let failed = store.appendUserMessage("failed", state: .failed)
+        store.discardFailedMessage(id: sent)
+        store.discardFailedMessage(id: failed)
+        #expect(store.items.map(\.id) == [sent])
+    }
+}
