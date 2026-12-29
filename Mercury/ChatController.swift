@@ -188,6 +188,9 @@ final class ChatController: Identifiable {
     private var historyGeneration = 0
     /// Shown once the newest reload lands (`reloadHistory`).
     private var noticesAfterReload: [String] = []
+    /// Notices holding the only copy of a message `/undo` removed: shown again
+    /// after every reload.
+    private var removedMessageNotices: [String] = []
     /// The commands this chat refuses (`refusedSlashCommands`); nil until known.
     private var refusedCommands: Set<String>?
     private static let pageSize = 100
@@ -820,7 +823,7 @@ final class ChatController: Identifiable {
         guard history == historyGeneration else { return }
         let notices = noticesAfterReload
         noticesAfterReload = []
-        for notice in notices { store.appendNotice(notice) }
+        for notice in removedMessageNotices + notices { store.appendNotice(notice) }
     }
 
     /// Another device's reply starts without its quote: read it from the
@@ -1432,7 +1435,8 @@ final class ChatController: Identifiable {
             // A gateway refuses /queue as a command, but queues any prompt
             // behind the running turn: send the text as it is.
             if ["queue", "q"].contains(command.name), !attachments.isEmpty || sessionTools.isAuthority {
-                if attachments.isEmpty, AuthorityCommands.managesQueue(command.arg) {
+                if AuthorityCommands.managesQueue(command.arg), attachments.isEmpty || !command.arg.isEmpty {
+                    self.attachments.putBack(attachments)
                     store.appendNotice(
                         "Queued messages show above the composer, where you can edit, remove or send them. To add one: /queue <message>")
                 } else {
@@ -1853,7 +1857,8 @@ final class ChatController: Identifiable {
             onNewChatRequested?()
             return true
         // A session authority runs only `/model --runtime`.
-        case "model" where command.arg.isEmpty || (sessionTools.isAuthority && !command.arg.hasPrefix("--runtime")),
+        case "model" where command.arg.isEmpty || (sessionTools.isAuthority
+            && command.arg.prefix { !$0.isWhitespace }.lowercased() != "--runtime"),
             "reasoning" where command.arg.isEmpty:
             settingsRequested = true
             return true
@@ -1894,12 +1899,17 @@ final class ChatController: Identifiable {
         case "stop":
             let wasRunning = store.running
             var failure: Error?
-            do { try await sendInterrupt(runtimeID) } catch { if wasRunning { failure = error } }
-            let stopped = try await connection.stopBackgroundWork(sessionID: runtimeID)
+            var turnStopped = wasRunning
+            do { try await sendInterrupt(runtimeID) } catch {
+                turnStopped = false
+                if wasRunning { failure = error }
+            }
+            var stopped = StoppedBackgroundWork(processes: 0, subagents: 0)
+            do { stopped = try await connection.stopBackgroundWork(sessionID: runtimeID) } catch { failure = failure ?? error }
             var ended: [String] = []
             if stopped.processes > 0 { ended.append("\(stopped.processes) background process\(stopped.processes == 1 ? "" : "es")") }
             if stopped.subagents > 0 { ended.append("\(stopped.subagents) background subagent\(stopped.subagents == 1 ? "" : "s")") }
-            if wasRunning, failure == nil { ended.insert("the current turn", at: 0) }
+            if turnStopped { ended.insert("the current turn", at: 0) }
             if !ended.isEmpty { store.appendNotice("Stopped \(ended.joined(separator: ", ")).") }
             if let failure { throw failure }
             if ended.isEmpty { store.appendNotice("Nothing was running.") }
@@ -1959,8 +1969,12 @@ final class ChatController: Identifiable {
         if isInvalidated || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !message.text.isEmpty { returnToComposer(message.text) }
         } else {
-            // Typed meanwhile: keep it. The reload would drop a notice made now.
-            notice += " Its text was:\n\(message.text)"
+            // Typed meanwhile: keep it.
+            if !message.text.isEmpty {
+                removedMessageNotices.append(notice + " Its text was:\n\(message.text)")
+                await reloadHistory()
+                return
+            }
         }
         await reloadHistory(notice: notice)
     }

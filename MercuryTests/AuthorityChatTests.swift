@@ -842,6 +842,12 @@ struct AuthorityChatTests {
         await chat.submit("/undo")
         #expect(chat.composerText == "new thought")
         #expect(notices(chat).last??.hasSuffix("Its text was:\nsecond ask") == true)
+
+        // Nothing else holds the text, so a later reload keeps it too.
+        script.set("session.mutate", .result(["status": "compressed", "summary": ["headline": "Compressed"]]))
+        await chat.submit("/compress")
+        #expect(notices(chat).contains { $0?.hasSuffix("Its text was:\nsecond ask") == true })
+        #expect(notices(chat).last == "Compressed")
     }
 
     @Test func undoThatCannotRunChangesNothing() async throws {
