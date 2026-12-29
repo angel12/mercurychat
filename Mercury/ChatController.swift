@@ -624,8 +624,13 @@ final class ChatController: Identifiable {
                 async let hydration = Self.fetchPage(
                     connection, storedID: session.storedID, offset: 0, profile: profile)
                 promptsDuringResume = []
-                let handle = try await resumeWithRetry(
-                    storedID: session.storedID, profile: profile)
+                let handle: SessionHandle
+                do {
+                    handle = try await resumeWithRetry(storedID: session.storedID, profile: profile)
+                } catch {
+                    if generation == beginGeneration { promptsDuringResume = nil }
+                    throw error
+                }
                 guard generation == beginGeneration else { return }
                 let prompts = promptsDuringResume?.filter { $0.sessionID == handle.runtimeID } ?? []
                 promptsDuringResume = nil
