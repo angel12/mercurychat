@@ -903,29 +903,22 @@ struct AuthorityChatTests {
             "commands.catalog",
             .result([
                 "commands": [
-                    "/skin": ["slash_exec": false], "/undo": ["slash_exec": false], "/stop": ["slash_exec": false],
-                    "/status": ["slash_exec": true],
+                    "/skin": ["slash_exec": false], "/undo": ["slash_exec": false], "/status": ["slash_exec": true],
                 ],
-                "categories": [["name": "User commands", "pairs": [["/stop", "exec: halt"]]]],
+                "categories": [],
             ]))
         script.set(
             "complete.slash",
             .result([
-                "items": [["text": "skin"], ["text": "undo"], ["text": "status"], ["text": "stop"], ["text": "work"]],
+                "items": [["text": "skin"], ["text": "undo"], ["text": "status"], ["text": "work"]],
                 "replace_from": 1,
             ]))
-        script.set("slash.exec", .result(["output": "halted"]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
 
-        #expect(await chat.slashCompletions(for: "/s")?.items.map(\.text) == ["undo", "status", "stop", "work"])
+        #expect(await chat.slashCompletions(for: "/s")?.items.map(\.text) == ["undo", "status", "work"])
         #expect(await chat.slashCompletions(for: "/skin d")?.items.isEmpty == true)
         #expect(requests(server, "commands.catalog").count == 1)
-
-        // The user's own /stop runs as theirs.
-        await chat.submit("/stop")
-        #expect(requests(server, "slash.exec").last?.params["command"] == "stop")
-        #expect(requests(server, "process.stop").isEmpty)
     }
 
     /// Another viewer restored a checkpoint (or ran /undo): the server's

@@ -187,7 +187,7 @@ final class ChatController: Identifiable {
     /// reload): a page fetched before then is stale and must not land.
     private var historyGeneration = 0
     /// Shown once the newest reload lands (`reloadHistory`).
-    private var noticeAfterReload: String?
+    private var noticesAfterReload: [String] = []
     /// The commands this chat refuses (`refusedSlashCommands`); nil until known.
     private var refusedCommands: Set<String>?
     private static let pageSize = 100
@@ -812,14 +812,15 @@ final class ChatController: Identifiable {
     /// The reload drops live notices, so `notice` is shown after it; when a
     /// newer reload takes over, after that one.
     private func reloadHistory(notice: String? = nil) async {
-        if let notice { noticeAfterReload = notice }
+        if let notice { noticesAfterReload.append(notice) }
         historyError = nil
         historyGeneration += 1
         let history = historyGeneration
         await loadFirstPage(replacingLive: true)
-        guard history == historyGeneration, let notice = noticeAfterReload else { return }
-        noticeAfterReload = nil
-        store.appendNotice(notice)
+        guard history == historyGeneration else { return }
+        let notices = noticesAfterReload
+        noticesAfterReload = []
+        for notice in notices { store.appendNotice(notice) }
     }
 
     /// Another device's reply starts without its quote: read it from the
@@ -1838,7 +1839,10 @@ final class ChatController: Identifiable {
         _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, aliasDepth: Int
     ) async -> Bool {
         // Apply the same policy to typed commands and expanded aliases.
-        if isCanonicalBotChat, BotChatPolicy.isCompactCommand(command) {
+        // `/compact <argument>` compresses in place too, below: it can't fork.
+        if isCanonicalBotChat, BotChatPolicy.isCompactCommand(command),
+            !(command.name == "compact" && !command.arg.isEmpty && sessionTools.isAuthority)
+        {
             await runCanonicalCompact()
             return true
         }
@@ -1848,7 +1852,9 @@ final class ChatController: Identifiable {
             // times out with 5030); Desktop opens a new chat itself too.
             onNewChatRequested?()
             return true
-        case "model" where command.arg.isEmpty || sessionTools.isAuthority, "reasoning" where command.arg.isEmpty:
+        // A session authority runs only `/model --runtime`.
+        case "model" where command.arg.isEmpty || (sessionTools.isAuthority && !command.arg.hasPrefix("--runtime")),
+            "reasoning" where command.arg.isEmpty:
             settingsRequested = true
             return true
         case "btw":
@@ -1867,10 +1873,7 @@ final class ChatController: Identifiable {
             {
                 return !settled
             }
-            // Not a command of the user's own by the same name: that one runs.
-            if sessionTools.isAuthority, refusedCommands?.isEmpty != false || refusedCommands?.contains(command.name) == true,
-                try await runRefusedCommand(command, runtimeID: runtimeID)
-            {
+            if sessionTools.isAuthority, try await runRefusedCommand(command, runtimeID: runtimeID) {
                 return true
             }
             let outcome = try await connection.runSlash(sessionID: runtimeID, command: command)
@@ -1890,13 +1893,16 @@ final class ChatController: Identifiable {
             try await undo(command, runtimeID: runtimeID)
         case "stop":
             let wasRunning = store.running
-            await interrupt()
+            var failure: Error?
+            do { try await sendInterrupt(runtimeID) } catch { if wasRunning { failure = error } }
             let stopped = try await connection.stopBackgroundWork(sessionID: runtimeID)
             var ended: [String] = []
             if stopped.processes > 0 { ended.append("\(stopped.processes) background process\(stopped.processes == 1 ? "" : "es")") }
             if stopped.subagents > 0 { ended.append("\(stopped.subagents) background subagent\(stopped.subagents == 1 ? "" : "s")") }
-            if wasRunning { ended.insert("the current turn", at: 0) }
-            store.appendNotice(ended.isEmpty ? "Nothing was running." : "Stopped \(ended.joined(separator: ", ")).")
+            if wasRunning, failure == nil { ended.insert("the current turn", at: 0) }
+            if !ended.isEmpty { store.appendNotice("Stopped \(ended.joined(separator: ", ")).") }
+            if let failure { throw failure }
+            if ended.isEmpty { store.appendNotice("Nothing was running.") }
         case "steer", "s":
             guard !command.arg.isEmpty else {
                 store.appendNotice("Usage: /steer <message> — adds it to the running turn without stopping it.")
@@ -2207,8 +2213,10 @@ final class ChatController: Identifiable {
         if refusedCommands == nil, let runtimeID {
             let generation = beginGeneration
             let refused = try? await connection.refusedSlashCommands(sessionID: runtimeID)
-            // A failure hides nothing, and the next lookup asks again.
-            if generation == beginGeneration { refusedCommands = refused }
+            // A failure hides nothing until the chat reopens: asking again on
+            // every keystroke would hold up the list. A lookup superseded by
+            // the next keystroke says nothing.
+            if generation == beginGeneration, !Task.isCancelled { refusedCommands = refused ?? [] }
         }
         return AuthorityCommands.offered(found, typed: text, refused: refusedCommands ?? [])
     }
@@ -2243,10 +2251,14 @@ final class ChatController: Identifiable {
 
     func interrupt() async {
         guard let runtimeID else { return }
+        try? await sendInterrupt(runtimeID)
+    }
+
+    private func sendInterrupt(_ runtimeID: String) async throws {
         // Sent either way: it marks the interrupt as a person's Stop, which
         // also pauses the chat's running goal.
         let hold = !store.visibleQueue.filter { $0.status == .queued }.isEmpty
-        try? await connection.interruptSession(sessionID: runtimeID, holdQueue: hold)
+        try await connection.interruptSession(sessionID: runtimeID, holdQueue: hold)
     }
 
     func resumeQueue() async {
