@@ -125,12 +125,15 @@ struct SlashCommandControllerTests {
         #expect(chat.attachments.items.map(\.id) == ["a"])
         #expect(notices(chat).last?.text.contains("still in the composer") == true)
 
-        // These would answer without the files, so they don't run.
-        chat.attachments.clear()
-        await chat.submit("/btw what is this?", attachments: [image])
-        #expect(chat.attachments.items.map(\.id) == ["a"])
-        #expect(chat.composerPrefill == "/btw what is this?")
-        #expect(requests(server, "prompt.btw").isEmpty)
+        // These would act without the files, so they don't run. /review takes
+        // them only on a session authority.
+        for refused in ["/steer look at this", "/review look at this"] {
+            chat.attachments.clear()
+            await chat.submit(refused, attachments: [image])
+            #expect(chat.attachments.items.map(\.id) == ["a"])
+            #expect(chat.composerPrefill == refused)
+        }
+        #expect(requests(server, "slash.exec").count == 1)
         #expect(requests(server, "image.attach_bytes").isEmpty)
 
         // A failed command gives its text back with them.
@@ -213,6 +216,34 @@ struct SlashCommandControllerTests {
 
         #expect(requests(server, "prompt.btw").last?.params["text"] == "what are you doing?")
         #expect(requests(server, "prompt.submit").isEmpty)
+    }
+
+    @Test func sideQuestionTakesItsFiles() async throws {
+        let script = LegacyChatScript()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
+        script.set("file.attach", .result(["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]))
+        script.set("prompt.btw", .result(["task_id": "t1"]))
+        let (chat, server, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+        let files = [
+            PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image),
+            PendingAttachment(id: "n", filename: "n.txt", data: Data([1]), kind: .file),
+        ]
+
+        await chat.submit("/btw what is this?", attachments: files)
+        let asked = try #require(requests(server, "prompt.btw").last?.params)
+        #expect(asked["text"] == "what is this?\n@file:/s/n.txt")
+        #expect(asked["attachments"] == [["path": "/s/a.png", "mime": "image/png"]])
+        #expect(chat.attachments.items.isEmpty)
+        #expect(notices(chat).last?.text == "Asking on the side: what is this? (a.png, n.txt)")
+
+        // Refused: everything goes back, and nothing stays staged for the
+        // next prompt to pick up.
+        script.set("prompt.btw", .error(code: 4000, message: "unknown parameter"))
+        await chat.submit("/btw and now?", attachments: files)
+        #expect(chat.attachments.items.map(\.id) == ["a", "n"])
+        #expect(chat.composerPrefill == "/btw and now?")
+        #expect(requests(server, "image.detach").map { $0.params["path"] } == ["/s/a.png"])
     }
 
     @Test func pathsAreOrdinaryMessages() async throws {

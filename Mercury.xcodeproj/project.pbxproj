@@ -1494,7 +1494,7 @@
 			repositoryURL = "https://github.com/angel12/mercurykit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.20.0;
+				version = 0.21.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

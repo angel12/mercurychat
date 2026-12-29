@@ -1546,7 +1546,10 @@ public final class TranscriptStore {
             // note rather than an assistant bubble.
             let answer = event.payload["text"]?.stringValue ?? ""
             if let question = event.payload["question"]?.stringValue, !question.isEmpty {
-                appendNotice("/btw \(question)\n\n\(answer)")
+                // The question as sent: its files are ref lines after the text.
+                let asked = AttachmentMarkers.parse(text: question, rawContent: nil)
+                let files = asked.attachments.map(\.filename).joined(separator: ", ")
+                appendNotice("/btw \(asked.text)" + (files.isEmpty ? "" : " (\(files))") + "\n\n\(answer)")
             } else {
                 appendNotice("/btw\n\n\(answer)")
             }
