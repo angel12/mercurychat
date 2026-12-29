@@ -242,6 +242,9 @@ final class AppModel {
     private var leavingChats: [ChatController] = []
     /// What closed chats failed to send, until their session is opened again.
     private var unsentWork: [ChatController.UnsentWork] = []
+    /// Drafts left in closed chats, oldest first, until their session is
+    /// opened again.
+    private var drafts: [ChatController.Draft] = []
     /// Deleted on this connection: a chat still closing keeps nothing for them.
     private var deletedSessions: [ChatController.UnsentKey] = []
 
@@ -294,6 +297,7 @@ final class AppModel {
                 $0 !== controller && !$0.sessionClaims.isDisjoint(with: claims)
             }
         }
+        controller.claimDraft = { [weak self] chat in self?.takeDraft(chat.unsentKey) }
         controller.claimUnsent = { [weak self] chat in
             self?.takeUnsent(chat.unsentKey) ?? []
         }
@@ -335,6 +339,10 @@ final class AppModel {
         guard let index = openChats.firstIndex(where: { $0 === controller }) else { return nil }
         openChats.remove(at: index)
         controller.invalidate()
+        let draft = controller.draft
+        if let draft, !deletedSessions.contains(where: { matches(draft.key, $0) }) {
+            drafts.append(draft)
+        }
         leavingChats.append(controller)
         let connection = connection
         return Task {
@@ -342,6 +350,11 @@ final class AppModel {
             // No suspension from here to teardown's own check, so of two
             // chats leaving one session the last always closes it.
             leavingChats.removeAll { $0 === controller }
+            // Whether a new chat's first message went out decides which chat
+            // takes the draft.
+            if let index = drafts.firstIndex(where: { $0.id == draft?.id }) {
+                drafts[index].key = controller.unsentKey
+            }
             if let connection, connection === self.connection, let unsent = controller.unsentWork() {
                 keepUnsent(unsent)
             }
@@ -352,13 +365,13 @@ final class AppModel {
 
     /// Hand it to a chat already open on the session, else hold it.
     private func keepUnsent(_ unsent: ChatController.UnsentWork) {
-        guard !deletedSessions.contains(where: { matches(unsent, $0) }) else { return }
+        guard !deletedSessions.contains(where: { matches(unsent.key, $0) }) else { return }
         // One chat only: a retry in each of two windows would send it twice.
         // A new chat already open isn't the one it was written in.
         if let chat = openChats.first(where: {
             var key = $0.unsentKey
             key.newChat = nil
-            return $0.canRestoreUnsent && matches(unsent, key)
+            return $0.canRestoreUnsent && matches(unsent.key, key)
         }) {
             chat.restore(unsent)
         } else {
@@ -368,18 +381,25 @@ final class AppModel {
 
     @discardableResult
     private func takeUnsent(_ key: ChatController.UnsentKey) -> [ChatController.UnsentWork] {
-        let taken = unsentWork.filter { matches($0, key) }
-        unsentWork.removeAll { matches($0, key) }
+        let taken = unsentWork.filter { matches($0.key, key) }
+        unsentWork.removeAll { matches($0.key, key) }
         return taken
+    }
+
+    /// The latest one: two windows can each leave a draft in one session, and
+    /// the other then waits for the next time it's opened.
+    private func takeDraft(_ key: ChatController.UnsentKey) -> ChatController.Draft? {
+        drafts.removeAll(where: \.isEmpty)
+        return drafts.lastIndex { matches($0.key, key) }.map { drafts.remove(at: $0) }
     }
 
     /// Stored ids aren't unique across profiles: an imported profile keeps
     /// its source's.
-    private func matches(_ unsent: ChatController.UnsentWork, _ key: ChatController.UnsentKey) -> Bool {
+    private func matches(_ kept: ChatController.UnsentKey, _ key: ChatController.UnsentKey) -> Bool {
         func named(_ profile: String?) -> String {
             profile ?? profiles.first(where: \.isDefault)?.name ?? "default"
         }
-        return named(unsent.key.profile) == named(key.profile) && unsent.key.matches(key)
+        return named(kept.profile) == named(key.profile) && kept.matches(key)
     }
 
     // MARK: Voice conversation (spec §1)
@@ -1040,6 +1060,7 @@ final class AppModel {
         openChats = []
         leavingChats = []
         unsentWork = []
+        drafts = []
         deletedSessions = []
         profiles = []
         profilesLoading = false
@@ -1275,6 +1296,7 @@ final class AppModel {
             let deleted = ChatController.UnsentKey(profile: session.profile, storedIDs: [session.storedID])
             deletedSessions.append(deleted)
             takeUnsent(deleted)
+            drafts.removeAll { matches($0.key, deleted) }
             // Close it wherever it's shown — and only there (#112).
             for window in liveWindows {
                 if case .session(let selected) = window.route,
@@ -2115,10 +2137,11 @@ final class AppModel {
     }
 
     /// A running turn, a send, a draft or a failed message in any open chat,
-    /// or a message a closed one is still sending or couldn't send.
+    /// or a draft a closed one left, or a message it's still sending or
+    /// couldn't send.
     var hasWorkAtRisk: Bool {
-        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || openChats.contains {
-            $0.store.running || $0.hasUnsentDraft || $0.attachments.isBusyPreparing || !$0.attachments.items.isEmpty
+        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || !drafts.allSatisfy(\.isEmpty) || openChats.contains {
+            $0.store.running || $0.draft != nil
                 || $0.submissionsInFlight > 0 || $0.unsentWork() != nil
         }
     }

@@ -129,9 +129,10 @@ struct SlashCommandControllerTests {
         // /btw take them only on a session authority.
         for refused in ["/steer look at this", "/review look at this", "/btw what is this?"] {
             chat.attachments.clear()
+            chat.composerText = ""
             await chat.submit(refused, attachments: [image])
             #expect(chat.attachments.items.map(\.id) == ["a"])
-            #expect(chat.composerPrefill == refused)
+            #expect(chat.composerText == refused)
         }
         #expect(requests(server, "slash.exec").count == 1)
         #expect(requests(server, "prompt.btw").isEmpty)
@@ -139,11 +140,12 @@ struct SlashCommandControllerTests {
 
         // A failed command gives its text back with them.
         chat.attachments.clear()
+        chat.composerText = ""
         script.set("slash.exec", .error(code: 5000, message: "boom"))
         script.set("command.dispatch", .error(code: 5000, message: "boom"))
         await chat.submit("/work fix it", attachments: [image])
         #expect(chat.attachments.items.map(\.id) == ["a"])
-        #expect(chat.composerPrefill == "/work fix it")
+        #expect(chat.composerText == "/work fix it")
     }
 
     /// A gateway refuses /queue as a command, so its text goes as a prompt,
@@ -190,7 +192,7 @@ struct SlashCommandControllerTests {
 
         await chat.submit("/undo")
 
-        #expect(chat.composerPrefill == "my last message")
+        #expect(chat.composerText == "my last message")
     }
 
     @Test func newChatAndBarePickersAreHandledLocally() async throws {

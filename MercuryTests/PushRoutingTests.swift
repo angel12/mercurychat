@@ -147,7 +147,7 @@ struct PushRoutingTests {
         let firstEndpoint = try await Self.connect(model, to: first)
         defer { try? Self.tokens.deleteToken(for: firstEndpoint) }
         let chat = try #require(model.openChat(profile: "a"))
-        chat.hasUnsentDraft = true
+        chat.composerText = "draft"
         #expect(model.hasWorkAtRisk)
 
         await model.openPushRoute(PushTapRoute(serverKey: "http://127.0.0.1:1", profile: "b", sessionID: "s2"))
