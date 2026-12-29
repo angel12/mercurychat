@@ -243,7 +243,7 @@ final class AppModel {
     /// What closed chats failed to send, until their session is opened again.
     private var unsentWork: [ChatController.UnsentWork] = []
     /// Deleted on this connection: a chat still closing keeps nothing for them.
-    private var deletedSessions: [(profile: String?, storedID: String)] = []
+    private var deletedSessions: [ChatController.UnsentKey] = []
 
     /// The Voice tab's conversation (spec §1): at most one, app-wide. Every
     /// window binds to it; navigating away doesn't end it.
@@ -295,7 +295,7 @@ final class AppModel {
             }
         }
         controller.claimUnsent = { [weak self] chat in
-            self?.takeUnsent(profile: chat.branchProfile, storedIDs: chat.storedIDs) ?? []
+            self?.takeUnsent(chat.unsentKey) ?? []
         }
         // One socket carries each server request once, and answering it
         // emits nothing: tell the other chats on that runtime it's settled.
@@ -352,11 +352,9 @@ final class AppModel {
 
     /// Hand it to a chat already open on the session, else hold it.
     private func keepUnsent(_ unsent: ChatController.UnsentWork) {
-        guard !deletedSessions.contains(where: { matches(unsent, profile: $0.profile, storedIDs: [$0.storedID]) })
-        else { return }
-        if let chat = openChats.first(where: {
-            $0.canRestoreUnsent && matches(unsent, profile: $0.branchProfile, storedIDs: $0.storedIDs)
-        }) {
+        guard !deletedSessions.contains(where: { matches(unsent, $0) }) else { return }
+        // One chat only: a retry in each of two windows would send it twice.
+        if let chat = openChats.first(where: { $0.canRestoreUnsent && matches(unsent, $0.unsentKey) }) {
             chat.restore(unsent)
         } else {
             unsentWork.append(unsent)
@@ -364,19 +362,19 @@ final class AppModel {
     }
 
     @discardableResult
-    private func takeUnsent(profile: String?, storedIDs: Set<String>) -> [ChatController.UnsentWork] {
-        let taken = unsentWork.filter { matches($0, profile: profile, storedIDs: storedIDs) }
-        unsentWork.removeAll { matches($0, profile: profile, storedIDs: storedIDs) }
+    private func takeUnsent(_ key: ChatController.UnsentKey) -> [ChatController.UnsentWork] {
+        let taken = unsentWork.filter { matches($0, key) }
+        unsentWork.removeAll { matches($0, key) }
         return taken
     }
 
     /// Stored ids aren't unique across profiles: an imported profile keeps
     /// its source's.
-    private func matches(_ unsent: ChatController.UnsentWork, profile: String?, storedIDs: Set<String>) -> Bool {
+    private func matches(_ unsent: ChatController.UnsentWork, _ key: ChatController.UnsentKey) -> Bool {
         func named(_ profile: String?) -> String {
             profile ?? profiles.first(where: \.isDefault)?.name ?? "default"
         }
-        return named(unsent.profile) == named(profile) && !unsent.storedIDs.isDisjoint(with: storedIDs)
+        return named(unsent.key.profile) == named(key.profile) && unsent.key.matches(key)
     }
 
     // MARK: Voice conversation (spec §1)
@@ -1269,8 +1267,9 @@ final class AppModel {
             try await connection.rest.deleteSession(
                 storedID: session.storedID, profile: session.profile)
             guard generation == connectGeneration else { return }
-            deletedSessions.append((session.profile, session.storedID))
-            takeUnsent(profile: session.profile, storedIDs: [session.storedID])
+            let deleted = ChatController.UnsentKey(profile: session.profile, storedIDs: [session.storedID])
+            deletedSessions.append(deleted)
+            takeUnsent(deleted)
             // Close it wherever it's shown — and only there (#112).
             for window in liveWindows {
                 if case .session(let selected) = window.route,
@@ -2110,11 +2109,12 @@ final class AppModel {
         await push.sync(server: connection.rest, profiles: profiles.map(\.name), reconnected: reconnected)
     }
 
-    /// A running turn or an unsent draft in any open chat, or a message a
-    /// closed one is still sending or couldn't send.
+    /// A running turn, an unsent draft or a failed message in any open chat,
+    /// or a message a closed one is still sending or couldn't send.
     var hasWorkAtRisk: Bool {
         voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || openChats.contains {
             $0.store.running || $0.hasUnsentDraft || $0.attachments.isBusyPreparing || !$0.attachments.items.isEmpty
+                || $0.unsentWork() != nil
         }
     }
 

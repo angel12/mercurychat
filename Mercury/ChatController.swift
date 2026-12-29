@@ -72,9 +72,11 @@ final class ChatController: Identifiable {
     /// The stored session a resume was asked for — set before the RPC goes
     /// out, so a chat still opening a session already claims it (#112).
     private var requestedStoredID: String?
-    /// A Bot Chat's own id in the registry, which stays when compaction gives
-    /// the chat a new stored id.
-    private var registryStoredID: String?
+    /// The bot whose Bot Chat this is: known before the registry lookup, and
+    /// the same when compaction gives the chat a new stored id.
+    private var botProfile: String?
+    /// The folder a new chat was started in; nil for an existing one.
+    private var newChat: NewChat?
 
     /// What identifies the server session this chat holds or is opening.
     /// Two windows on one stored session share one runtime: the backend's
@@ -285,6 +287,23 @@ final class ChatController: Identifiable {
 
     // MARK: Unsent work
 
+    struct NewChat: Equatable { var cwd: String? }
+
+    /// Which chats may take a closed chat's unsent work.
+    struct UnsentKey {
+        var profile: String?
+        var storedIDs: Set<String> = []
+        var bot: String?
+        /// Set until a message goes through. `hermes serve` lists a chat only
+        /// from its first prompt, so the next new chat there takes over.
+        var newChat: NewChat?
+
+        func matches(_ other: UnsentKey) -> Bool {
+            !storedIDs.isDisjoint(with: other.storedIDs)
+                || (bot != nil && bot == other.bot) || (newChat != nil && newChat == other.newChat)
+        }
+    }
+
     /// What a closed chat failed to send, kept for the next chat on its
     /// session.
     struct UnsentWork {
@@ -298,8 +317,7 @@ final class ChatController: Identifiable {
             /// The text is a slash command that wasn't run.
             var isCommand = false
         }
-        var profile: String?
-        var storedIDs: Set<String>
+        var key: UnsentKey
         var messages: [Message]
         /// Files a command ran without.
         var unusedFiles: [PendingAttachment]
@@ -346,11 +364,16 @@ final class ChatController: Identifiable {
         await withCheckedContinuation { submissionWaiters.append($0) }
     }
 
-    /// The ids this chat's session is stored under.
-    var storedIDs: Set<String> { Set([storedID, requestedStoredID, registryStoredID].compactMap { $0 }) }
+    var unsentKey: UnsentKey {
+        let wentThrough = store.items.contains {
+            if case .user(let message) = $0 { message.sendState != .failed } else { false }
+        }
+        return UnsentKey(
+            profile: branchProfile, storedIDs: Set([storedID, requestedStoredID].compactMap { $0 }),
+            bot: botProfile, newChat: wentThrough ? nil : newChat)
+    }
 
-    /// What this closed chat failed to send. Nil when everything went out, or
-    /// the session never got a stored id to find it by.
+    /// What this chat failed to send. Nil when everything went out.
     func unsentWork() -> UnsentWork? {
         let failed = store.items.compactMap { item -> UnsentWork.Message? in
             guard case .user(let echo) = item, echo.sendState == .failed else { return nil }
@@ -360,9 +383,8 @@ final class ChatController: Identifiable {
                 isCommand: failedCommands.contains(echo.id))
         }
         let messages = failed + unsentCommands
-        guard !storedIDs.isEmpty, !messages.isEmpty || !unusedFiles.isEmpty else { return nil }
-        return UnsentWork(
-            profile: branchProfile, storedIDs: storedIDs, messages: messages, unusedFiles: unusedFiles)
+        guard !messages.isEmpty || !unusedFiles.isEmpty else { return nil }
+        return UnsentWork(key: unsentKey, messages: messages, unusedFiles: unusedFiles)
     }
 
     /// Open, with its first history page loaded: ready to show unsent work.
@@ -374,16 +396,7 @@ final class ChatController: Identifiable {
         for message in unsent.messages {
             // Only its reply was lost.
             if let id = message.submissionID, store.hasStored(submissionID: id) { continue }
-            let echoID = store.appendUserMessage(
-                message.text, attachments: message.attachments.map(Self.echoAttachment(for:)), state: .failed,
-                replyTo: message.replyTo)
-            if !message.attachments.isEmpty { pendingUploads[echoID] = message.attachments }
-            if message.isCommand { failedCommands.insert(echoID) }
-            if let prompt = message.prompt { promptTextForEcho[echoID] = prompt }
-            if let id = message.submissionID {
-                submissionIDs[echoID] = id
-                store.bindEcho(echoID, submissionID: id)
-            }
+            showFailed(message)
         }
         if !unsent.unusedFiles.isEmpty {
             attachments.putBack(unsent.unusedFiles)
@@ -391,16 +404,36 @@ final class ChatController: Identifiable {
         }
     }
 
-    /// A command that wasn't run: its text goes back to the composer, or is
-    /// kept for the next chat when this one is closed. True when its files
-    /// still have to go back.
+    private func showFailed(_ message: UnsentWork.Message) {
+        let echoID = store.appendUserMessage(
+            message.text, attachments: message.attachments.map(Self.echoAttachment(for:)), state: .failed,
+            replyTo: message.replyTo)
+        if !message.attachments.isEmpty { pendingUploads[echoID] = message.attachments }
+        if message.isCommand { failedCommands.insert(echoID) }
+        if let prompt = message.prompt { promptTextForEcho[echoID] = prompt }
+        if let id = message.submissionID {
+            submissionIDs[echoID] = id
+            store.bindEcho(echoID, submissionID: id)
+        }
+    }
+
+    /// The command running is a failed bubble's retry.
+    @TaskLocal private static var isCommandRetry = false
+
+    /// A command that wasn't run: its text goes back to the composer. One
+    /// being retried is a failed bubble again, and one whose chat is closed is
+    /// kept for the next. True when its files still have to go back.
     private func commandFailed(
         _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?
     ) -> Bool {
+        let message = UnsentWork.Message(
+            text: "/\(command.commandText)", attachments: attachments, replyTo: replyTo, isCommand: true)
         if isInvalidated {
-            unsentCommands.append(
-                UnsentWork.Message(
-                    text: "/\(command.commandText)", attachments: attachments, replyTo: replyTo, isCommand: true))
+            unsentCommands.append(message)
+            return false
+        }
+        if Self.isCommandRetry {
+            showFailed(message)
             return false
         }
         if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
@@ -437,7 +470,11 @@ final class ChatController: Identifiable {
         // Claim the session synchronously, before the first suspension: the
         // `.task` that opened this chat reaches here in the same hop, so a
         // window closing the same session meanwhile sees it opening (#112).
-        if case .resume(let session) = mode { requestedStoredID = session.storedID }
+        switch mode {
+        case .resume(let session): requestedStoredID = session.storedID
+        case .bot(let profile, _): botProfile = profile
+        case .create(let cwd, _): newChat = NewChat(cwd: cwd)
+        }
         // A resume supersedes any text buffered or held from the previous
         // socket — the resume payload's inflight snapshot carries the whole
         // turn, so replaying stale events after it would duplicate content.
@@ -510,7 +547,6 @@ final class ChatController: Identifiable {
                 }
                 guard generation == beginGeneration else { return }
                 requestedStoredID = existing.resolvedID ?? existing.storedID
-                registryStoredID = existing.storedID
                 try await performResume(
                     SessionSummary(
                         json: .object([
@@ -1350,7 +1386,11 @@ final class ChatController: Identifiable {
         if failedCommands.contains(messageID), let command = SlashCommand(message.text) {
             let files = pendingUploads[messageID] ?? []
             discardFailed(messageID: messageID)
-            await trackingSubmission { await runSlash(command, attachments: files, replyTo: message.replyTo) }
+            await trackingSubmission {
+                await Self.$isCommandRetry.withValue(true) {
+                    await runSlash(command, attachments: files, replyTo: message.replyTo)
+                }
+            }
             return
         }
         store.setUserMessageState(id: messageID, .sending)

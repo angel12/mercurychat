@@ -369,16 +369,50 @@ struct MultiWindowChatTests {
         #expect(users(next).allSatisfy { $0.sendState == .failed })
         #expect(next.attachments.items.isEmpty && next.composerPrefill == nil)
 
+        // A retry that fails too keeps the bubble, file included.
+        let plan = { try #require(self.users(next).first { $0.text == "/plan this" }) }
+        await next.retrySend(messageID: try plan().id)
+        #expect(try plan().sendState == .failed && plan().attachments.map(\.filename) == ["n.txt"])
+        #expect(next.attachments.items.isEmpty && next.composerPrefill == nil)
+
         script.set("slash.exec", .result(["type": "send", "message": "make a plan"]))
         script.set(
             "file.attach",
             .result(["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]))
-        await next.retrySend(messageID: try #require(users(next).first { $0.text == "/plan this" }).id)
+        await next.retrySend(messageID: try plan().id)
         #expect(server.rpcRequests.last { $0.method == "slash.exec" }?.params["command"] == "plan this")
         #expect(
             server.rpcRequests.last { $0.method == "prompt.submit" }?.params["text"]
                 == "make a plan\n@file:/s/n.txt")
         #expect(users(next).filter { $0.sendState == .failed }.map(\.text) == ["/goal that"])
+    }
+
+    /// A new chat may never be listed, so the next one in its folder takes
+    /// what it failed to send, even if it closed while still opening.
+    @Test func theNextNewChatTakesAnUnsentFirstMessage() async throws {
+        let script = Script()
+        let gate = TestReplyGate()
+        let (model, _, cleanup) = try await connectedModel(script, createGate: gate)
+        defer { cleanup() }
+        let chat = try #require(model.openChat(profile: nil))
+        let opening = Task { await chat.begin(.create(cwd: "/work", title: Self.createTitle)) }
+        try #require(await gate.reached.wait())
+        chat.startSubmission { await chat.submit("read this", attachments: [Self.note]) }
+        let closed = model.closeChat(chat)
+        gate.open()
+        gate.open()
+        gate.open()
+        await opening.value
+        await closed?.value
+
+        func newChat(_ cwd: String) async throws -> ChatController {
+            let chat = try #require(model.openChat(profile: nil))
+            await chat.begin(.create(cwd: cwd, title: Self.createTitle))
+            return chat
+        }
+        #expect(users(try await newChat("/elsewhere")).isEmpty)
+        #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
+        #expect(users(try await newChat("/work")).map(\.text) == ["read this"])
     }
 
     /// An imported profile keeps its source's stored ids.
@@ -432,7 +466,7 @@ struct MultiWindowChatTests {
             .init(text: "hi", attachments: [], submissionID: id)
         }
         chat.restore(
-            .init(profile: nil, storedIDs: ["stored-a"], messages: [message("s1"), message("s2")], unusedFiles: []))
+            .init(key: .init(), messages: [message("s1"), message("s2")], unusedFiles: []))
         #expect(users(chat).map(\.sendState) == [.sent, .failed])
     }
 
