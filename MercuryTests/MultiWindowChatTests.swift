@@ -363,17 +363,17 @@ struct MultiWindowChatTests {
         gate.open()
         await closed?.value
 
-        // Not the files of a draft that was never sent.
+        // The draft's file stays a draft's.
         let next = try await resumedChat(model, "stored-a")
         #expect(Set(users(next).map(\.text)) == ["/plan this", "/goal that"])
         #expect(users(next).allSatisfy { $0.sendState == .failed })
-        #expect(next.attachments.items.isEmpty && next.composerPrefill == nil)
+        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerPrefill == nil)
 
         // A retry that fails too keeps the bubble, file included.
         let plan = { try #require(self.users(next).first { $0.text == "/plan this" }) }
         await next.retrySend(messageID: try plan().id)
         #expect(try plan().sendState == .failed && plan().attachments.map(\.filename) == ["n.txt"])
-        #expect(next.attachments.items.isEmpty && next.composerPrefill == nil)
+        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerPrefill == nil)
 
         script.set("slash.exec", .result(["type": "send", "message": "make a plan"]))
         script.set(
@@ -385,6 +385,80 @@ struct MultiWindowChatTests {
             server.rpcRequests.last { $0.method == "prompt.submit" }?.params["text"]
                 == "make a plan\n@file:/s/n.txt")
         #expect(users(next).filter { $0.sendState == .failed }.map(\.text) == ["/goal that"])
+    }
+
+    // MARK: Drafts
+
+    @Test func aDraftIsThereWhenItsChatIsOpenedAgain() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let quote = try #require(ReplyTarget(author: .assistant, text: "the answer", messageID: "m", rowID: 2))
+        let chat = try await resumedChat(model, "stored-a")
+        chat.composerText = "half a thou"
+        chat.replyTarget = quote
+        chat.attachments.items = [Self.note]
+        // Still being prepared as the chat closes.
+        #expect(chat.attachments.reserveSlots(1) == 1)
+        model.closeChat(chat)
+        chat.attachments.append(PendingAttachment(id: "late", filename: "late.txt", data: Data([1]), kind: .file))
+        chat.attachments.endPreparation()
+        #expect(model.hasWorkAtRisk)
+
+        #expect(try await resumedChat(model, "stored-b").draft == nil)
+        // Before the session answers, and once only.
+        let gate = TestReplyGate()
+        script.holdNextResume(of: "stored-a", gate)
+        let next = try #require(model.openChat(profile: nil))
+        let opening = Task { await next.begin(.resume(try session("stored-a"))) }
+        try #require(await gate.reached.wait())
+        #expect(next.composerText == "half a thou" && next.replyTarget == quote)
+        #expect(next.attachments.items.map(\.id) == ["n", "late"])
+        gate.open()
+        try await opening.value
+        next.composerText = ""
+        next.attachments.clear()
+        await model.closeChat(next)?.value
+        #expect(try await resumedChat(model, "stored-a").draft == nil)
+    }
+
+    @Test func eachWindowsDraftIsKept() async throws {
+        let (model, _, cleanup) = try await connectedModel(Script())
+        defer { cleanup() }
+        let one = try await resumedChat(model, "stored-a")
+        let two = try await resumedChat(model, "stored-a")
+        one.composerText = "one"
+        two.composerText = "two"
+        model.closeChat(one)
+        // A reconnect opens the session again under the text being written.
+        await two.begin(.resume(try session("stored-a")))
+        #expect(two.composerText == "two")
+        model.closeChat(two)
+        let next = try await resumedChat(model, "stored-a")
+        #expect(next.composerText == "two")
+        #expect(try await resumedChat(model, "stored-a").composerText == "one")
+    }
+
+    @Test func aNewChatsDraftWaitsInTheNextNewChatAndADeletedOnesIsDropped() async throws {
+        let (model, _, cleanup) = try await connectedModel(Script())
+        defer { cleanup() }
+        let fresh = try #require(model.openChat(profile: nil))
+        await fresh.begin(.create(cwd: nil, title: nil))
+        fresh.composerText = "first words"
+        model.closeChat(fresh)
+        let next = try #require(model.openChat(profile: nil))
+        await next.begin(.create(cwd: nil, title: nil))
+        #expect(next.composerText == "first words")
+        next.composerText = ""
+
+        let left = try await resumedChat(model, "stored-a")
+        left.composerText = "left before"
+        model.closeChat(left)
+        let shown = try await resumedChat(model, "stored-a")
+        shown.composerText = "on screen"
+        await model.deleteSession(try session("stored-a"))
+        await model.closeChat(shown)?.value
+        #expect(!model.hasWorkAtRisk)
     }
 
     /// /undo removed the prompt from the chat before handing its text back.

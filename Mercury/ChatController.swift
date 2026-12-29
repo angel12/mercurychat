@@ -60,10 +60,9 @@ final class ChatController: Identifiable {
     let status: SessionStatusStore
     @ObservationIgnored private let processMonitor: BackgroundProcessMonitor
 
-    /// The composer holds text the user hasn't sent. Kept current by ChatView;
-    /// a push tap for another server asks before discarding it.
-    var hasUnsentDraft = false
-    let attachments = ComposerAttachments()
+    /// What the composer holds. Leaving the chat keeps it as a `Draft`.
+    var composerText = ""
+    private(set) var attachments = ComposerAttachments()
 
     /// Runtime id — what RPCs take; recycled on backend restart.
     private(set) var runtimeID: String?
@@ -285,6 +284,37 @@ final class ChatController: Identifiable {
         releaseOpenWaiters()
     }
 
+    // MARK: Draft
+
+    /// What a closed chat's composer held, for the next chat on its session.
+    struct Draft {
+        var key: UnsentKey
+        var text: String
+        /// The tray itself, so a file still being prepared lands in it.
+        var attachments: ComposerAttachments
+        var replyTo: ReplyTarget?
+    }
+
+    /// Set by AppModel: takes the draft an earlier chat on this session left.
+    @ObservationIgnored var claimDraft: ((ChatController) -> Draft?)?
+
+    /// The composer's unsent text and files; nil when it has neither.
+    var draft: Draft? {
+        guard !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.items.isEmpty || attachments.isBusyPreparing
+        else { return nil }
+        return Draft(key: unsentKey, text: composerText, attachments: attachments, replyTo: replyTarget)
+    }
+
+    /// Only as the chat first opens: a reconnect doesn't bring in a draft
+    /// another window left since.
+    private func restoreDraft() {
+        guard runtimeID == nil, draft == nil, let draft = claimDraft?(self) else { return }
+        composerText = draft.text
+        attachments = draft.attachments
+        replyTarget = draft.replyTo
+    }
+
     // MARK: Unsent work
 
     struct NewChat: Equatable { var cwd: String? }
@@ -475,6 +505,7 @@ final class ChatController: Identifiable {
         case .bot(let profile, _): botProfile = profile
         case .create(let cwd, _): newChat = NewChat(cwd: cwd)
         }
+        restoreDraft()
         // A resume supersedes any text buffered or held from the previous
         // socket — the resume payload's inflight snapshot carries the whole
         // turn, so replaying stale events after it would duplicate content.

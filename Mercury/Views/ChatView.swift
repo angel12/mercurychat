@@ -137,7 +137,6 @@ private struct ChatContentView: View {
     @State private var isOnScreen = false
 
     private var titleOverride: String? { botContext?.displayTitle }
-    @State private var composerText = ""
     @State private var renameShown = false
     @State private var renameText = ""
     @State private var scroll = TranscriptScrollState()
@@ -219,16 +218,13 @@ private struct ChatContentView: View {
                 .modifier(QueueEditPresenter(controller: controller))
             TodoPanel(controller: controller, forceCollapsed: sharesComposerSpace)
             ComposerView(
-                controller: controller, text: $composerText, attachments: attachments)
+                controller: controller, text: $controller.composerText, attachments: attachments)
         }
         .overlay { dropTarget }
         .sheet(item: $playingClip) { attachment in
             ClipPlayerSheet(attachment: attachment) { [controller] attachment in
                 try await controller.playableClipURL(for: attachment)
             }
-        }
-        .onChange(of: composerText) { _, text in
-            controller.hasUnsentDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         // Slash commands that need the view: bare /model or /reasoning open
         // the settings, /undo hands back a draft, /new opens a fresh chat.
@@ -241,11 +237,11 @@ private struct ChatContentView: View {
             guard let prefill else { return }
             controller.composerPrefill = nil
             // Typed while the command ran: keep it, and show the other text.
-            guard composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard controller.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 controller.store.appendNotice("Kept your new draft. The earlier text was:\n\(prefill)")
                 return
             }
-            composerText = prefill
+            controller.composerText = prefill
         }
         .onAppear {
             isOnScreen = true
