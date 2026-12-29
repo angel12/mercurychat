@@ -1433,8 +1433,16 @@ final class ChatController: Identifiable {
     private func runSlash(
         _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, aliasDepth: Int = 0
     ) async {
-        if !attachments.isEmpty, await refusesFiles(command) {
-            giveBack(command, attachments: attachments)
+        do {
+            if !attachments.isEmpty, try await refusesFiles(command) {
+                giveBack(command, attachments: attachments)
+                return
+            }
+        } catch {
+            // Not known to take them, so not run: it might drop them.
+            composerPrefill = "/\(command.commandText)"
+            self.attachments.putBack(attachments)
+            store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
             return
         }
         guard await runSlashCommand(command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth),
@@ -1460,11 +1468,10 @@ final class ChatController: Identifiable {
         store.appendNotice("/\(command.name) can't take attachments here, so it wasn't run.")
     }
 
-    private func refusesFiles(_ command: SlashCommand) async -> Bool {
+    private func refusesFiles(_ command: SlashCommand) async throws -> Bool {
         if Self.commandsRunWithoutFiles.contains(command.name) { return true }
         guard Self.commandsRunWithFiles.contains(command.name) else { return false }
-        // If asking fails, so does running it, and that says why.
-        return await (try? connection.commandsTakeFiles()) == false
+        return try await !connection.commandsTakeFiles()
     }
 
     /// Run a command that takes files itself. False when its files still have
@@ -1494,7 +1501,7 @@ final class ChatController: Identifiable {
         } catch let error as HermesError where error.commandRefusingAttachments != nil {
             // Nothing ran, and the server names what the command stands for.
             guard let resolved = error.commandRefusingAttachments,
-                resolved == "btw" || Self.commandsRunWithoutFiles.contains(resolved)
+                Self.commandsRunWithFiles.contains(resolved) || Self.commandsRunWithoutFiles.contains(resolved)
             else { return nil }
             giveBack(command, attachments: attachments)
             return true

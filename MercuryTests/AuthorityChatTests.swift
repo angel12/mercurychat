@@ -225,6 +225,28 @@ struct AuthorityChatTests {
         #expect(chat.composerPrefill == "/btw this one?")
     }
 
+    /// The server never said whether it takes files: an older one would take
+    /// the question and drop them, so it isn't asked.
+    @Test func aCommandWhoseFileCheckFailsIsNotRun() async throws {
+        let script = Script()
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let gate = TestReplyGate()
+        defer { gate.open() }
+        script.set("runtime.describe", .held(.result([:]), gate))
+
+        let sent = Task { await chat.submit("/btw this one?", attachments: [Self.image]) }
+        try #require(await gate.reached.wait())
+        script.set("runtime.describe", .result(["capabilities": ["slash-exec-attachments-v1"]]))
+        server.dropSockets()
+        await sent.value
+        #expect(requests(server, "image.attach_bytes").isEmpty)
+        #expect(requests(server, "prompt.btw").isEmpty)
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+        #expect(chat.composerPrefill == "/btw this one?")
+        #expect(notices(chat).contains { $0?.hasPrefix("/btw failed: ") == true })
+    }
+
     /// The server refuses the files before it runs anything, so the command
     /// runs once, without them.
     @Test func aUserCommandThatTakesNoFilesStillRuns() async throws {
