@@ -508,12 +508,12 @@ final class ChatController: Identifiable {
     /// instead of `try?`-swallowing it (#16).
     private static func fetchPage(
         _ connection: HermesConnection, storedID: String, offset: Int, beforeCursor: String? = nil,
-        profile: String?
+        limit: Int = pageSize, profile: String?
     ) async -> Result<TranscriptPage, Error> {
         do {
             return .success(
                 try await connection.rest.sessionMessages(
-                    storedID: storedID, limit: pageSize, offset: offset,
+                    storedID: storedID, limit: limit, offset: offset,
                     order: "latest", beforeCursor: beforeCursor, profile: profile))
         } catch {
             return .failure(error)
@@ -543,12 +543,14 @@ final class ChatController: Identifiable {
     }
 
     /// Another device's reply starts without its quote: read it from the
-    /// stored row. Nothing else on the page is used, so a turn that has
+    /// stored row, which a long turn's tool rows can push far back (500 is the
+    /// server's largest page). Nothing else on the page is used, so a turn that has
     /// started since is left alone.
     private func loadReply(rowID: Int) async {
         guard let storedID,
             case .success(let page) = await Self.fetchPage(
-                connection, storedID: storedID, offset: 0, profile: effectiveProfile ?? profile)
+                connection, storedID: storedID, offset: 0, limit: 500,
+                profile: effectiveProfile ?? profile)
         else { return }
         store.adoptReply(from: page.messages, rowID: rowID)
     }
@@ -1126,7 +1128,7 @@ final class ChatController: Identifiable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if attachments.isEmpty, let command = SlashCommand(trimmed) {
-            await runSlash(command)
+            await runSlash(command, replyTo: replyTarget)
             return
         }
         let echoed = attachments.map(Self.echoAttachment(for:))
@@ -1360,6 +1362,11 @@ final class ChatController: Identifiable {
                 store.appendNotice(
                     "Another app or bot is running a turn in this chat. Your message is queued behind it and runs once that turn ends."
                 )
+                // Hermes hands over only the text.
+                if replyTo != nil, !receipt.droppedReply {
+                    store.setReply(of: echoID, to: nil)
+                    store.appendNotice("The quote couldn't be queued with it, so your message goes without it.")
+                }
             }
             if status == "redirected" || status == "steered" { store.noteJoinedTurn(echoID) }
             switch status {
@@ -1396,7 +1403,9 @@ final class ChatController: Identifiable {
     /// Run a composer slash command the way Desktop does (hermes v0.23):
     /// `slash.exec`, falling back to `command.dispatch`, and act on the
     /// directive it returns. A few commands are the client's job.
-    private func runSlash(_ command: SlashCommand, aliasDepth: Int = 0) async {
+    /// `replyTo` goes with the prompt a command sends; any other command
+    /// leaves it in the composer.
+    private func runSlash(_ command: SlashCommand, replyTo: ReplyTarget?, aliasDepth: Int = 0) async {
         // Apply the same policy to typed commands and expanded aliases.
         if isCanonicalBotChat, BotChatPolicy.isCompactCommand(command) {
             await runCanonicalCompact()
@@ -1423,13 +1432,15 @@ final class ChatController: Identifiable {
         }
         do {
             let outcome = try await connection.runSlash(sessionID: runtimeID, command: command)
-            await apply(outcome, of: command, aliasDepth: aliasDepth)
+            await apply(outcome, of: command, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
             store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
         }
     }
 
-    private func apply(_ outcome: SlashOutcome, of command: SlashCommand, aliasDepth: Int) async {
+    private func apply(
+        _ outcome: SlashOutcome, of command: SlashCommand, replyTo: ReplyTarget?, aliasDepth: Int
+    ) async {
         switch outcome {
         case .output(let text):
             let body = text.trimmingCharacters(in: .newlines)
@@ -1443,7 +1454,7 @@ final class ChatController: Identifiable {
                 store.appendNotice("/\(command.name): alias loop", level: .error)
                 return
             }
-            await runSlash(next, aliasDepth: aliasDepth + 1)
+            await runSlash(next, replyTo: replyTo, aliasDepth: aliasDepth + 1)
         case .prefill(let message, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
             composerPrefill = message
@@ -1456,7 +1467,9 @@ final class ChatController: Identifiable {
             // A skill's message is the expanded skill body, written for the
             // model: the bubble shows the invocation instead.
             let shown = display ?? message
-            let echoID = store.appendUserMessage(shown, attachments: [], state: .sending)
+            let echoID = store.appendUserMessage(
+                shown, attachments: [], state: .sending, replyTo: replyTo)
+            if replyTarget == replyTo { replyTarget = nil }
             if shown != message { promptTextForEcho[echoID] = message }
             await dispatch(text: message, echoID: echoID)
         }

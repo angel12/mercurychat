@@ -76,6 +76,21 @@ struct SlashCommandControllerTests {
         #expect(chatUserMessages(chat).first?.sendState == .sent)
     }
 
+    @Test func aSkillTakesTheReply() async throws {
+        let script = LegacyChatScript()
+        script.set("slash.exec", .result(["type": "skill", "name": "work", "message": "BODY", "display": "/work"]))
+        script.set("prompt.submit", .result(["status": "streaming"]))
+        let (chat, server, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+        chat.replyTarget = ReplyTarget(author: .assistant, text: "the answer", messageID: "m1", rowID: 2)
+
+        await chat.submit("/work")
+
+        #expect(requests(server, "prompt.submit").last?.params["reply_to"]?["excerpt"] == "the answer")
+        #expect(chatUserMessages(chat).first?.replyTo?.excerpt == "the answer")
+        #expect(chat.replyTarget == nil)
+    }
+
     @Test func retryingAFailedSkillResendsTheBody() async throws {
         let script = LegacyChatScript()
         script.set(
@@ -155,6 +170,20 @@ struct SlashCommandControllerTests {
 
         #expect(chatUserMessages(chat).first?.sendState == .queued)
         #expect(notices(chat).contains { $0.text.contains("queued behind it") })
+    }
+
+    /// Hermes forwards only the text.
+    @Test func aForwardedReplySaysItLostItsQuote() async throws {
+        let script = LegacyChatScript()
+        script.set("prompt.submit", .result(["status": "queued", "admission_id": "a1", "forwarded": true]))
+        let (chat, _, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+        chat.replyTarget = ReplyTarget(author: .assistant, text: "the answer", messageID: "m1", rowID: 2)
+
+        await chat.submit("why?")
+
+        #expect(chatUserMessages(chat).first?.replyTo == nil)
+        #expect(notices(chat).contains { $0.text.contains("goes without it") })
     }
 
     @Test func unconfirmedForwardOffersNoRetry() async throws {

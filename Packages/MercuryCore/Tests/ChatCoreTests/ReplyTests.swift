@@ -73,13 +73,34 @@ struct ReplyTests {
         #expect(users(store).map { $0.replyTo?.excerpt } == ["the earlier answer", nil])
     }
 
-    @Test func aPlainPromptFromAnotherDeviceNeedsNoRead() {
+    /// Resume doesn't say what a waiting prompt quotes.
+    @Test func aQueuedReplyRestoredAfterARelaunchGetsItsQuote() {
         let store = TranscriptStore()
-        store.apply(event("message.start", #"{"turn_id":"t1","user_text":"hi","user_submission_id":"d1"}"#))
+        store.restoreQueuedPrompt("why?")
+        store.apply(event("message.start", #"{"user_text":"why?","user_prompt_deferred":true}"#))
+        store.setRunning(false)
+        #expect(store.takeIncompletePromptRow() == nil)
         store.apply(event(
             "message.complete",
             #"{"text":"ok","persisted_turn":{"row_ids":[5,6],"complete":true,"user_row_id":5,"final_assistant_row_id":6}}"#))
-        store.setRunning(false)
-        #expect(store.takeIncompletePromptRow() == nil)
+        #expect(users(store).count == 1)
+        #expect(store.takeIncompletePromptRow() == 5)
+    }
+
+    @Test func aResumedReplyLeavesAnEarlierMessageWithTheSameTextAlone() {
+        let store = TranscriptStore()
+        store.hydrate(transcriptRows(#"[{"id":5,"role":"user","content":"Try again"}]"#))
+        store.restoreInflight(user: "Try again", replyTo: quote, assistant: "", streaming: true)
+        #expect(users(store).map { $0.replyTo } == [nil, quote])
+    }
+
+    /// The legacy wire joins queued prompts without naming them; a reply waits
+    /// for a turn of its own.
+    @Test func anothersBatchDoesNotTakeAQueuedReply() {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        store.appendUserMessage("one", state: .queued, replyTo: quote)
+        store.apply(event("message.start", #"{"user_text":"one\n\ntwo"}"#))
+        #expect(users(store).map(\.text) == ["one", "one\n\ntwo"])
     }
 }

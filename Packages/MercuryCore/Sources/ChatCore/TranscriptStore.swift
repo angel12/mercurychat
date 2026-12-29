@@ -85,9 +85,9 @@ public final class TranscriptStore {
     /// The bubbles drawn for other devices' prompts, and the submission each
     /// was drawn from: this device's own when a batch starts with its send.
     private var peerPrompts: [String: String?] = [:]
-    /// The bubble drawn from a start that left something out (a reply's quote,
-    /// say), until its stored row is known.
-    private var incompletePeerPrompt: String?
+    /// The bubble whose start left something out that it doesn't show (a
+    /// reply's quote, say), until its stored row is known.
+    private var incompletePrompt: String?
     /// Bubbles whose prompts ran as one turn, and the text they ran as: the
     /// server stores one user row for all of them.
     private var joinedPrompts: [(echoes: [String], text: String)] = []
@@ -646,7 +646,11 @@ public final class TranscriptStore {
             let sentText = sent.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let existing = items.lastIndex(where: { item in
                 guard case .user(let m) = item, m.sendState == .sent,
-                    waitingRow(forEcho: m.id) == nil else { return false }
+                    waitingRow(forEcho: m.id) == nil,
+                    // A stored row has its own quote: without this one, it is
+                    // an earlier message with the same text.
+                    replyTo == nil || m.rowID == nil || m.replyTo == replyTo
+                else { return false }
                 return m.text == user
                     || m.text == sent.text
                         // A staged image is on the bubble but not in the text.
@@ -878,12 +882,13 @@ public final class TranscriptStore {
         items[index] = .user(message)
     }
 
-    /// The stored row of another device's prompt that was drawn without all of
-    /// it, once its turn has ended. Reported once.
+    /// The stored row of a prompt that was drawn without all of it, once its
+    /// turn has ended. Reported once.
     public func takeIncompletePromptRow() -> Int? {
-        guard !running, let id = incompletePeerPrompt else { return nil }
-        incompletePeerPrompt = nil
-        return items.first { $0.id == id }?.rowID
+        guard !running, let id = incompletePrompt, let rowID = items.first(where: { $0.id == id })?.rowID
+        else { return nil }
+        incompletePrompt = nil
+        return rowID
     }
 
     /// Give a prompt drawn at its start the quote its stored row has.
@@ -1029,6 +1034,12 @@ public final class TranscriptStore {
                 markPromptStarted(id)
                 setUserMessageState(id: id, .sent)
             }
+            // A queued reply restored after a relaunch has no quote yet.
+            if prompt.isDeferred, !prompt.isBatch, let id = ids.first,
+                echoes.contains(where: { $0.id == id && $0.replyTo == nil })
+            {
+                incompletePrompt = id
+            }
             let moved = moveBelowPeerPrompts(ids)
             let bubbles = ids + (rest.map { [drawPeerPrompt($0)] } ?? [])
             if bubbles.count > 1 { joinedPrompts.append((bubbles, prompt.text)) }
@@ -1058,7 +1069,8 @@ public final class TranscriptStore {
             var rest = prompt
             let joined = echoes.filter { echo in
                 // The authority joins only what it admitted.
-                guard echo.sendState != .failed,
+                // Replies always run alone.
+                guard echo.sendState != .failed, echo.replyTo == nil,
                     prompt.submissionID == nil || echoAdmissions[echo.id] != nil || !bound.contains(echo.id)
                 else { return false }
                 return (!echo.text.isEmpty || !echo.attachments.isEmpty) && rest.remove(caption(echo))
@@ -1101,7 +1113,7 @@ public final class TranscriptStore {
         items.append(.user(UserMessage(id: id, text: prompt.text, attachments: prompt.attachments, timestamp: clock())))
         peerPrompts[id] = prompt.submissionID
         // Joined sends are never replies.
-        incompletePeerPrompt = prompt.isDeferred && !prompt.isBatch ? id : nil
+        incompletePrompt = prompt.isDeferred && !prompt.isBatch ? id : nil
         if let submissionID = prompt.submissionID, promptSubmissions[submissionID] == nil { promptSubmissions[submissionID] = id }
         lastError = nil
         return id
