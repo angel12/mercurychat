@@ -127,7 +127,8 @@ struct LivePromptTests {
         finish(store, reply: "two")
         store.apply(start(#""turn_id":"t3","user_text":"mine""#))
         #expect(users(store).first { $0.id == echo }?.sendState == .sent)
-        #expect(users(store).count == 3)
+        // Drawn where it runs, below the prompt that ran before it.
+        #expect(texts(store) == ["u:first", "a:one", "u:theirs", "a:two", "u:mine", "a:"])
     }
 
     @Test func anEditedQueuedPromptIsStillOurs() {
@@ -176,18 +177,13 @@ struct LivePromptTests {
 
     // MARK: Prompts the frame doesn't fully carry
 
-    @Test func aDeferredPromptShowsAndAsksForItsStoredRow() {
+    /// Deferred only for its quote, which Mercury doesn't show.
+    @Test func aQuotedReplyNeedsNoReload() {
         let store = TranscriptStore()
         store.apply(start(
             #""turn_id":"t1","user_text":"yes","user_submission_id":"s1","user_prompt_deferred":true"#))
         #expect(users(store).map(\.text) == ["yes"])
-        #expect(store.takeStoredPromptRequest())
         #expect(!store.takeStoredPromptRequest())
-        finish(store, reply: "ok")
-        // The stored row reads differently, and still replaces the bubble.
-        store.hydrate(transcriptRows(
-            #"[{"id":1,"role":"user","content":"> quoted\nyes","display_metadata":{"submission_id":"s1"}},{"id":2,"role":"assistant","content":"ok"}]"#))
-        #expect(texts(store) == ["u:> quoted\nyes", "a:ok"])
     }
 
     @Test func aPromptTooLongForTheFrameIsReadFromHistory() {
@@ -212,12 +208,50 @@ struct LivePromptTests {
         #expect(texts(store) == ["u:one\n\ntwo", "a:both"])
     }
 
-    @Test func aBatchHoldingAnotherDevicesSendIsReadFromHistory() {
+    /// `hermes serve` joins queued sends too, but names no sender or batch.
+    @Test func theLegacyWiresJoinedSendsStayOurs() {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        for text in ["one", "two"] { store.appendUserMessage(text, state: .queued) }
+        store.apply(start(#""turn_id":"t2","user_text":"one\n\ntwo""#))
+        #expect(texts(store) == ["u:one", "u:two", "a:"])
+        #expect(users(store).allSatisfy { $0.sendState == .sent })
+        #expect(!store.takeStoredPromptRequest())
+    }
+
+    @Test(arguments: [
+        (#""user_text":"one\n\ntheirs","user_submission_id":"s1""#),
+        (#""user_text":"theirs\n\none","user_submission_id":"theirs""#),
+    ])
+    func aBatchShowsOnlyWhatIsntHereAndIsReadFromHistory(_ fields: String) {
         let store = TranscriptStore()
         store.bindEcho(store.appendUserMessage("one", state: .queued), submissionID: "s1")
         store.apply(start(
-            #""turn_id":"t1","user_text":"one\n\ntheirs","user_submission_id":"s1","user_prompt_deferred":true,"user_prompt_batch":true"#))
-        #expect(users(store).map(\.text) == ["one"])
+            #""turn_id":"t1",\#(fields),"user_prompt_deferred":true,"user_prompt_batch":true"#))
+        #expect(users(store).map(\.text) == ["one", "theirs"])
         #expect(store.takeStoredPromptRequest())
+    }
+
+    @Test func aSteerThatJoinedATurnDoesntHideALaterPrompt() {
+        let store = TranscriptStore()
+        store.markPromptStarted(store.appendUserMessage("focus"))
+        finish(store, reply: "ok")
+        store.apply(start(#""turn_id":"t2","user_text":"focus""#))
+        #expect(users(store).count == 2)
+    }
+
+    @Test func aFailedLegacySendThatRanIsSentNotDuplicated() {
+        let store = TranscriptStore()
+        store.appendUserMessage("hi", state: .failed)
+        store.apply(start(#""turn_id":"t1","user_text":"hi""#))
+        #expect(users(store).map(\.sendState) == [.sent])
+    }
+
+    @Test func aResumeMatchesAPromptDrawnWithItsFile() {
+        let store = TranscriptStore()
+        store.apply(start(#""turn_id":"t1","user_text":"look\n@file:/tmp/a.txt""#))
+        store.restoreInflight(user: "look\n@file:/tmp/a.txt", assistant: "", streaming: true)
+        #expect(users(store).map(\.text) == ["look"])
+        #expect(users(store).first?.attachments.count == 1)
     }
 }

@@ -540,6 +540,22 @@ final class ChatController: Identifiable {
         await loadFirstPage(replacingLive: true)
     }
 
+    /// `reloadHistory` once a turn has ended. A page asked for before a newer
+    /// turn started may not hold it: that page leaves live rows alone, and the
+    /// history is read again when the newer turn is over.
+    private func reloadHistoryAfterTurn() async {
+        let generation = beginGeneration
+        while generation == beginGeneration {
+            let turns = store.startedTurns
+            await reloadHistory()
+            if turns == store.startedTurns { return }
+            if store.running {
+                refetchWhenTurnEnds = true
+                return
+            }
+        }
+    }
+
     /// Fetch the newest transcript page and hydrate the store from it.
     /// `hydrate` replaces the whole hydrated prefix, so older pages already
     /// prepended go too; paging restarts from this page. A failure resets
@@ -550,6 +566,7 @@ final class ChatController: Identifiable {
         guard let storedID, replacingLive || !isLoading else { return }
         let generation = beginGeneration
         let history = historyGeneration
+        let turns = store.startedTurns
         // An open in flight owns `isLoading` (and its progress row).
         let ownsLoading = openingGeneration != beginGeneration
         isLoading = true
@@ -562,8 +579,10 @@ final class ChatController: Identifiable {
             connection, storedID: storedID, offset: 0,
             profile: effectiveProfile ?? profile)
         guard generation == beginGeneration, history == historyGeneration else { return }
-        // Preserve live rows if a turn started during the rewind or fetch.
-        applyFirstPage(page, replacingLive: replacingLive && !store.running)
+        // Preserve live rows if a turn started during the rewind or fetch,
+        // even one that is over by now.
+        applyFirstPage(
+            page, replacingLive: replacingLive && !store.running && turns == store.startedTurns)
     }
 
     private func applyFirstPage(_ page: Result<TranscriptPage, Error>, replacingLive: Bool) {
@@ -1038,7 +1057,7 @@ final class ChatController: Identifiable {
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
-            Task { await reloadHistory() }
+            Task { await reloadHistoryAfterTurn() }
         }
         if let change = SessionHistoryChange(event: event) {
             // Another viewer rewound (checkpoint restore, /undo), reset or
@@ -1167,7 +1186,19 @@ final class ChatController: Identifiable {
         await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
     }
 
+    /// One id per user send, kept across its retries.
+    private func submissionID(forEcho echoID: String) -> String {
+        if let held = submissionIDs[echoID] { return held }
+        let minted = UUID().uuidString.lowercased()
+        submissionIDs[echoID] = minted
+        store.bindEcho(echoID, submissionID: minted)
+        return minted
+    }
+
     private func dispatch(text: String, echoID: String) async {
+        // Named before it waits its turn to go out: a prompt another device
+        // starts meanwhile can read the same.
+        _ = submissionID(forEcho: echoID)
         let previous = sendQueue
         let task = Task { [previous] in
             await previous?.value
@@ -1197,9 +1228,7 @@ final class ChatController: Identifiable {
             return
         }
         let attachments = pendingUploads[echoID] ?? []
-        let submissionID = submissionIDs[echoID] ?? UUID().uuidString.lowercased()
-        submissionIDs[echoID] = submissionID
-        store.bindEcho(echoID, submissionID: submissionID)
+        let submissionID = submissionID(forEcho: echoID)
         do {
             // Submitting while busy doesn't error: the server queues,
             // redirects, or steers per its busy-input policy and says which
@@ -1321,6 +1350,7 @@ final class ChatController: Identifiable {
                     "Another app or bot is running a turn in this chat. Your message is queued behind it and runs once that turn ends."
                 )
             }
+            if status == "redirected" || status == "steered" { store.markPromptStarted(echoID) }
             switch status {
             case "redirected":
                 store.appendNotice("Redirecting the current turn to your message…")
