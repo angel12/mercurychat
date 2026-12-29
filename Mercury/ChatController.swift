@@ -346,7 +346,7 @@ final class ChatController: Identifiable {
     /// Only as the chat first opens: a reconnect doesn't bring in a draft
     /// another window left since.
     private func restoreDraft() {
-        guard runtimeID == nil, draft == nil, let draft = claimDraft?(self) else { return }
+        guard runtimeID == nil, draft == nil, textJustSent == nil, let draft = claimDraft?(self) else { return }
         composerText = draft.text
         attachments = draft.attachments
         replyTarget = draft.replyTo

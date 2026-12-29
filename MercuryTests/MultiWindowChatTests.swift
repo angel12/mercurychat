@@ -502,7 +502,12 @@ struct MultiWindowChatTests {
         two.attachments.endPreparation()
         let next = try await resumedChat(model, "stored-a")
         #expect(next.composerText == "one")
+
         next.composerText = ""
+        next.attachments.reserveSlots(1)
+        await model.closeChat(next)?.value
+        #expect(model.hasWorkAtRisk)
+        next.attachments.endPreparation()
         #expect(!model.hasWorkAtRisk)
     }
 
