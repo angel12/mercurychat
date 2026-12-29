@@ -94,7 +94,7 @@ final class ComposerAttachments {
     }
 
     /// Clips from a saved draft have no copy to play yet. One sent before
-    /// its copy is ready is fetched from the server instead.
+    /// its copy is ready can't be played until the chat is opened again.
     func makeClipsPlayable() {
         for item in items where item.kind.isClip && item.localURL == nil {
             Task {
