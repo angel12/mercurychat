@@ -147,6 +147,7 @@
 		9F4B8D354F281AC44DEF9CB3 /* MercuryKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6A2149E41114F3E415ACCC47 /* MercuryKit */; };
 		9F97E5F0036929F34943F835 /* VoiceIntentHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C17B80A09E006187AB219BD /* VoiceIntentHostTests.swift */; };
 		A03A96E645005E57AA128D46 /* SessionActivityTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABFDFC2421CA8F76AEA0ABBE /* SessionActivityTracker.swift */; };
+		A0A4838A88543544B0BB8754 /* MacPresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BC1BB639DC4705C921BCAD9 /* MacPresence.swift */; };
 		A0BF0BAC06D5EF163781F5E0 /* VoiceIntentEntities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42A1E4935A3AB6773E6E20FF /* VoiceIntentEntities.swift */; };
 		A13AC4FAFCA7F638095C7F77 /* AppModelChatLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5220C37E1E54AD412B7EC6C /* AppModelChatLifecycleTests.swift */; };
 		A192F0F24B8BBE990A4CFA97 /* MercuryWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84FE4E33B4C3430B2090FDA9 /* MercuryWidgetsBundle.swift */; };
@@ -341,6 +342,7 @@
 		7890DB5C5944905AC8A820DE /* R33ServerRequestPromptTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R33ServerRequestPromptTests.swift; sourceTree = "<group>"; };
 		7A3E9A556ED764A655CD5EA9 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
 		7B9DD001247C04AD1EED0C86 /* MarkdownBlocksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownBlocksTests.swift; sourceTree = "<group>"; };
+		7BC1BB639DC4705C921BCAD9 /* MacPresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPresence.swift; sourceTree = "<group>"; };
 		7E33FC2743C37A55EBBA5EB8 /* NewBotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewBotTests.swift; sourceTree = "<group>"; };
 		7E3C38EF6BEC0AD3D9BA0847 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		7F21A1AC8C5FFD5B691B0C01 /* HermesTestServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HermesTestServer.swift; sourceTree = "<group>"; };
@@ -674,6 +676,7 @@
 			isa = PBXGroup;
 			children = (
 				113C2A16E45FC509EAB0D18F /* AppDelegate.swift */,
+				7BC1BB639DC4705C921BCAD9 /* MacPresence.swift */,
 				26F0A1567A15C6816DB59D53 /* PushCoordinator.swift */,
 				E38A6BAE2FEBF621E2A090C2 /* PushSettings.swift */,
 				CD6FD450217A735105CD8110 /* PushSystem.swift */,
@@ -961,6 +964,7 @@
 				6C581D209F0763A1135AEA10 /* ImagePasteboardReader.swift in Sources */,
 				56A1328C31F8F4CCFF7AC6DB /* InboxView.swift in Sources */,
 				B5BCA40DDF0F749E0BD1D690 /* KeepScreenAwake.swift in Sources */,
+				A0A4838A88543544B0BB8754 /* MacPresence.swift in Sources */,
 				257EFBACB7807D64FF46BCA1 /* MarkdownBlocks.swift in Sources */,
 				02E59D6EAC2D52AFED5B17A4 /* MarkdownText.swift in Sources */,
 				003BB02CEE04C82DE745C92D /* MercuryApp.swift in Sources */,
@@ -1490,7 +1494,7 @@
 			repositoryURL = "https://github.com/angel12/mercurykit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.18.0;
+				version = 0.19.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

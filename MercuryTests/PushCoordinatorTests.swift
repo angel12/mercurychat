@@ -472,7 +472,51 @@ struct PushCoordinatorTests {
         #expect(h.coordinator.profileStatus["default"] == .paired)
         #expect(!h.coordinator.supportsSessionScope)
         await h.coordinator.setSessionScope(.owned, server: h.rest)
-        #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server to use this"))
+        #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server and restart its gateway to use this"))
+        // Still so after a sync: the plugin goes on sending every session.
+        await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server and restart its gateway to use this"))
+    }
+
+    @Test func pairingWithTheAwayScopeEndsUpInIt() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        await h.coordinator.setSessionScope(.ownedOrAway, server: h.rest)
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        #expect(h.backend.scope(of: try h.pairedDevice("default")) == "owned_or_away")
+        #expect(h.coordinator.profileStatus["default"] == .paired)
+    }
+
+    /// The plugin refuses a pairing that names a scope it doesn't know. The phone must still be
+    /// paired, say what is missing, and get the scope once the server is updated.
+    @Test func aPluginWithoutTheAwayScopeStillPairs() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.supportsAwayScope = false
+        await h.coordinator.setSessionScope(.ownedOrAway, server: h.rest)
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let device = try #require(h.backend.deviceIDs(profile: "default").first)
+        #expect(h.backend.scope(of: device) == "owned")
+        #expect(h.coordinator.profileStatus["default"]
+            == .error("Update Mercury Push on the server and restart its gateway to use this"))
+        h.backend.supportsAwayScope = true
+        await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.backend.scope(of: device) == "owned_or_away")
+        #expect(h.coordinator.profileStatus["default"] == .paired)
+    }
+
+    /// Pairing starts as `.owned`; losing the read that follows must not pass for the away scope.
+    @Test func aFailedReadAfterPairingIsRetried() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.failReads = true
+        await h.coordinator.setSessionScope(.ownedOrAway, server: h.rest)
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        guard case .error = h.coordinator.profileStatus["default"] else {
+            Issue.record("expected an error, got \(String(describing: h.coordinator.profileStatus["default"]))")
+            return
+        }
+        h.backend.failReads = false
+        await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.coordinator.profileStatus["default"] == .paired)
+        #expect(h.backend.scope(of: try h.pairedDevice("default")) == "owned_or_away")
     }
 
     @Test func syncRetriesAFailedScopeChange() async throws {

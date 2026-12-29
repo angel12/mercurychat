@@ -1,13 +1,13 @@
 {
-  "originHash" : "4015ec1bee9774d0ec81029223aff1e8f0f065fe5e83b583198f799d50f9d187",
+  "originHash" : "5745340a64489d2be241050a55a0622eda83f2268366318d2f34933651bafe6a",
   "pins" : [
     {
       "identity" : "mercurykit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/angel12/mercurykit",
       "state" : {
-        "revision" : "a2d71e47c0c96b4a9c2412c0548820536e36a335",
-        "version" : "0.18.0"
+        "revision" : "5f211e4d73cf5e6b230865ae74ab1b60560e4080",
+        "version" : "0.19.0"
       }
     }
   ],

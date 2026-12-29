@@ -34,11 +34,14 @@ final class AppModel {
         didSet {
             if case .ready = phase {
                 releaseReadyWaiters(true)
+                onConnectionReady?()
                 // Back on a live socket: a later drop is a real one.
                 if holdsReconnectBanner { releaseReconnectBanner() }
             }
         }
     }
+    /// Set by the Mac app: the connection came up, first time or after a drop.
+    @ObservationIgnored var onConnectionReady: (() -> Void)?
     private(set) var serverStatus: ServerStatus?
     private(set) var endpoint: ServerEndpoint?
     var connectError: String?
@@ -789,12 +792,21 @@ final class AppModel {
             clientIdentity: ClientIdentity(
                 name: "mercury-chat",
                 version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
-                    as? String))
+                    as? String,
+                kind: Self.clientKind))
         self.connection = connection
         startUpdatePump(connection, credentialsToSave: credentials)
         startPathMonitor()
         await connection.start()
     }
+
+    /// On a Mac, input here counts as being at the computer, which keeps a phone set to notify
+    /// "when I'm away" quiet (`MacPresence`).
+    #if os(macOS)
+        private static let clientKind = "desktop"
+    #else
+        private static let clientKind = "mobile"
+    #endif
 
     /// Sign in to a gated server with the pending password provider, then
     /// connect with the minted tokens.

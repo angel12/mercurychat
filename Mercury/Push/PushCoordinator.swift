@@ -395,16 +395,19 @@ final class PushCoordinator {
         _ profile: String, server: HermesRESTClient, choice: ServerPushSettings, gen: Int
     ) async throws {
         setStatus(profile, .pairing, gen)
+        // A plugin from before `.ownedOrAway` refuses the whole pairing over it. Pair as `.owned`,
+        // so its sessions notify in any case; `reconcileScope` then asks for the user's choice.
         _ = try await pairing.pair(
             server: server, profile: profile, deviceName: system.deviceName, preferences: choice.preferences,
-            sessionScope: choice.sessionScope)
+            sessionScope: choice.sessionScope == .ownedOrAway ? .owned : choice.sessionScope)
+        // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
+        // scope); one read of the device can. If either step fails the device may not have the
+        // scope the settings show: that shows as an error, and the next sync retries.
+        guard case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile)
+        else { throw PushDevicesError.deviceNotFound }
+        try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
         setStatus(profile, .paired, gen)
         confirm(profile, gen)
-        // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
-        // scope); one read of the device can. Not worth failing a pairing that succeeded.
-        if case .paired(let device)? = try? await pairing.syncPairing(server: server, profile: profile) {
-            try? await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
-        }
     }
 
     /// Records whether `device`'s plugin supports session scopes and, when it does, puts the
@@ -414,6 +417,8 @@ final class PushCoordinator {
     ) async throws {
         guard let current = device.sessionScope else {
             if gen == generation { scopeSupportedProfiles.remove(profile) }
+            // This plugin sends every session, whatever it was asked for.
+            if scope != .all { throw PushDevicesError.featureUnsupported }
             return
         }
         if gen == generation { scopeSupportedProfiles.insert(profile) }
@@ -456,7 +461,7 @@ final class PushCoordinator {
         case .relayURLInvalid?:
             return "The server's Mercury Push relay setting is invalid"
         case .featureUnsupported?:
-            return "Update Mercury Push on the server to use this"
+            return "Update Mercury Push on the server and restart its gateway to use this"
         case .unauthorized?:
             return "Sign in to the server again"
         default:

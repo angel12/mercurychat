@@ -69,10 +69,15 @@
                                     if model.push.supportsSessionScope {
                                         Picker("Sessions that notify me", selection: Binding(
                                             get: { choice.sessionScope },
-                                            set: { scope in run { await model.push.setSessionScope(scope, server: rest) } })
+                                            set: { scope in run {
+                                                await model.push.setSessionScope(scope, server: rest)
+                                                // Clears an earlier scope's error once this one is in place.
+                                                await model.syncPush()
+                                            } })
                                         ) {
                                             Text("All sessions").tag(PushSessionScope.all)
                                             Text("Only this device's").tag(PushSessionScope.owned)
+                                            Text("This device's, and others when I'm away").tag(PushSessionScope.ownedOrAway)
                                         }
                                         .pickerStyle(.inline)
                                         .labelsHidden()
@@ -84,13 +89,14 @@
                                     Text("Sessions")
                                 } footer: {
                                     if model.push.supportsSessionScope {
-                                        Text("Only this device's: sessions you start or send a message in from this device. Cron and test notifications always arrive.")
+                                        Text("Only this device's: sessions you start or send a message in from this device. Away means no computer with Hermes Desktop, its web app or Mercury Chat open has been used in the last 5 minutes. Mercury Chat on a Mac counts only while it's the active app. This choice doesn't affect cron and test notifications.")
                                     }
                                 }
                                 .disabled(inFlight > 0)
                             }
                             Section("Notify me about") {
                                 preferenceToggle("Approvals", \.approval, choice, rest)
+                                preferenceToggle("Questions and password prompts", \.inputNeeded, choice, rest)
                                 preferenceToggle("Responses", \.responseReady, choice, rest)
                                 preferenceToggle("Failed turns", \.turnFailed, choice, rest)
                                 preferenceToggle("Delegated tasks", \.taskDone, choice, rest)

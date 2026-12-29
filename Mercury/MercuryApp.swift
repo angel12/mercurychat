@@ -32,6 +32,7 @@ struct MercuryApp: App {
             }
             model.onVoiceActiveChanged = { [weak hotKeys] active in hotKeys?.isArmed = active }
             _hotKeys = State(initialValue: hotKeys)
+            MacPresence.start(for: model)
         #endif
     }
 
