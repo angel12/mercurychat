@@ -26,6 +26,9 @@ struct SuggestionTests {
         #expect(store.suggestion == "run the tests")
         store.appendUserMessage("something else")
         #expect(store.suggestion == nil)
+        // Published before the server had that message.
+        suggest(store, turn: "t1")
+        #expect(store.suggestion == nil)
 
         // Another device's prompt starts a turn here too.
         let other = afterTurn("t1")

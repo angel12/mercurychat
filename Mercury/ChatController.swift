@@ -306,6 +306,8 @@ final class ChatController: Identifiable {
         pendingReasoningText = ""
         heldEvents = []
         transcriptHoldActive = false
+        // Turns run while the socket was down aren't replayed to clear it.
+        store.clearSuggestion()
         // Events a superseded replay parked are covered by this resume's
         // snapshot, like the held events above.
         replayGeneration = nil
