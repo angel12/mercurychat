@@ -1166,7 +1166,19 @@ final class ChatController: Identifiable {
         await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
     }
 
+    /// One id per user send, kept across its retries.
+    private func submissionID(forEcho echoID: String) -> String {
+        if let held = submissionIDs[echoID] { return held }
+        let minted = UUID().uuidString.lowercased()
+        submissionIDs[echoID] = minted
+        store.bindEcho(echoID, submissionID: minted)
+        return minted
+    }
+
     private func dispatch(text: String, echoID: String) async {
+        // Named before it waits its turn to go out: a prompt another device
+        // starts meanwhile can read the same.
+        _ = submissionID(forEcho: echoID)
         let previous = sendQueue
         let task = Task { [previous] in
             await previous?.value
@@ -1196,8 +1208,7 @@ final class ChatController: Identifiable {
             return
         }
         let attachments = pendingUploads[echoID] ?? []
-        let submissionID = submissionIDs[echoID] ?? UUID().uuidString.lowercased()
-        submissionIDs[echoID] = submissionID
+        let submissionID = submissionID(forEcho: echoID)
         do {
             // Submitting while busy doesn't error: the server queues,
             // redirects, or steers per its busy-input policy and says which
@@ -1319,6 +1330,7 @@ final class ChatController: Identifiable {
                     "Another app or bot is running a turn in this chat. Your message is queued behind it and runs once that turn ends."
                 )
             }
+            if status == "redirected" || status == "steered" { store.noteJoinedTurn(echoID) }
             switch status {
             case "redirected":
                 store.appendNotice("Redirecting the current turn to your message…")
@@ -1341,7 +1353,9 @@ final class ChatController: Identifiable {
         } catch {
             // The exact echo is marked, not removed: the user's text is
             // preserved for a one-tap retry (#17).
-            store.setUserMessageState(id: echoID, .failed)
+            // Unless its turn was seen starting: only the reply was lost, and
+            // a retry would run the prompt again.
+            if !store.hasStarted(echoID) { store.setUserMessageState(id: echoID, .failed) }
             errorMessage = Self.describe(error)
         }
     }
@@ -1918,11 +1932,15 @@ final class ChatController: Identifiable {
         guard let runtimeID else { return "The session isn't open yet." }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "A queued prompt can't be empty." }
+        let submissionID = UUID().uuidString.lowercased()
+        if let echoID = store.echoID(forAdmission: row.admissionID) {
+            store.bindEcho(echoID, submissionID: submissionID)
+        }
         do {
             try await store.editQueuedEcho(admissionID: row.admissionID, text: trimmed) {
                 let receipt = try await connection.replaceQueued(
                     sessionID: runtimeID, admissionID: row.admissionID, text: trimmed,
-                    submissionID: UUID().uuidString.lowercased())
+                    submissionID: submissionID)
                 return receipt.admissionID
             }
             return nil
