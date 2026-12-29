@@ -19,7 +19,7 @@ struct R33ServerRequestPromptTests {
     static let runtimeID = "rt1"
     static let storedID = "st1"
     static let watermark = 10
-    static let approvalNotice = "Hermes is asking for approval to run a command."
+    static let approvalNotice = "Hermes is asking for your approval."
     static let clarifyNotice = "Hermes has a question for you."
 
     // MARK: Harness

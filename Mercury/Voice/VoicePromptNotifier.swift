@@ -153,7 +153,7 @@ final class VoicePromptNotifier {
         posted.insert(id)
         let request = VoiceNotificationRequest(
             id: id, title: current.title, body: prompt.body,
-            categoryID: prompt.kind == .approval ? Self.categoryID : nil,
+            categoryID: prompt.kind == .approval && !prompt.needsSheet ? Self.categoryID : nil,
             promptKey: prompt.key)
         let session = current.storedSessionID
         let delay = sweepDelay

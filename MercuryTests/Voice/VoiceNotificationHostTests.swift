@@ -54,6 +54,29 @@ extension SharedMeterTests {
             }
         }
 
+        /// The notification doesn't show the price, so it can't allow it.
+        @Test func aPaidVideoIsNotAllowedFromItsNotification() async throws {
+            try await withVoiceHost { h in
+                let notes = FakeVoiceNotificationCenter()
+                h.model.voicePromptNotifier = VoicePromptNotifier(
+                    center: notes, isAppActive: { false }, sleep: { _ in })
+                await h.model.startVoice(.new(cwd: nil, profile: nil, request: UUID()))
+                let controller = try #require(h.model.voiceConversation?.controller)
+                controller.handle(event: GatewayEvent(
+                    type: GatewayEvent.Kind.approvalRequest, sessionID: "rt-v0",
+                    payload: [
+                        "request_id": "req-1", "kind": "spend", "command": "veo3.1",
+                        "description": "$2.58 for Veo 3.1", "choices": ["once", "deny"],
+                    ]))
+                #expect(await eventually { notes.added.count == 1 })
+                #expect(notes.added.first?.categoryID == nil)
+                let key = try #require(controller.frontPrompt?.key)
+                h.model.handleVoiceNotification(promptKey: key, action: .approveOnce)
+                #expect(!controller.promptResponseInFlight && controller.approval != nil)
+                h.model.endVoice()
+            }
+        }
+
         @Test func staleActionDoesNotAnswer() async throws {
             try await withVoiceHost { h in
                 await h.model.startVoice(.new(cwd: nil, profile: nil, request: UUID()))

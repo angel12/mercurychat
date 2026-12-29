@@ -10,6 +10,9 @@ struct VoicePrompt: Equatable, Sendable {
     /// The approval's gateway `request_id`, matched against Mercury Push
     /// payloads to remove a duplicate pushed approval. nil for other kinds.
     let pushRequestID: String?
+    /// An approval to read before allowing: a price, or several jobs to pick
+    /// from. The notification shows neither, so it has no buttons.
+    var needsSheet = false
 
     var body: String {
         switch kind {
