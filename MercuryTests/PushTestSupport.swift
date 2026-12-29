@@ -106,6 +106,12 @@ final class FakePushBackend: @unchecked Sendable {
         get { lock.withLock { _supportsAwayScope } }
         set { lock.withLock { _supportsAwayScope = newValue } }
     }
+    /// Fails listing devices, and nothing else.
+    private var _failReads = false
+    var failReads: Bool {
+        get { lock.withLock { _failReads } }
+        set { lock.withLock { _failReads = newValue } }
+    }
     func scope(of id: String) -> String? { lock.withLock { devices[id]?.scope } }
     func setScope(_ scope: String, of id: String) { lock.withLock { devices[id]?.scope = scope } }
     func deviceIDs(profile: String) -> [String] {
@@ -177,6 +183,7 @@ final class FakePushBackend: @unchecked Sendable {
             return TestHTTPResponse(201, #"{"device_id":"\#(id)","profile":"\#(profile)"}"#)
         }
         if method == "GET", path == base {
+            if _failReads { return TestHTTPResponse(503, "{}") }
             let rows = devices.filter { $0.value.profile == profile }.map { row(id: $0.key, $0.value.active, $0.value.scope) }
             return TestHTTPResponse(200, "[\(rows.joined(separator: ","))]")
         }

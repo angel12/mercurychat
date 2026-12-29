@@ -69,7 +69,11 @@
                                     if model.push.supportsSessionScope {
                                         Picker("Sessions that notify me", selection: Binding(
                                             get: { choice.sessionScope },
-                                            set: { scope in run { await model.push.setSessionScope(scope, server: rest) } })
+                                            set: { scope in run {
+                                                await model.push.setSessionScope(scope, server: rest)
+                                                // Clears an earlier scope's error once this one is in place.
+                                                await model.syncPush()
+                                            } })
                                         ) {
                                             Text("All sessions").tag(PushSessionScope.all)
                                             Text("Only this device's").tag(PushSessionScope.owned)
@@ -85,7 +89,7 @@
                                     Text("Sessions")
                                 } footer: {
                                     if model.push.supportsSessionScope {
-                                        Text("Only this device's: sessions you start or send a message in from this device. Away means you haven't used a computer with Hermes or Mercury Chat open for 5 minutes, or it can't alert you. Cron and test notifications always arrive.")
+                                        Text("Only this device's: sessions you start or send a message in from this device. Away means no computer connected to Hermes has been used in the last 5 minutes. Mercury Chat on a Mac counts only while it's the active app. Cron and test notifications always arrive.")
                                     }
                                 }
                                 .disabled(inFlight > 0)

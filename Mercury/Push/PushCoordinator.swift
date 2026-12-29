@@ -400,19 +400,14 @@ final class PushCoordinator {
         _ = try await pairing.pair(
             server: server, profile: profile, deviceName: system.deviceName, preferences: choice.preferences,
             sessionScope: choice.sessionScope == .ownedOrAway ? .owned : choice.sessionScope)
+        // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
+        // scope); one read of the device can. If either step fails the device is paired but maybe
+        // not with the scope the settings show: that shows as an error, and the next sync retries.
+        if case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile) {
+            try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+        }
         setStatus(profile, .paired, gen)
         confirm(profile, gen)
-        // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
-        // scope); one read of the device can. Not worth failing a pairing that succeeded.
-        if case .paired(let device)? = try? await pairing.syncPairing(server: server, profile: profile) {
-            do {
-                try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
-            } catch {
-                // Paired, but not with the scope the settings show: say so, and let the next sync retry.
-                if gen == generation { confirmedThisConnection.remove(profile) }
-                setStatus(profile, .error(Self.message(for: error)), gen)
-            }
-        }
     }
 
     /// Records whether `device`'s plugin supports session scopes and, when it does, puts the

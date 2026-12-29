@@ -500,6 +500,18 @@ struct PushCoordinatorTests {
         #expect(h.coordinator.profileStatus["default"] == .paired)
     }
 
+    /// Pairing starts as `.owned`; losing the read that follows must not pass for the away scope.
+    @Test func aFailedReadAfterPairingIsRetried() async throws {
+        let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.failReads = true
+        await h.coordinator.setSessionScope(.ownedOrAway, server: h.rest)
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        #expect(h.coordinator.profileStatus["default"] != .paired)
+        h.backend.failReads = false
+        await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.backend.scope(of: try h.pairedDevice("default")) == "owned_or_away")
+    }
+
     @Test func syncRetriesAFailedScopeChange() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
         await h.coordinator.setSessionScope(.owned, server: h.rest)

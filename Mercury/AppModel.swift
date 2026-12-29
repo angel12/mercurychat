@@ -34,11 +34,14 @@ final class AppModel {
         didSet {
             if case .ready = phase {
                 releaseReadyWaiters(true)
+                onConnectionReady?()
                 // Back on a live socket: a later drop is a real one.
                 if holdsReconnectBanner { releaseReconnectBanner() }
             }
         }
     }
+    /// Set by the Mac app: the connection came up, first time or after a drop.
+    @ObservationIgnored var onConnectionReady: (() -> Void)?
     private(set) var serverStatus: ServerStatus?
     private(set) var endpoint: ServerEndpoint?
     var connectError: String?
