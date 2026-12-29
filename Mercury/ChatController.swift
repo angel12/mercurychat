@@ -60,10 +60,9 @@ final class ChatController: Identifiable {
     let status: SessionStatusStore
     @ObservationIgnored private let processMonitor: BackgroundProcessMonitor
 
-    /// The composer holds text the user hasn't sent. Kept current by ChatView;
-    /// a push tap for another server asks before discarding it.
-    var hasUnsentDraft = false
-    let attachments = ComposerAttachments()
+    /// What the composer holds. Leaving the chat keeps it as a `Draft`.
+    var composerText = ""
+    private(set) var attachments = ComposerAttachments()
 
     /// Runtime id — what RPCs take; recycled on backend restart.
     private(set) var runtimeID: String?
@@ -164,9 +163,6 @@ final class ChatController: Identifiable {
     }
     /// Bare `/model` or `/reasoning`: the view presents the session settings.
     var settingsRequested = false
-    /// A slash command asked to put text in the composer (`/undo`). The view
-    /// moves it into the field and clears this.
-    var composerPrefill: String?
     /// The message the composer is replying to. The next prompt takes it.
     var replyTarget: ReplyTarget?
     /// The prompt to (re)send for an echo whose bubble shows something else:
@@ -290,6 +286,77 @@ final class ChatController: Identifiable {
         beginGeneration += 1
         processMonitor.detach()
         releaseOpenWaiters()
+    }
+
+    // MARK: Draft
+
+    /// What a closed chat's composer held, for the next chat on its session.
+    struct Draft: Identifiable {
+        let id = UUID()
+        var key: UnsentKey
+        var text: String
+        /// The tray itself, so a file still being prepared lands in it.
+        var attachments: ComposerAttachments
+        var replyTo: ReplyTarget?
+
+        /// Its file may have failed to prepare after the chat closed.
+        @MainActor var isEmpty: Bool {
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && attachments.items.isEmpty && !attachments.isBusyPreparing
+        }
+    }
+
+    /// Set by AppModel: takes the draft an earlier chat on this session left.
+    @ObservationIgnored var claimDraft: ((ChatController) -> Draft?)?
+
+    /// The composer's unsent text and files; nil when it has neither.
+    var draft: Draft? {
+        let draft = Draft(
+            key: unsentKey, text: composerText == textJustSent ? "" : composerText, attachments: attachments,
+            replyTo: replyTarget)
+        return draft.isEmpty ? nil : draft
+    }
+
+    /// What was sent, until the composer is known to be rid of it.
+    private var textJustSent: String?
+
+    /// Send what the composer holds.
+    func sendComposer() {
+        let message = composerText
+        let outgoing = attachments.items
+        composerText = ""
+        attachments.clear()
+        textJustSent = message
+        startSubmission { [self] in
+            // The keyboard can commit pending marked/autocorrect text OVER a
+            // synchronous clear, resurrecting the sent message in the field
+            // (#4). Re-clear once that commit has settled — but only when
+            // the field still holds exactly what was sent, so a fast next
+            // message is never wiped.
+            await Task.yield()
+            if composerText == message { composerText = "" }
+            if textJustSent == message { textJustSent = nil }
+            await submit(message, attachments: outgoing)
+        }
+    }
+
+    /// Text a command hands back to the composer.
+    private func prefillComposer(_ text: String) {
+        // Typed while the command ran: keep it, and show the other text.
+        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composerText = text
+        } else {
+            store.appendNotice("Kept your new draft. The earlier text was:\n\(text)")
+        }
+    }
+
+    /// Only as the chat first opens: a reconnect doesn't bring in a draft
+    /// another window left since.
+    private func restoreDraft() {
+        guard runtimeID == nil, draft == nil, textJustSent == nil, let draft = claimDraft?(self) else { return }
+        composerText = draft.text
+        attachments = draft.attachments
+        replyTarget = draft.replyTo
     }
 
     // MARK: Unsent work
@@ -443,7 +510,7 @@ final class ChatController: Identifiable {
             showFailed(message)
             return false
         }
-        if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
+        if !attachments.isEmpty { prefillComposer("/\(command.commandText)") }
         return true
     }
 
@@ -482,6 +549,7 @@ final class ChatController: Identifiable {
         case .bot(let profile, _): botProfile = profile
         case .create(let cwd, _): newChat = NewChat(cwd: cwd)
         }
+        restoreDraft()
         // A resume supersedes any text buffered or held from the previous
         // socket — the resume payload's inflight snapshot carries the whole
         // turn, so replaying stale events after it would duplicate content.
@@ -554,6 +622,9 @@ final class ChatController: Identifiable {
                 }
                 guard generation == beginGeneration else { return }
                 requestedStoredID = existing.resolvedID ?? existing.storedID
+                // One left when it was opened from the sessions list, which
+                // doesn't name the bot.
+                restoreDraft()
                 try await performResume(
                     SessionSummary(
                         json: .object([
@@ -1812,7 +1883,7 @@ final class ChatController: Identifiable {
                 // /undo took it out of the chat: no composer is left to edit it in.
                 unsentCommands.append(UnsentWork.Message(text: message, attachments: []))
             } else {
-                composerPrefill = message
+                prefillComposer(message)
             }
             return true
         case .send(let message, let display, let notice):
