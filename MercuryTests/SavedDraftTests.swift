@@ -11,8 +11,9 @@ struct SavedDraftTests {
     private static let tokens = KeychainTokenStore(service: "com.mercury.tokens.tests")
     private let root = FileManager.default.temporaryDirectory.appending(path: "drafts-\(UUID().uuidString)")
 
-    private func server() async throws -> (HermesTestServer, ServerEndpoint) {
+    private func server(holding gate: TestReplyGate? = nil) async throws -> (HermesTestServer, ServerEndpoint) {
         let server = try await HermesTestServer.start(
+            rpcHold: { method, _ in method == "prompt.submit" ? gate : nil },
             rpcReply: { method, params in
                 switch method {
                 case "session.create": .result(["session_id": "run-new", "stored_session_id": "stored-new"])
@@ -60,17 +61,18 @@ struct SavedDraftTests {
         return chat
     }
 
-    private func saved(_ endpoint: ServerEndpoint) async -> [DraftStore.Saved] {
-        await DraftStore(root: root).load(server: endpoint.key)
+    /// The records on disk. Not through a second store: loading deletes a
+    /// folder the first is still filling.
+    private func saved() -> [DraftStore.Record] {
+        let found = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL }
+        return (found ?? []).filter { $0.lastPathComponent == "draft.json" }
+            .compactMap { try? JSONDecoder().decode(DraftStore.Record.self, from: Data(contentsOf: $0)) }
+            .sorted { $0.order < $1.order }
     }
 
     /// Whether the drafts on disk come to be `texts`.
-    private func saves(_ texts: [String], _ endpoint: ServerEndpoint) async -> Bool {
-        for _ in 0..<500 {
-            if await saved(endpoint).map(\.record.text) == texts { return true }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return false
+    private func saves(_ texts: [String]) async -> Bool {
+        await eventually { saved().map(\.text) == texts }
     }
 
     @Test func draftsAreThereAfterTheAppQuits() async throws {
@@ -99,6 +101,7 @@ struct SavedDraftTests {
         #expect(restored.attachments.items.map(\.filename) == ["n.png", "c.mp3"])
         #expect(restored.attachments.items.map(\.kind) == [.image, .audio])
         #expect(restored.attachments.items.first?.thumbnail == Data([3]))
+        #expect(await eventually { restored.attachments.items.last?.localURL != nil })
         let clip = try #require(restored.attachments.items.last?.localURL)
         #expect(try Data(contentsOf: clip) == Data([4]))
         #expect(try await newChat(next).composerText.isEmpty)
@@ -114,17 +117,17 @@ struct SavedDraftTests {
         let chat = try await chat(model, "stored-a")
         for text in ["one", "one two"] {
             chat.composerText = text
-            #expect(await saves([text], endpoint))
+            #expect(await saves([text]))
         }
         // The session it's in counts too.
-        #expect(await saved(endpoint).first?.record.key.storedIDs == ["stored-a"])
+        #expect(saved().first?.key.storedIDs == ["stored-a"])
         chat.sendComposer()
-        #expect(await saves([], endpoint))
+        #expect(await saves([]))
         chat.composerText = "three"
-        #expect(await saves(["three"], endpoint))
+        #expect(await saves(["three"]))
+        // Nothing closes this chat: no window shows it.
         await model.deleteSession(try session("stored-a"))
-        await model.closeChat(chat)?.value
-        #expect(await saves([], endpoint))
+        #expect(await saves([]))
     }
 
     @Test func eachServerKeepsItsDraftsUntilItIsForgotten() async throws {
@@ -158,9 +161,40 @@ struct SavedDraftTests {
         try FileManager.default.removeItem(at: root)
         chat.composerText = "stuck no more"
         #expect(await eventually { !model.hasWorkAtRisk })
-        #expect(await saved(endpoint).map(\.record.text) == ["stuck no more"])
+        #expect(saved().map(\.text) == ["stuck no more"])
         chat.attachments.reserveSlots(1)
         #expect(model.hasWorkAtRisk)
+        chat.attachments.endPreparation()
+
+        // An older version left by a failed save goes with the draft.
+        let id = try #require(saved().first?.id.uuidString)
+        let folder = try #require(
+            FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first).appending(path: id)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        chat.composerText = "never written"
+        #expect(await eventually { model.hasWorkAtRisk })
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        chat.composerText = ""
+        #expect(await saves([]))
+    }
+
+    /// The app may stop before a new chat's first message arrives, and then
+    /// only the next new chat can show what was typed after it.
+    @Test func aDraftUnderAFirstMessageStillGoingOutIsNotStranded() async throws {
+        let gate = TestReplyGate()
+        let (server, endpoint) = try await server(holding: gate)
+        defer { gate.open(); server.stop(); try? FileManager.default.removeItem(at: root) }
+        let model = try await launch(endpoint)
+        defer { model.disconnect() }
+        let chat = try await newChat(model)
+        chat.composerText = "first"
+        chat.sendComposer()
+        try #require(await gate.reached.wait())
+        chat.composerText = "second"
+        #expect(await saves(["second"]))
+        #expect(saved().first?.key.newChat != nil)
+        gate.open()
+        #expect(await eventually { saved().first.map { $0.key.newChat == nil } ?? false })
     }
 
     // MARK: On disk
@@ -203,7 +237,7 @@ struct SavedDraftTests {
 
         // Bytes read back stay valid once their file is gone.
         let next = DraftStore(root: root)
-        let restored = try #require(await next.load(server: "s").first?.files.first?.attachment)
+        let restored = try #require(await next.load(server: "s").first?.files.first)
         #expect(await save(next, record(id, "ab")))
         #expect(try contents().keys.sorted() == ["draft.json"])
         #expect(restored.data == Data([1]))
@@ -218,6 +252,15 @@ struct SavedDraftTests {
             FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
         let json = server.appending(path: "\(unreadable.uuidString)/draft.json")
         try Data("?".utf8).write(to: json)
+        // So is one with a file that can't be read.
+        let locked = UUID()
+        let file = PendingAttachment(id: "f", filename: "f.txt", data: Data([1]), kind: .file)
+        #expect(await save(DraftStore(root: root), record(locked, "c", files: [file]), [file]))
+        let lockedFolder = server.appending(path: locked.uuidString)
+        for name in try FileManager.default.contentsOfDirectory(atPath: lockedFolder.path) where name != "draft.json" {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0], ofItemAtPath: lockedFolder.appending(path: name).path)
+        }
         let folder = server.appending(path: unfinished.uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
@@ -225,6 +268,7 @@ struct SavedDraftTests {
         #expect(await next.load(server: "s").isEmpty)
         #expect(await save(next, record(UUID(), "b")))
         #expect(FileManager.default.fileExists(atPath: json.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: lockedFolder.path).count == 2)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
     }
 }

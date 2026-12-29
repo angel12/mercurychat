@@ -419,9 +419,11 @@ final class AppModel {
         let saved = await draftStore.load(server: endpoint.key)
         guard generation == connectGeneration else { return false }
         drafts = saved.map {
-            ChatController.Draft(
+            let attachments = ComposerAttachments()
+            attachments.items = $0.files
+            return ChatController.Draft(
                 id: $0.record.id, key: $0.record.key, text: $0.record.text,
-                attachments: ComposerAttachments(restoring: $0.files), replyTo: $0.record.reply?.target)
+                attachments: attachments, replyTo: $0.record.reply?.target)
         }
         draftServer = endpoint.key
         watchDrafts()
@@ -433,11 +435,13 @@ final class AppModel {
     private var draftsToSave: [(record: DraftStore.Record, attachments: [PendingAttachment])] {
         (drafts + openChats.compactMap(\.draft)).enumerated().compactMap { order, draft in
             let items = draft.attachments.items
-            guard !items.isEmpty || !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard !items.isEmpty || !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !deletedSessions.contains(where: { matches(draft.key, $0) })
             else { return nil }
+            let chat = (openChats + leavingChats).first { $0.draftID == draft.id }
             return (
                 DraftStore.Record(
-                    id: draft.id, order: order, key: draft.key, text: draft.text,
+                    id: draft.id, order: order, key: chat?.unsentKeyIfStopped ?? draft.key, text: draft.text,
                     reply: draft.replyTo.map(DraftStore.Record.Reply.init),
                     files: items.map { .init(id: $0.id, filename: $0.filename, kind: $0.kind) }),
                 items

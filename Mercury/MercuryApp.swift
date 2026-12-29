@@ -1,3 +1,4 @@
+import ChatCore
 import GadgetCore
 import SwiftUI
 
@@ -20,6 +21,7 @@ struct MercuryApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        MediaClipCache.removeLocalCopies()
         let model = AppModel(draftStore: .live())
         _model = State(initialValue: model)
         NotificationCenter.default.addObserver(

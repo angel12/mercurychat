@@ -35,14 +35,6 @@ final class ComposerAttachments {
     }
     var error: String?
 
-    init() {}
-
-    /// A saved draft's files.
-    init(restoring files: [(attachment: PendingAttachment, clip: MediaClipCache.DraftCopy?)]) {
-        items = files.map(\.attachment)
-        for case let clip? in files.map(\.clip) { draftClips[clip.url] = clip }
-    }
-
     /// In-flight preparations (read + decode/resize/encode), counted on the
     /// MainActor from BEFORE the detached work is spawned until every exit
     /// path of that work. Preparation is asynchronous, so without this the
@@ -99,6 +91,21 @@ final class ComposerAttachments {
         for copy in draftClips.values { copy.keepForPlayback() }
         items = []
         error = nil
+    }
+
+    /// Clips from a saved draft have no copy to play yet. One sent before
+    /// its copy is ready is fetched from the server instead.
+    func makeClipsPlayable() {
+        for item in items where item.kind.isClip && item.localURL == nil {
+            Task {
+                let copy = await Task.detached {
+                    MediaClipCache.DraftCopy(item.data, filename: item.filename)
+                }.value
+                guard let copy, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+                items[index].localURL = copy.url
+                draftClips[copy.url] = copy
+            }
+        }
     }
 
     /// Attachments a command didn't send go back in front of anything added

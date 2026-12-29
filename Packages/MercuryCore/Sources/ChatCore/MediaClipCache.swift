@@ -31,6 +31,11 @@ public enum MediaClipCache {
         }
     }
 
+    /// At launch: copies an earlier run left behind. Nothing shows them now.
+    public static func removeLocalCopies() {
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("local", isDirectory: true))
+    }
+
     /// Only a freshly allocated local folder can be discarded. No scan of
     /// other drafts, sent rows or downloaded clips is necessary.
     public final class DraftCopy: Sendable {

@@ -31,15 +31,15 @@ final class DraftStore: @unchecked Sendable {
 
     struct Saved: Sendable {
         var record: Record
-        /// In the record's order; one that couldn't be read is missing.
-        var files: [(attachment: PendingAttachment, clip: MediaClipCache.DraftCopy?)]
+        var files: [PendingAttachment]
     }
 
     private let root: URL
     private let queue = DispatchQueue(label: "com.mercury.drafts", qos: .userInitiated)
-    /// What's on disk, by server. Only on `queue`. A folder that couldn't be
-    /// read isn't here, so saving never deletes it.
-    private var known: [String: [UUID: Record]] = [:]
+    /// The draft folders on disk, by server. Only on `queue`. A nil record
+    /// means a write failed partway, so the next one writes everything. A
+    /// folder that couldn't be read isn't here, so saving never deletes it.
+    private var known: [String: [UUID: Record?]] = [:]
 
     init(root: URL) { self.root = root }
 
@@ -62,21 +62,21 @@ final class DraftStore: @unchecked Sendable {
         queue.async {
             var known = self.known[server] ?? [:]
             var saved = true
-            for draft in drafts where known[draft.record.id] != draft.record {
+            for draft in drafts {
+                let old = known[draft.record.id] ?? nil
+                guard old != draft.record else { continue }
                 do {
-                    try self.write(
-                        draft.record, attachments: draft.attachments, replacing: known[draft.record.id], server: server)
-                    known[draft.record.id] = draft.record
+                    try self.write(draft.record, attachments: draft.attachments, replacing: old, server: server)
+                    known[draft.record.id] = .some(draft.record)
                 } catch {
-                    // Whatever is there now, write all of it next time.
-                    known[draft.record.id] = nil
+                    known[draft.record.id] = .some(nil)
                     saved = false
                 }
             }
             for id in Set(known.keys).subtracting(drafts.map(\.record.id)) {
                 let folder = self.folder(id, server: server)
                 try? FileManager.default.removeItem(at: folder)
-                if !FileManager.default.fileExists(atPath: folder.path) { known[id] = nil }
+                if !FileManager.default.fileExists(atPath: folder.path) { known.removeValue(forKey: id) }
             }
             self.known[server] = known
             Task { @MainActor in completion(saved) }
@@ -151,27 +151,25 @@ final class DraftStore: @unchecked Sendable {
                 continue
             }
             guard let data = try? Data(contentsOf: url),
-                let record = try? JSONDecoder().decode(Record.self, from: data), record.id == id
+                let record = try? JSONDecoder().decode(Record.self, from: data), record.id == id,
+                let attachments = try? record.files.compactMap({ try read($0, in: folder) })
             else { continue }
-            drafts.append(Saved(record: record, files: record.files.compactMap { read($0, in: folder) }))
+            drafts.append(Saved(record: record, files: attachments))
         }
-        known[server] = Dictionary(uniqueKeysWithValues: drafts.map { ($0.record.id, $0.record) })
+        known[server] = Dictionary(uniqueKeysWithValues: drafts.map { ($0.record.id, .some($0.record)) })
         return drafts.sorted { $0.record.order < $1.record.order }
     }
 
-    private func read(_ file: Record.File, in folder: URL) -> (PendingAttachment, MediaClipCache.DraftCopy?)? {
+    /// Nil when the file is gone. Throws when it's there but can't be read.
+    private func read(_ file: Record.File, in folder: URL) throws -> PendingAttachment? {
         // Mapped: a draft nobody opens costs no memory. Deleting the file
         // later leaves the mapping valid.
         let url = folder.appending(path: Self.digest(file.id))
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        let clip = file.kind.isClip ? MediaClipCache.DraftCopy(data, filename: file.filename) : nil
-        return (
-            PendingAttachment(
-                id: file.id, filename: file.filename, data: data, kind: file.kind,
-                thumbnail: try? Data(contentsOf: folder.appending(path: Self.thumbnailName(file.id))),
-                localURL: clip?.url),
-            clip
-        )
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return PendingAttachment(
+            id: file.id, filename: file.filename, data: try Data(contentsOf: url, options: .mappedIfSafe),
+            kind: file.kind,
+            thumbnail: try? Data(contentsOf: folder.appending(path: Self.thumbnailName(file.id))))
     }
 }
 
