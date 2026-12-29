@@ -679,6 +679,29 @@ struct AuthorityChatTests {
         #expect(users(chat).map(\.text) == ["first ask", "second ask"])
     }
 
+    /// `message.start` names the submission it runs (hermes v1.1.1): this
+    /// device's send keeps its one bubble even when the frame rewords it, and
+    /// another device's prompt shows.
+    @Test func aStartedPromptShowsOnceWhoeverSentIt() async throws {
+        let script = Script()
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.submit("mine")
+        let submission = try #require(requests(server, "prompt.submit").first?.params["submission_id"]?.stringValue)
+        server.pushEvent(
+            "message.start", sessionID: "local-abc",
+            payload: ["turn_id": "t1", "user_text": "mine, reworded", "user_submission_id": .string(submission)])
+        server.pushEvent("message.complete", sessionID: "local-abc", payload: ["text": "one"])
+        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
+        server.pushEvent(
+            "message.start", sessionID: "local-abc",
+            payload: ["turn_id": "t2", "user_text": "theirs", "user_submission_id": "desktop-1"])
+        #expect(await eventually { users(chat).count == 2 })
+        #expect(users(chat).map(\.text) == ["mine", "theirs"])
+        #expect(assistantTexts(chat).first == "one")
+    }
+
     /// A rewind notice for another session on the socket is not this chat's.
     @Test func aRewindOfAnotherSessionIsIgnored() async throws {
         let script = Script()
