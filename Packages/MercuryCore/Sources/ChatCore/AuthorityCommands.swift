@@ -7,7 +7,7 @@ import MercuryKit
 /// other refused command.
 public enum AuthorityCommands {
     /// Refused commands Chat runs itself, aliases included.
-    static let handled: Set<String> = [
+    public static let handled: Set<String> = [
         "new", "reset", "model", "btw", "undo", "stop", "steer", "s", "queue", "q", "compress", "compact",
     ]
 

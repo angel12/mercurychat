@@ -823,7 +823,12 @@ final class ChatController: Identifiable {
         guard history == historyGeneration else { return }
         let notices = noticesAfterReload
         noticesAfterReload = []
-        for notice in removedMessageNotices + notices { store.appendNotice(notice) }
+        // They survive a reload that failed, or that kept a running turn.
+        let shown = store.items.compactMap { item in
+            if case .notice(let notice) = item { return notice.text }
+            return nil
+        }
+        for notice in removedMessageNotices.filter({ !shown.contains($0) }) + notices { store.appendNotice(notice) }
     }
 
     /// Another device's reply starts without its quote: read it from the
@@ -1435,7 +1440,9 @@ final class ChatController: Identifiable {
             // A gateway refuses /queue as a command, but queues any prompt
             // behind the running turn: send the text as it is.
             if ["queue", "q"].contains(command.name), !attachments.isEmpty || sessionTools.isAuthority {
-                if AuthorityCommands.managesQueue(command.arg), attachments.isEmpty || !command.arg.isEmpty {
+                if sessionTools.isAuthority, AuthorityCommands.managesQueue(command.arg),
+                    attachments.isEmpty || !command.arg.isEmpty
+                {
                     self.attachments.putBack(attachments)
                     store.appendNotice(
                         "Queued messages show above the composer, where you can edit, remove or send them. To add one: /queue <message>")
@@ -1872,7 +1879,8 @@ final class ChatController: Identifiable {
             return commandFailed(command, attachments: attachments, replyTo: replyTo)
         }
         do {
-            if !attachments.isEmpty,
+            // The server runs its own command, not a user's of the same name.
+            if !attachments.isEmpty, !AuthorityCommands.handled.contains(command.name),
                 let settled = try await runWithFiles(
                     command, attachments: attachments, replyTo: replyTo, runtimeID: runtimeID)
             {
@@ -1973,6 +1981,8 @@ final class ChatController: Identifiable {
             if !message.text.isEmpty {
                 removedMessageNotices.append(notice + " Its text was:\n\(message.text)")
                 await reloadHistory()
+                // Closed before it could be read.
+                if isInvalidated { returnToComposer(message.text) }
                 return
             }
         }
