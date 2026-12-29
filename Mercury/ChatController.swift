@@ -159,6 +159,8 @@ final class ChatController: Identifiable {
     /// A slash command asked to put text in the composer (`/undo`). The view
     /// moves it into the field and clears this.
     var composerPrefill: String?
+    /// The message the composer is replying to. The next prompt takes it.
+    var replyTarget: ReplyTarget?
     /// The prompt to (re)send for an echo whose bubble shows something else:
     /// a skill command's bubble shows `/work …` while the prompt is the
     /// expanded skill body.
@@ -540,6 +542,17 @@ final class ChatController: Identifiable {
         await loadFirstPage(replacingLive: true)
     }
 
+    /// Another device's reply starts without its quote: read it from the
+    /// stored row. Nothing else on the page is used, so a turn that has
+    /// started since is left alone.
+    private func loadReply(rowID: Int) async {
+        guard let storedID,
+            case .success(let page) = await Self.fetchPage(
+                connection, storedID: storedID, offset: 0, profile: effectiveProfile ?? profile)
+        else { return }
+        store.adoptReply(from: page.messages, rowID: rowID)
+    }
+
     /// Fetch the newest transcript page and hydrate the store from it.
     /// `hydrate` replaces the whole hydrated prefix, so older pages already
     /// prepended go too; paging restarts from this page. A failure resets
@@ -654,6 +667,7 @@ final class ChatController: Identifiable {
         if let inflight = result["inflight"], inflight.objectValue != nil {
             store.restoreInflight(
                 user: inflight["user"]?.stringValue ?? "",
+                replyTo: ReplyTarget(json: inflight["display_metadata"]?["reply_to"]),
                 corrections: inflight["corrections"]?.arrayValue?
                     .compactMap(\.stringValue) ?? [],
                 assistant: inflight["assistant"]?.stringValue ?? "",
@@ -1039,6 +1053,7 @@ final class ChatController: Identifiable {
             refetchWhenTurnEnds = false
             Task { await reloadHistory() }
         }
+        if let rowID = store.takeIncompletePromptRow() { Task { await loadReply(rowID: rowID) } }
         if let change = SessionHistoryChange(event: event) {
             // Another viewer rewound (checkpoint restore, /undo), reset or
             // compacted this chat. A restore or compaction made here
@@ -1115,9 +1130,18 @@ final class ChatController: Identifiable {
             return
         }
         let echoed = attachments.map(Self.echoAttachment(for:))
-        let echoID = store.appendUserMessage(trimmed, attachments: echoed, state: .sending)
+        let echoID = store.appendUserMessage(
+            trimmed, attachments: echoed, state: .sending, replyTo: replyTarget)
+        replyTarget = nil
         if !attachments.isEmpty { pendingUploads[echoID] = attachments }
         await dispatch(text: trimmed, echoID: echoID)
+    }
+
+    /// Reply to a message: the composer quotes it until the next prompt or
+    /// until the quote is dismissed.
+    func reply(to messageID: String) {
+        guard let target = store.items.first(where: { $0.id == messageID })?.replyTarget else { return }
+        replyTarget = target
     }
 
     /// The transcript row a composed attachment echoes as. Only images carry
@@ -1209,6 +1233,8 @@ final class ChatController: Identifiable {
         }
         let attachments = pendingUploads[echoID] ?? []
         let submissionID = submissionID(forEcho: echoID)
+        var replyTo: ReplyTarget?
+        if case .user(let echo)? = store.items.first(where: { $0.id == echoID }) { replyTo = echo.replyTo }
         do {
             // Submitting while busy doesn't error: the server queues,
             // redirects, or steers per its busy-input policy and says which
@@ -1305,10 +1331,10 @@ final class ChatController: Identifiable {
                 // (`attachments`): that is all it attaches, so an upload a
                 // failed send staged can't ride on the next prompt there,
                 // where `image.detach` doesn't reach it.
-                submit: { @Sendable [connection, submissionID] text, uploads in
+                submit: { @Sendable [connection, submissionID, replyTo] text, uploads in
                     try await connection.submit(
                         sessionID: runtimeID, text: text, submissionID: submissionID,
-                        attachments: uploads)
+                        attachments: uploads, replyTo: replyTo)
                 })
             let status = receipt.status
             hasSharedQueue = await connection.isSessionAuthority
@@ -1322,6 +1348,11 @@ final class ChatController: Identifiable {
             // learns its stored id via session.info events.
             store.setUserMessageState(id: echoID, status == "queued" ? .queued : .sent)
             noteSessionActivity()
+            if receipt.droppedReply {
+                store.setReply(of: echoID, to: nil)
+                store.appendNotice(
+                    "This Hermes version doesn't support replies, so your message was sent without the quote.")
+            }
             if receipt.forwarded {
                 // One gateway owns each chat (hermes v0.22+). It is running a
                 // turn here for another app, a bot or cron, so the prompt

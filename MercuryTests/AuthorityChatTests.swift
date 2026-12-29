@@ -68,7 +68,14 @@ struct AuthorityChatTests {
             lock.withLock { replies[method] = reply }
         }
 
-        func reply(_ method: String) -> TestRPCReply? {
+        /// Refuse `reply_to`, as a gateway before v1.0.8 does.
+        func refuseReplies() { lock.withLock { refusesReplies = true } }
+        private var refusesReplies = false
+
+        func reply(_ method: String, _ params: JSONValue) -> TestRPCReply? {
+            if params["reply_to"] != nil, lock.withLock({ refusesReplies }) {
+                return .error(code: 4001, message: "invalid_params", data: ["reason": "invalid_params"])
+            }
             if method == "session.create" {
                 return .result([
                     "session_id": "local-abc", "stored_session_id": "local-abc", "messages": [],
@@ -85,7 +92,7 @@ struct AuthorityChatTests {
         -> (ChatController, HermesTestServer, () -> Void)
     {
         let server = try await HermesTestServer.start(
-            rpcReply: { method, _ in script.reply(method) }
+            rpcReply: { method, params in script.reply(method, params) }
         ) { request in
             request.path == "/api/status"
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
@@ -700,6 +707,74 @@ struct AuthorityChatTests {
         #expect(await eventually { users(chat).count == 2 })
         #expect(users(chat).map(\.text) == ["mine", "theirs"])
         #expect(assistantTexts(chat).first == "one")
+    }
+
+    /// The next prompt takes the pending reply, a retry sends it again, and a
+    /// slash command leaves it for the prompt after.
+    @Test func aReplyGoesOutWithTheNextPromptAndItsRetry() async throws {
+        let script = Script()
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.submit("first")
+        let quoted = try #require(users(chat).first)
+        chat.reply(to: quoted.id)
+        #expect(chat.replyTarget?.excerpt == "first")
+        await chat.submit("/new")
+        #expect(chat.replyTarget != nil)
+
+        script.set("prompt.submit", .error(code: 5000, message: "boom"))
+        await chat.submit("why?")
+        #expect(chat.replyTarget == nil)
+        let failed = try #require(users(chat).last)
+        #expect(failed.sendState == .failed)
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a2", "sequence": 2]))
+        await chat.retrySend(messageID: failed.id)
+        await chat.submit("plain")
+
+        let sent = requests(server, "prompt.submit").map { $0.params["reply_to"]?["excerpt"]?.stringValue }
+        #expect(sent == [nil, "first", "first", nil])
+        #expect(users(chat).map { $0.replyTo?.excerpt } == [nil, "first", nil])
+    }
+
+    /// A server too old for replies takes the message; the chat says the quote
+    /// didn't go with it.
+    @Test func aServerWithoutRepliesTakesTheMessagePlain() async throws {
+        let script = Script()
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.submit("first")
+        chat.reply(to: try #require(users(chat).first).id)
+        script.refuseReplies()
+        await chat.submit("why?")
+        #expect(users(chat).last?.sendState == .sent)
+        #expect(users(chat).last?.replyTo == nil)
+        #expect(requests(server, "prompt.submit").count == 3)
+        #expect(notices(chat).contains { $0?.contains("without the quote") == true })
+    }
+
+    /// Another device's reply shows at once and gets its quote from the stored
+    /// row when its turn ends.
+    @Test func anotherDevicesReplyGetsItsQuote() async throws {
+        let script = Script()
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        script.setHistory([
+            ["id": 5, "role": "user", "content": "why?",
+             "display_metadata": ["reply_to": ["author": "assistant", "excerpt": "the earlier answer", "row_id": 2]]],
+            ["id": 6, "role": "assistant", "content": "because"],
+        ])
+        server.pushEvent(
+            "message.start", sessionID: "local-abc",
+            payload: ["turn_id": "t1", "user_text": "why?", "user_submission_id": "d1", "user_prompt_deferred": true])
+        #expect(await eventually { users(chat).count == 1 })
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc",
+            payload: ["text": "because", "persisted_turn": ["row_ids": [5, 6], "complete": true, "user_row_id": 5, "final_assistant_row_id": 6]])
+        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
+        #expect(await eventually { users(chat).first?.replyTo?.excerpt == "the earlier answer" })
+        #expect(chat.store.items.count == 2)
     }
 
     /// A rewind notice for another session on the socket is not this chat's.

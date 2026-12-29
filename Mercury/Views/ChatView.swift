@@ -211,6 +211,7 @@ private struct ChatContentView: View {
         VStack(spacing: 0) {
             transcript
                 .environment(\.branchAction, branchAction)
+                .environment(\.replyAction, replyAction)
                 .environment(\.openForkParent, openForkParent)
                 .environment(\.playClip, playClip)
             promptCards
@@ -486,6 +487,11 @@ private struct ChatContentView: View {
                     sessionID: sessionID, throughRowID: rowID, profile: controller.branchProfile,
                     replacesOpenChat: true))
         }
+    }
+
+    /// The tap behind every message's "Reply".
+    private var replyAction: ReplyAction {
+        ReplyAction(chatID: controller.id) { [controller] id in controller.reply(to: id) }
     }
 
     /// A clip chip's tap: opens the player sheet. Equal across body passes
@@ -907,6 +913,20 @@ private struct ComposerView: View {
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let reply = controller.replyTarget {
+                HStack(spacing: 8) {
+                    ReplyQuote(target: reply, lineLimit: 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        controller.replyTarget = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Cancel reply")
+                }
+            }
             if !attachments.items.isEmpty {
                 AttachmentTray(attachments: $attachments.items)
             }
@@ -975,6 +995,9 @@ private struct ComposerView: View {
         }
         .padding(10)
         .background(.bar)
+        .onChange(of: controller.replyTarget) { _, target in
+            if target != nil { focused = true }
+        }
         // Ask while a single-line `/` command is being typed; the task id
         // restarts (and cancels) the lookup on every keystroke, and the
         // short sleep debounces it.

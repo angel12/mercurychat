@@ -1,4 +1,5 @@
 import ChatCore
+import MercuryKit
 import SwiftUI
 
 /// One transcript row: user bubble, assistant bubble (markdown + collapsible
@@ -115,15 +116,79 @@ extension EnvironmentValues {
     }
 }
 
+/// Replies to a message, by its transcript id.
+typealias ReplyAction = ChatAction<String>
+
+private struct ReplyActionKey: EnvironmentKey {
+    static let defaultValue: ReplyAction? = nil
+}
+
+extension EnvironmentValues {
+    var replyAction: ReplyAction? {
+        get { self[ReplyActionKey.self] }
+        set { self[ReplyActionKey.self] = newValue }
+    }
+}
+
+/// The quoted line above a reply, in its bubble and in the composer.
+struct ReplyQuote: View {
+    let target: ReplyTarget
+    var lineLimit = 2
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "arrowshape.turn.up.left")
+            Text(target.excerpt)
+                .lineLimit(lineLimit)
+                .multilineTextAlignment(.leading)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            target.author == .user
+                ? "Reply to your message: \(target.excerpt)" : "Reply to the agent: \(target.excerpt)")
+    }
+}
+
+/// Reply and Copy. A context menu takes the long-press (right-click on macOS)
+/// from the selectable text, so it offers Copy itself.
+private struct MessageMenuItems: View {
+    let id: String
+    let text: String
+    /// Nil for a message that can't be replied to.
+    let reply: ReplyAction?
+
+    var body: some View {
+        if let reply {
+            Button {
+                reply(id)
+            } label: {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
+            }
+        }
+        Button {
+            Clipboard.copy(text)
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
+        }
+        .disabled(text.isEmpty)
+    }
+}
+
 private struct UserBubble: View {
     let message: UserMessage
     var onRetry: ((String) -> Void)? = nil
     @Environment(\.playClip) private var playClip
+    @Environment(\.replyAction) private var replyAction
 
     var body: some View {
         HStack {
             Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 4) {
+                if let reply = message.replyTo {
+                    ReplyQuote(target: reply)
+                }
                 if !message.attachments.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -201,6 +266,11 @@ private struct UserBubble: View {
                     EmptyView()
                 }
             }
+            .contextMenu {
+                MessageMenuItems(
+                    id: message.id, text: message.text,
+                    reply: TranscriptItem.user(message).replyTarget == nil ? nil : replyAction)
+            }
         }
         .padding(.horizontal)
     }
@@ -229,6 +299,7 @@ private struct AssistantBubble: View {
     let message: AssistantMessage
     var branch: BranchMenuState = .hidden
     @Environment(\.branchAction) private var branchAction
+    @Environment(\.replyAction) private var replyAction
     @State private var showThinking = false
 
     var body: some View {
@@ -256,21 +327,14 @@ private struct AssistantBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal)
-        .replyMenu(shown: branch.showsReplyMenu) { menu }
+        .contextMenu { menu }
     }
 
     @ViewBuilder
     private var menu: some View {
-        // A context menu takes the long-press from the selectable text on
-        // iOS (and replaces its menu on macOS), so it offers Copy itself.
-        // Attached only where Branch is offered: everywhere else the bubble
-        // keeps the text-selection behavior.
-        Button {
-            Clipboard.copy(message.text)
-        } label: {
-            Label("Copy", systemImage: "doc.on.doc")
-        }
-        .disabled(message.text.isEmpty)
+        MessageMenuItems(
+            id: message.id, text: message.text,
+            reply: TranscriptItem.assistant(message).replyTarget == nil ? nil : replyAction)
         if branch != .hidden, let branchAction {
             Button {
                 if case .enabled(let rowID) = branch { branchAction(rowID) }
@@ -490,18 +554,5 @@ struct WorkLogRow: View {
         .padding(.horizontal)
         .accessibilityLabel("\(fold.title), \(expanded ? "expanded" : "collapsed")")
         .accessibilityHint(expanded ? "Hides this turn's work" : "Shows this turn's work")
-    }
-}
-
-private extension View {
-    /// The reply's context menu, only when `shown`. The gating behind it
-    /// flips rarely (per connection), so the identity change is cheap.
-    @ViewBuilder
-    func replyMenu<Menu: View>(shown: Bool, @ViewBuilder _ menu: () -> Menu) -> some View {
-        if shown {
-            contextMenu { menu() }
-        } else {
-            self
-        }
     }
 }
