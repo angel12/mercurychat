@@ -893,6 +893,19 @@ final class ChatController: Identifiable {
             reconcileOpenRequests(openRequests)
         }
         restoreOpenRequests(openRequests ?? [])
+        // A session authority sends no `open_requests`: its snapshot lists
+        // what's waiting in `prompts`, which MercuryKit also gives as
+        // `pending_*`. A card it no longer names was answered elsewhere.
+        if let prompts = result["prompts"]?.arrayValue {
+            store.reconcileAuthorityPrompts(keeping: Set(prompts.compactMap { $0["prompt_id"]?.stringValue }))
+            for (kind, field) in [
+                (GatewayEvent.Kind.approvalRequest, "pending_approval"),
+                (GatewayEvent.Kind.clarifyRequest, "pending_clarify"),
+            ] {
+                guard let payload = result[field], payload.objectValue != nil else { continue }
+                store.apply(GatewayEvent(type: kind, sessionID: runtimeID, payload: payload))
+            }
+        }
         if let snapshot = result["pending_connection"], snapshot.objectValue != nil {
             store.apply(
                 GatewayEvent(
