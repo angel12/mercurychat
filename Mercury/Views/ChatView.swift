@@ -240,6 +240,11 @@ private struct ChatContentView: View {
         .onChange(of: controller.composerPrefill) { _, prefill in
             guard let prefill else { return }
             controller.composerPrefill = nil
+            // Typed while the command ran: keep it, and show the other text.
+            guard composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                controller.store.appendNotice("Kept your new draft. The earlier text was:\n\(prefill)")
+                return
+            }
             composerText = prefill
         }
         .onAppear {

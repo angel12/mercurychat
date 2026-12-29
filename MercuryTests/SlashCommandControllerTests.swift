@@ -142,7 +142,8 @@ struct SlashCommandControllerTests {
         #expect(chat.composerPrefill == "/work fix it")
     }
 
-    /// A gateway refuses /queue as a command, and every prompt queues anyway.
+    /// A gateway refuses /queue as a command, so its text goes as a prompt,
+    /// never as a command of its own.
     @Test func queueSendsItsTextWithTheFiles() async throws {
         let script = LegacyChatScript()
         script.set("image.attach_bytes", .result(["attached": true, "path": "staged.png"]))
@@ -151,10 +152,10 @@ struct SlashCommandControllerTests {
         defer { cleanup() }
 
         await chat.submit(
-            "/queue look at this",
+            "/queue /undo",
             attachments: [PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image)])
         #expect(requests(server, "slash.exec").isEmpty)
-        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["look at this"])
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["/undo"])
         #expect(requests(server, "image.attach_bytes").count == 1)
     }
 

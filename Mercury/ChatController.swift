@@ -1128,21 +1128,25 @@ final class ChatController: Identifiable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if let command = SlashCommand(trimmed) {
-            // Every prompt queues behind the running turn, and a gateway
-            // refuses /queue as a command: send what it queues.
+            // A gateway refuses /queue as a command, but queues any prompt
+            // behind the running turn: send the text as it is.
             if !attachments.isEmpty, ["queue", "q"].contains(command.name) {
-                await submit(command.arg, attachments: attachments)
+                await submitPrompt(command.arg, attachments: attachments)
                 return
             }
             await runSlash(command, attachments: attachments, replyTo: replyTarget)
             return
         }
+        await submitPrompt(trimmed, attachments: attachments)
+    }
+
+    private func submitPrompt(_ text: String, attachments: [PendingAttachment]) async {
         let echoed = attachments.map(Self.echoAttachment(for:))
         let echoID = store.appendUserMessage(
-            trimmed, attachments: echoed, state: .sending, replyTo: replyTarget)
+            text, attachments: echoed, state: .sending, replyTo: replyTarget)
         replyTarget = nil
         if !attachments.isEmpty { pendingUploads[echoID] = attachments }
-        await dispatch(text: trimmed, echoID: echoID)
+        await dispatch(text: text, echoID: echoID)
     }
 
     /// Reply to a message: the composer quotes it until the next prompt or
@@ -1430,7 +1434,7 @@ final class ChatController: Identifiable {
     /// Commands that act on their text at once, without a prompt the files
     /// could go with, or that leave this chat and its composer.
     private static let commandsRunWithoutFiles: Set<String> = [
-        "btw", "bg", "background", "steer", "s", "review", "refine", "new", "reset",
+        "btw", "bg", "background", "steer", "s", "review", "refine", "loop", "proactive", "new", "reset",
     ]
 
     /// True when the command sent nothing its attachments could go with.
@@ -1467,12 +1471,8 @@ final class ChatController: Identifiable {
             return await apply(
                 outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
-            // The text goes back with the files, unless a newer draft is there.
-            var failed = command.name
-            if !attachments.isEmpty {
-                if hasUnsentDraft { failed = command.commandText } else { composerPrefill = "/\(command.commandText)" }
-            }
-            store.appendNotice("/\(failed) failed: \(Self.describe(error))", level: .error)
+            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
+            store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
             return true
         }
     }
