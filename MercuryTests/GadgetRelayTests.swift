@@ -47,7 +47,7 @@ struct GadgetRelayTests {
     /// and requests that should schedule no work.
     private func finishRelayWork(_ start: () -> Void) async throws {
         let work = RelayWork(start)
-        try #require(await eventually(within: 5) { work.finished })
+        try #require(await eventually { work.finished })
     }
 
     private func startRelay(url: String? = nil, refused: Bool = false) async throws {

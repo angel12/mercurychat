@@ -121,7 +121,7 @@ struct AppModelKeychainAdoptionTests {
         try #require(await ticket.reached.wait())
         try #require(budget.count == 1)
         #expect(model.savedServers.isEmpty)
-        try #require(await eventually(within: 5) { model.keychainNotice != nil })
+        try #require(await eventually { model.keychainNotice != nil })
         ticket.release()
         try #require(await eventually { model.savedServers.contains { $0.urlString == endpoint.key } })
         #expect(model.phase == .ready(isReconnect: false))

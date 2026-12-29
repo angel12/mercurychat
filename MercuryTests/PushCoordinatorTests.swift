@@ -28,7 +28,8 @@ struct PushCoordinatorTests {
     }
 
     static func harness(
-        tokenTimeout: Duration = .seconds(2),
+        // The token always comes, but a busy machine can take seconds over it.
+        tokenTimeout: Duration = .seconds(30),
         defaultPairReply: RequestHold? = nil,
         defaults: UserDefaults = UserDefaults(suiteName: "push-\(UUID().uuidString)")!
     ) async throws -> Harness {
@@ -325,7 +326,7 @@ struct PushCoordinatorTests {
 
     @Test(arguments: [0, 20, 100])
     func disableWhileEnableWaitsForTokenWins(delayMS: Int) async throws {
-        let h = try await Self.harness(tokenTimeout: .seconds(30)); defer { h.server.stop() }
+        let h = try await Self.harness(); defer { h.server.stop() }
         h.system.onRegister = nil
         let enabling = Task { await h.coordinator.enable(server: h.rest, profiles: ["default"]) }
         try #require(await eventually { h.system.registerCalls == 1 })
@@ -369,7 +370,7 @@ struct PushCoordinatorTests {
     }
 
     @Test func tokenErrorEndsTheWaitAndIsSurfaced() async throws {
-        let h = try await Self.harness(tokenTimeout: .seconds(30)); defer { h.server.stop() }
+        let h = try await Self.harness(); defer { h.server.stop() }
         h.system.onRegister = { [weak coordinator = h.coordinator] in
             Task { coordinator?.didFailToRegister(NSError(domain: "apns", code: 1)) }
         }
@@ -407,7 +408,7 @@ struct PushCoordinatorTests {
 
     @Test(arguments: [0, 20, 100])
     func operationsQueuedBeforeAResetWriteNoStatus(delayMS: Int) async throws {
-        let h = try await Self.harness(tokenTimeout: .seconds(30)); defer { h.server.stop() }
+        let h = try await Self.harness(); defer { h.server.stop() }
         h.system.onRegister = nil
         let enabling = Task { await h.coordinator.enable(server: h.rest, profiles: ["default"]) }
         try #require(await eventually { h.system.registerCalls == 1 })

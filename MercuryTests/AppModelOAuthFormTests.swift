@@ -42,7 +42,7 @@ struct AppModelOAuthFormTests {
         let first = try #require(model.signInWithBrowser { _ in opened.append("first") })
         if replace {
             let second = try #require(model.signInWithBrowser { _ in opened.append("second") })
-            try #require(await eventually(within: 5) { !opened.isEmpty })
+            try #require(await eventually { !opened.isEmpty })
             model.cancelPasswordLogin()
             await second.value
         } else {

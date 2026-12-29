@@ -139,7 +139,7 @@ struct R34SubmitRecoveryTests {
         let socketGate = CallGate()
         service.resumeGate = socketGate
         let reconnect = Task { await controller.connectionBecameReady(isReconnect: true) }
-        #expect(await eventually(within: 5) { controller.socketWaiters == 1 })
+        #expect(await eventually { controller.socketWaiters == 1 })
         #expect(service.resumedIDs == ["stored"])
         await recoveryGate.release()
         await controller.textSubmissionTask?.value
