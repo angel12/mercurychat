@@ -367,13 +367,13 @@ struct MultiWindowChatTests {
         let next = try await resumedChat(model, "stored-a")
         #expect(Set(users(next).map(\.text)) == ["/plan this", "/goal that"])
         #expect(users(next).allSatisfy { $0.sendState == .failed })
-        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerPrefill == nil)
+        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerText.isEmpty)
 
         // A retry that fails too keeps the bubble, file included.
         let plan = { try #require(self.users(next).first { $0.text == "/plan this" }) }
         await next.retrySend(messageID: try plan().id)
         #expect(try plan().sendState == .failed && plan().attachments.map(\.filename) == ["n.txt"])
-        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerPrefill == nil)
+        #expect(next.attachments.items.map(\.id) == ["d"] && next.composerText.isEmpty)
 
         script.set("slash.exec", .result(["type": "send", "message": "make a plan"]))
         script.set(
@@ -428,11 +428,11 @@ struct MultiWindowChatTests {
         let one = try await resumedChat(model, "stored-a")
         let two = try await resumedChat(model, "stored-a")
         one.composerText = "one"
-        two.composerText = "two"
         model.closeChat(one)
-        // A reconnect opens the session again under the text being written.
+        // A reconnect opens the session again, but brings no draft in.
         await two.begin(.resume(try session("stored-a")))
-        #expect(two.composerText == "two")
+        #expect(two.composerText.isEmpty)
+        two.composerText = "two"
         model.closeChat(two)
         let next = try await resumedChat(model, "stored-a")
         #expect(next.composerText == "two")
@@ -452,12 +452,57 @@ struct MultiWindowChatTests {
         next.composerText = ""
 
         let left = try await resumedChat(model, "stored-a")
+        let shown = try await resumedChat(model, "stored-a")
         left.composerText = "left before"
         model.closeChat(left)
-        let shown = try await resumedChat(model, "stored-a")
         shown.composerText = "on screen"
         await model.deleteSession(try session("stored-a"))
         await model.closeChat(shown)?.value
+        #expect(!model.hasWorkAtRisk)
+    }
+
+    /// The next message typed under a new chat's first one, which then fails,
+    /// goes where that one does.
+    @Test func aDraftFollowsAFirstMessageThatFails() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let gate = TestReplyGate()
+        script.set("prompt.submit", .held(.error(code: 5000, message: "no"), gate))
+        let chat = try #require(model.openChat(profile: nil))
+        await chat.begin(.create(cwd: "/work", title: nil))
+        chat.composerText = "first"
+        chat.sendComposer()
+        #expect(chat.composerText.isEmpty)
+        // The keyboard puts the sent text back: not a draft.
+        chat.composerText = "first"
+        #expect(chat.draft == nil)
+        try #require(await gate.reached.wait())
+        #expect(chat.composerText.isEmpty)
+        chat.composerText = "second"
+        let closed = model.closeChat(chat)
+        gate.open()
+        await closed?.value
+
+        let next = try #require(model.openChat(profile: nil))
+        await next.begin(.create(cwd: "/work", title: nil))
+        #expect(users(next).map(\.text) == ["first"])
+        #expect(next.composerText == "second")
+    }
+
+    @Test func aFileThatFailsToPrepareLeavesNoDraft() async throws {
+        let (model, _, cleanup) = try await connectedModel(Script())
+        defer { cleanup() }
+        let one = try await resumedChat(model, "stored-a")
+        let two = try await resumedChat(model, "stored-a")
+        one.composerText = "one"
+        model.closeChat(one)
+        two.attachments.reserveSlots(1)
+        await model.closeChat(two)?.value
+        two.attachments.endPreparation()
+        let next = try await resumedChat(model, "stored-a")
+        #expect(next.composerText == "one")
+        next.composerText = ""
         #expect(!model.hasWorkAtRisk)
     }
 

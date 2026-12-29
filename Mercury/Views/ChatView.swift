@@ -227,21 +227,11 @@ private struct ChatContentView: View {
             }
         }
         // Slash commands that need the view: bare /model or /reasoning open
-        // the settings, /undo hands back a draft, /new opens a fresh chat.
+        // the settings, /new opens a fresh chat.
         .onChange(of: controller.settingsRequested) { _, requested in
             guard requested else { return }
             controller.settingsRequested = false
             settingsShown = true
-        }
-        .onChange(of: controller.composerPrefill) { _, prefill in
-            guard let prefill else { return }
-            controller.composerPrefill = nil
-            // Typed while the command ran: keep it, and show the other text.
-            guard controller.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                controller.store.appendNotice("Kept your new draft. The earlier text was:\n\(prefill)")
-                return
-            }
-            controller.composerText = prefill
         }
         .onAppear {
             isOnScreen = true
@@ -1186,20 +1176,7 @@ private struct ComposerView: View {
     private func send() {
         slashCompletions = nil
         guard canSend else { return }
-        let message = text
-        let outgoing = attachments.items
-        text = ""
-        attachments.clear()
-        controller.startSubmission {
-            // The keyboard can commit pending marked/autocorrect text OVER a
-            // synchronous clear, resurrecting the sent message in the field
-            // (#4). Re-clear once that commit has settled — but only when
-            // the field still holds exactly what was sent, so a fast next
-            // message is never wiped.
-            await Task.yield()
-            if text == message { text = "" }
-            await controller.submit(message, attachments: outgoing)
-        }
+        controller.sendComposer()
     }
 }
 

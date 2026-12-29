@@ -189,6 +189,27 @@ struct BotChatControllerTests {
         #expect(rpcMethods(server).contains("session.resume"))
     }
 
+    /// The sessions list opens a Bot Chat by its session, without its bot.
+    @Test func aDraftLeftFromTheSessionsListIsThereFromTheBotsList() async throws {
+        let script = GatewayScript()
+        script.setCanonicalExists(true)
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+
+        let listed = try #require(model.openChat(profile: "researcher"))
+        let session = try #require(
+            SessionSummary(json: ["session_id": "stored-canonical", "profile": "researcher"]))
+        await listed.begin(.resume(session))
+        listed.composerText = "half a thought"
+        await model.closeChat(listed)?.value
+
+        let bot = try #require(model.openChat(profile: "researcher"))
+        await bot.begin(.bot(profile: "researcher", expectCanonical: true))
+        #expect(bot.runtimeID == "rt-resumed")
+        #expect(bot.composerText == "half a thought")
+        #expect(bot.draft?.key.bot == "researcher")
+    }
+
     /// Leaving a canonical chat is navigation, not a request to end its
     /// runtime. Exercise the real AppModel close path and await teardown
     /// directly too, so the absence of a close is not a timing assertion.

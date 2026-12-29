@@ -339,7 +339,8 @@ final class AppModel {
         guard let index = openChats.firstIndex(where: { $0 === controller }) else { return nil }
         openChats.remove(at: index)
         controller.invalidate()
-        if let draft = controller.draft, !deletedSessions.contains(where: { matches(draft.key, $0) }) {
+        let draft = controller.draft
+        if let draft, !deletedSessions.contains(where: { matches(draft.key, $0) }) {
             drafts.append(draft)
         }
         leavingChats.append(controller)
@@ -349,6 +350,11 @@ final class AppModel {
             // No suspension from here to teardown's own check, so of two
             // chats leaving one session the last always closes it.
             leavingChats.removeAll { $0 === controller }
+            // Whether a new chat's first message went out decides which chat
+            // takes the draft.
+            if let index = drafts.firstIndex(where: { $0.id == draft?.id }) {
+                drafts[index].key = controller.unsentKey
+            }
             if let connection, connection === self.connection, let unsent = controller.unsentWork() {
                 keepUnsent(unsent)
             }
@@ -383,7 +389,8 @@ final class AppModel {
     /// The latest one: two windows can each leave a draft in one session, and
     /// the other then waits for the next time it's opened.
     private func takeDraft(_ key: ChatController.UnsentKey) -> ChatController.Draft? {
-        drafts.lastIndex { matches($0.key, key) }.map { drafts.remove(at: $0) }
+        drafts.removeAll(where: \.isEmpty)
+        return drafts.lastIndex { matches($0.key, key) }.map { drafts.remove(at: $0) }
     }
 
     /// Stored ids aren't unique across profiles: an imported profile keeps
@@ -2133,7 +2140,7 @@ final class AppModel {
     /// or a draft a closed one left, or a message it's still sending or
     /// couldn't send.
     var hasWorkAtRisk: Bool {
-        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || !drafts.isEmpty || openChats.contains {
+        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || !drafts.allSatisfy(\.isEmpty) || openChats.contains {
             $0.store.running || $0.draft != nil
                 || $0.submissionsInFlight > 0 || $0.unsentWork() != nil
         }

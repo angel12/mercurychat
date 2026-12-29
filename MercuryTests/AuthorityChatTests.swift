@@ -212,17 +212,17 @@ struct AuthorityChatTests {
         script.set("prompt.btw", .error(code: 4001, message: "invalid_params"))
         await chat.submit("/btw and now?", attachments: files)
         #expect(chat.attachments.items.map(\.id) == ["a", "n"])
-        #expect(chat.composerPrefill == "/btw and now?")
+        #expect(chat.composerText == "/btw and now?")
 
         // An older server would take the question and drop n.txt: not asked.
         script.set("runtime.describe", .result(["capabilities": ["session-client-v1"]]))
         chat.attachments.items.removeAll()
-        chat.composerPrefill = nil
+        chat.composerText = ""
         await chat.submit("/btw this one?", attachments: [files[1]])
         #expect(requests(server, "prompt.btw").count == 2)
         #expect(requests(server, "file.attach").count == 2)
         #expect(chat.attachments.items.map(\.id) == ["n"])
-        #expect(chat.composerPrefill == "/btw this one?")
+        #expect(chat.composerText == "/btw this one?")
     }
 
     /// The server never said whether it takes files: an older one would take
@@ -243,7 +243,7 @@ struct AuthorityChatTests {
         #expect(requests(server, "image.attach_bytes").isEmpty)
         #expect(requests(server, "prompt.btw").isEmpty)
         #expect(chat.attachments.items.map(\.id) == ["a"])
-        #expect(chat.composerPrefill == "/btw this one?")
+        #expect(chat.composerText == "/btw this one?")
         #expect(notices(chat).contains { $0?.hasPrefix("/btw failed: ") == true })
     }
 
@@ -274,15 +274,16 @@ struct AuthorityChatTests {
                 data: ["reason": "invalid_params", "detail": "/loop does not take attachments"]))
         await chat.submit("/up-now 1h", attachments: [Self.image])
         #expect(requests(server, "slash.exec").count == 3)
-        #expect(chat.composerPrefill == "/up-now 1h")
+        #expect(chat.composerText == "/up-now 1h")
         #expect(chat.attachments.items.map(\.id) == ["a"])
 
         // Not knowing whose command it is, don't run it without them.
         chat.attachments.clear()
+        chat.composerText = ""
         script.set("commands.catalog", .error(code: 5020, message: "boom"))
         await chat.submit("/up-now 2h", attachments: [Self.image])
         #expect(requests(server, "slash.exec").count == 3)
-        #expect(chat.composerPrefill == "/up-now 2h")
+        #expect(chat.composerText == "/up-now 2h")
         #expect(chat.attachments.items.map(\.id) == ["a"])
     }
 
