@@ -930,7 +930,10 @@ public final class TranscriptStore {
         /// its caption. False when it isn't one of them. A send with only
         /// attachments is an empty paragraph, or one of nothing but refs.
         mutating func remove(_ caption: String) -> Bool {
-            let sent = caption.components(separatedBy: "\n\n")
+            // A message that ends in a line break leaves it on the next one.
+            func trimmed(_ parts: [String]) -> [String] { parts.map { String($0.drop { $0 == "\n" }) } }
+            let sent = trimmed(caption.components(separatedBy: "\n\n"))
+            let paragraphs = trimmed(self.paragraphs)
             guard paragraphs.count >= sent.count else { return false }
             for start in 0...(paragraphs.count - sent.count) {
                 let last = start + sent.count - 1
@@ -942,7 +945,7 @@ public final class TranscriptStore {
                     AttachmentMarkers.parse(text: "x\n" + below, rawContent: nil).text
                         .trimmingCharacters(in: .whitespacesAndNewlines) == "x"
                 else { continue }
-                paragraphs.removeSubrange(start...last)
+                self.paragraphs.removeSubrange(start...last)
                 return true
             }
             return false
@@ -1023,18 +1026,11 @@ public final class TranscriptStore {
                 return true
             })
         {
-            // Nothing names the sender. The newest prompt, still unanswered,
-            // is this turn's: sent here (the server may have reworded it), or
-            // on a history page read after the turn began.
-            if !joinedEchoes.contains(last.id),
-                echoes.contains(where: { $0.id == last.id && $0.sendState != .queued && $0.sendState != .failed })
-            {
-                // Still going out, so maybe not this turn's after all: it can
-                // yet fail, or start.
-                let isSending = last.sendState == .sending
-                let result = own([last.id])
-                if isSending { unstartedEchoes.append(last.id) }
-                return result
+            // Nothing names the sender. The newest prompt, accepted and still
+            // unanswered, is this turn's: sent here (the server may have
+            // reworded it), or on a history page read after the turn began.
+            if last.sendState == .sent, !joinedEchoes.contains(last.id), echoes.contains(where: { $0.id == last.id }) {
+                return own([last.id])
             }
             if last.rowID != nil, last.text == prompt.text { return .elsewhere }
         }

@@ -146,6 +146,8 @@ struct LivePromptTests {
         (["one"], #""look\n@file:/x.txt\n\none""#, "[]", ["one:0", "look:1"]),
         // Their text starts with ours.
         (["ok"], #""ok\nplus this\n\nok""#, "[]", ["ok:0", "ok\nplus this:0"]),
+        // Their text ends in a line break.
+        (["one"], #""theirs\n\n\none""#, "[]", ["one:0", "theirs:0"]),
     ] as [([String], String, String, [String])])
     func aBatchTellsItsSendsApart(_ own: [String], _ text: String, _ refs: String, _ shown: [String]) {
         let store = TranscriptStore()
@@ -163,12 +165,13 @@ struct LivePromptTests {
         #expect(users(store).allSatisfy { $0.sendState == .sent })
     }
 
-    /// Nothing names the sender, and the send hasn't gone out: it can still
-    /// fail, or start for real.
-    @Test func aLegacySendGoingOutIsntSettledByAnotherText() {
+    /// Nothing names the sender, but ours is still going out.
+    @Test func aLegacySendGoingOutDoesntHideAnothersPrompt() {
         let store = TranscriptStore()
         let echo = store.appendUserMessage("mine", state: .sending)
         store.apply(start(#""turn_id":"t1","user_text":"other""#))
+        #expect(users(store).map(\.text) == ["mine", "other"])
+        #expect(users(store).first?.sendState == .sending)
         #expect(!store.hasStarted(echo))
     }
 
