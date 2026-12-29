@@ -908,7 +908,8 @@ private struct ComposerView: View {
     /// Hermes's guess at the next message, while the composer is empty.
     private var suggestion: String? {
         guard text.isEmpty, attachments.items.isEmpty, !attachments.isBusyPreparing,
-            controller.replyTarget == nil, !controller.store.running
+            controller.replyTarget == nil, !controller.store.running,
+            controller.store.pendingApproval == nil, controller.store.pendingClarify == nil
         else { return nil }
         return controller.store.suggestion
     }
@@ -1001,7 +1002,7 @@ private struct ComposerView: View {
                             .font(.title2)
                     }
                     .buttonStyle(.borderless)
-                    .help("Use the suggested message (Tab)")
+                    .help("Use the suggested message")
                     .accessibilityLabel("Use suggestion: \(suggestion)")
                 }
 
