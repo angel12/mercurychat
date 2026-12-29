@@ -17,6 +17,22 @@ public enum TranscriptItem: Sendable, Equatable, Identifiable {
         case .notice(let n): return n.id
         }
     }
+
+    /// What a reply to this message quotes. Nil when it can't be replied to:
+    /// a reply still being written, a message that didn't go out, a tool row.
+    public var replyTarget: ReplyTarget? {
+        switch self {
+        case .user(let m):
+            guard m.sendState == .sent || m.sendState == .queued else { return nil }
+            let text = m.text.isEmpty ? m.attachments.map(\.filename).joined(separator: ", ") : m.text
+            return ReplyTarget(author: .user, text: text, messageID: m.id, rowID: m.rowID)
+        case .assistant(let m):
+            guard !m.isStreaming else { return nil }
+            return ReplyTarget(author: .assistant, text: m.text, messageID: m.id, rowID: m.rowID)
+        case .tool, .notice:
+            return nil
+        }
+    }
 }
 
 public struct UserMessage: Sendable, Equatable, Identifiable {
@@ -50,11 +66,14 @@ public struct UserMessage: Sendable, Equatable, Identifiable {
     /// A safety-refused turn the backend kept for display (`content_refused`):
     /// the message is shown greyed with this notice under it.
     public var refusalNotice: String?
+    /// The earlier message this one replies to.
+    public var replyTo: ReplyTarget?
 
     public init(
         id: String, text: String, attachments: [MessageAttachment] = [],
         sendState: SendState = .sent,
-        rowID: Int? = nil, timestamp: Date? = nil, refusalNotice: String? = nil
+        rowID: Int? = nil, timestamp: Date? = nil, refusalNotice: String? = nil,
+        replyTo: ReplyTarget? = nil
     ) {
         self.id = id
         self.text = text
@@ -63,6 +82,7 @@ public struct UserMessage: Sendable, Equatable, Identifiable {
         self.rowID = rowID
         self.timestamp = timestamp
         self.refusalNotice = refusalNotice
+        self.replyTo = replyTo
     }
 }
 

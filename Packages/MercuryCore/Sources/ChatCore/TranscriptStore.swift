@@ -85,6 +85,9 @@ public final class TranscriptStore {
     /// The bubbles drawn for other devices' prompts, and the submission each
     /// was drawn from: this device's own when a batch starts with its send.
     private var peerPrompts: [String: String?] = [:]
+    /// The bubble whose start left something out that it doesn't show (a
+    /// reply's quote, say), until its stored row is known.
+    private var incompletePrompt: String?
     /// Bubbles whose prompts ran as one turn, and the text they ran as: the
     /// server stores one user row for all of them.
     private var joinedPrompts: [(echoes: [String], text: String)] = []
@@ -527,7 +530,8 @@ public final class TranscriptStore {
             return .user(
                 UserMessage(
                     id: message.id, text: parsed.text, attachments: parsed.attachments,
-                    rowID: message.rowID, timestamp: message.timestamp, refusalNotice: refusal))
+                    rowID: message.rowID, timestamp: message.timestamp, refusalNotice: refusal,
+                    replyTo: message.replyTo))
         case "assistant":
             guard !message.text.isEmpty || !(message.reasoning ?? "").isEmpty else {
                 return nil
@@ -630,7 +634,7 @@ public final class TranscriptStore {
     /// this reconciles against what's already rendered instead of appending
     /// a second copy of the turn.
     public func restoreInflight(
-        user: String, corrections: [String] = [], assistant: String,
+        user: String, replyTo: ReplyTarget? = nil, corrections: [String] = [], assistant: String,
         streaming: Bool, error: String? = nil
     ) {
         var turnStart = items.count
@@ -642,7 +646,11 @@ public final class TranscriptStore {
             let sentText = sent.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let existing = items.lastIndex(where: { item in
                 guard case .user(let m) = item, m.sendState == .sent,
-                    waitingRow(forEcho: m.id) == nil else { return false }
+                    waitingRow(forEcho: m.id) == nil,
+                    // A stored row has its own quote: without this one, it is
+                    // an earlier message with the same text.
+                    replyTo == nil || m.rowID == nil || m.replyTo == replyTo
+                else { return false }
                 return m.text == user
                     || m.text == sent.text
                         // A staged image is on the bubble but not in the text.
@@ -656,6 +664,7 @@ public final class TranscriptStore {
                 markPromptStarted(appendUserMessage(sent.text, attachments: sent.attachments))
                 turnStart = items.count - 1
             }
+            if let replyTo { setReply(of: items[turnStart].id, to: replyTo) }
         }
         var seenUserTexts = Set(
             items[turnStart...].compactMap { item -> String? in
@@ -836,14 +845,14 @@ public final class TranscriptStore {
     @discardableResult
     public func appendUserMessage(
         _ text: String, attachments: [MessageAttachment] = [],
-        state: UserMessage.SendState = .sent
+        state: UserMessage.SendState = .sent, replyTo: ReplyTarget? = nil
     ) -> String {
         let id = nextLiveID("user")
         items.append(
             .user(
                 UserMessage(
                     id: id, text: text, attachments: attachments, sendState: state,
-                    timestamp: Date())))
+                    timestamp: Date(), replyTo: replyTo)))
         // Sent while a turn runs: drawn here, but its own turn starts later.
         if running || state == .queued { turnBoundaries.deferred.insert(id) }
         unstartedEchoes.append(id)
@@ -863,6 +872,31 @@ public final class TranscriptStore {
         // Queued at any point: its turn starts later, wherever it runs. Kept
         // for good, so it never becomes a boundary at its send position.
         if state == .queued { turnBoundaries.deferred.insert(id) }
+    }
+
+    /// The message this one replies to; nil takes the quote off.
+    public func setReply(of id: String, to target: ReplyTarget?) {
+        guard let index = items.firstIndex(where: { $0.id == id }), case .user(var message) = items[index]
+        else { return }
+        message.replyTo = target
+        items[index] = .user(message)
+    }
+
+    /// The stored row of a prompt that was drawn without all of it, once its
+    /// turn has ended. Reported once.
+    public func takeIncompletePromptRow() -> Int? {
+        guard !running, let id = incompletePrompt, let rowID = items.first(where: { $0.id == id })?.rowID
+        else { return nil }
+        incompletePrompt = nil
+        return rowID
+    }
+
+    /// Give a prompt drawn at its start the quote its stored row has.
+    public func adoptReply(from rows: [TranscriptMessage], rowID: Int) {
+        guard let target = rows.first(where: { $0.rowID == rowID })?.replyTo,
+            let item = items.first(where: { $0.rowID == rowID && $0.replyTarget?.author == .user })
+        else { return }
+        setReply(of: item.id, to: target)
     }
 
     /// Surface the accepted next-turn prompt from a resume payload
@@ -924,6 +958,8 @@ public final class TranscriptStore {
         var submissionID: String?
         /// Several queued sends, joined by blank lines.
         var isBatch: Bool
+        /// The stored row has more than this frame does.
+        var isDeferred: Bool
 
         init?(_ payload: JSONValue) {
             guard payload["display_kind"]?.stringValue == nil else { return nil }
@@ -931,10 +967,11 @@ public final class TranscriptStore {
             refs = payload["user_attachment_refs"]?.arrayValue?.compactMap(\.stringValue) ?? []
             submissionID = payload["user_submission_id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
             isBatch = payload["user_prompt_batch"]?.truthy == true
+            isDeferred = payload["user_prompt_deferred"]?.truthy == true
             parse()
             // A deferred prompt can come without its text (too long, a voice
             // note): it shows once history is read, but the turn is its own.
-            guard payload["user_prompt_deferred"]?.truthy == true || !text.isEmpty || !attachments.isEmpty
+            guard isDeferred || !text.isEmpty || !attachments.isEmpty
             else { return nil }
         }
 
@@ -997,6 +1034,12 @@ public final class TranscriptStore {
                 markPromptStarted(id)
                 setUserMessageState(id: id, .sent)
             }
+            // A queued reply restored after a relaunch has no quote yet.
+            if prompt.isDeferred, !prompt.isBatch, let id = ids.first,
+                echoes.contains(where: { $0.id == id && $0.replyTo == nil })
+            {
+                incompletePrompt = id
+            }
             let moved = moveBelowPeerPrompts(ids)
             let bubbles = ids + (rest.map { [drawPeerPrompt($0)] } ?? [])
             if bubbles.count > 1 { joinedPrompts.append((bubbles, prompt.text)) }
@@ -1026,7 +1069,8 @@ public final class TranscriptStore {
             var rest = prompt
             let joined = echoes.filter { echo in
                 // The authority joins only what it admitted.
-                guard echo.sendState != .failed,
+                // Replies always run alone.
+                guard echo.sendState != .failed, echo.replyTo == nil,
                     prompt.submissionID == nil || echoAdmissions[echo.id] != nil || !bound.contains(echo.id)
                 else { return false }
                 return (!echo.text.isEmpty || !echo.attachments.isEmpty) && rest.remove(caption(echo))
@@ -1068,6 +1112,8 @@ public final class TranscriptStore {
         let id = nextLiveID("user")
         items.append(.user(UserMessage(id: id, text: prompt.text, attachments: prompt.attachments, timestamp: clock())))
         peerPrompts[id] = prompt.submissionID
+        // Joined sends are never replies.
+        incompletePrompt = prompt.isDeferred && !prompt.isBatch ? id : nil
         if let submissionID = prompt.submissionID, promptSubmissions[submissionID] == nil { promptSubmissions[submissionID] = id }
         lastError = nil
         return id
