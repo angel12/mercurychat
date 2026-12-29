@@ -1449,8 +1449,8 @@ final class ChatController: Identifiable {
     private static let commandsRunWithoutFiles: Set<String> = [
         "bg", "background", "steer", "s", "loop", "proactive", "new", "reset",
     ]
-    /// Commands a session authority gives files to. `hermes serve` can't:
-    /// its /review takes none, and its /btw can't read them.
+    /// Commands a session authority gives files to (hermes v1.0.7). Others
+    /// can't: their /review takes none, and their /btw can't read them.
     private static let commandsRunWithFiles: Set<String> = ["btw", "review", "refine"]
 
     /// The command wasn't run: its text and files go back to the composer.
@@ -1463,7 +1463,8 @@ final class ChatController: Identifiable {
     private func refusesFiles(_ command: SlashCommand) async -> Bool {
         if Self.commandsRunWithoutFiles.contains(command.name) { return true }
         guard Self.commandsRunWithFiles.contains(command.name) else { return false }
-        return await !connection.isSessionAuthority
+        // If asking fails, so does running it, and that says why.
+        return await (try? connection.commandsTakeFiles()) == false
     }
 
     /// Run a command that takes files itself. False when its files still have

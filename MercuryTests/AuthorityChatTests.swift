@@ -13,7 +13,9 @@ import Testing
 struct AuthorityChatTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
-        private var replies: [String: TestRPCReply] = [:]
+        private var replies: [String: TestRPCReply] = [
+            "runtime.describe": .result(["capabilities": ["slash-exec-attachments-v1"]])
+        ]
         private var history = #"{"messages": []}"#
         private var historyFetches = 0
 
@@ -206,11 +208,21 @@ struct AuthorityChatTests {
         #expect(chat.attachments.items.isEmpty)
         #expect(notices(chat).last == "Asking on the side: what is this? (a.png, n.txt)")
 
-        // A server too old for it refuses: everything goes back.
+        // Refused: everything goes back.
         script.set("prompt.btw", .error(code: 4001, message: "invalid_params"))
         await chat.submit("/btw and now?", attachments: files)
         #expect(chat.attachments.items.map(\.id) == ["a", "n"])
         #expect(chat.composerPrefill == "/btw and now?")
+
+        // An older server would take the question and drop n.txt: not asked.
+        script.set("runtime.describe", .result(["capabilities": ["session-client-v1"]]))
+        chat.attachments.items.removeAll()
+        chat.composerPrefill = nil
+        await chat.submit("/btw this one?", attachments: [files[1]])
+        #expect(requests(server, "prompt.btw").count == 2)
+        #expect(requests(server, "file.attach").count == 2)
+        #expect(chat.attachments.items.map(\.id) == ["n"])
+        #expect(chat.composerPrefill == "/btw this one?")
     }
 
     /// The server refuses the files before it runs anything, so the command
