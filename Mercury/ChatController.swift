@@ -2378,6 +2378,8 @@ extension ApprovalRequest {
         if fileDiff != nil { return nil }
         return switch kind {
         case .schedule, .scheduleEdit: nil
+        // Its price and what it buys are the description.
+        case .spend: description?.isEmpty == false ? nil : command
         case .command, .access, .network: command
         }
     }

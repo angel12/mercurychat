@@ -408,6 +408,36 @@ struct AuthorityChatTests {
         ])
     }
 
+    /// The card shows its price, and an answer covers this one job.
+    @Test func aPaidVideoAsksWithItsPrice() async throws {
+        let script = Script()
+        script.set("approval.respond", .result(["status": "resolved"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        func ask(_ id: String, _ description: JSONValue) {
+            server.pushEvent(
+                "approval.request", sessionID: "local-abc",
+                payload: [
+                    "kind": "approval", "approval_kind": "spend", "prompt_id": .string(id), "execution_generation": 2,
+                    "command": "veo3.1", "description": description, "choices": ["once", "deny"],
+                ])
+        }
+        ask("p1", "$2.58 for Veo 3.1, 8s, 1080p.")
+        try await waitForMarker(server, chat)
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(approval.kind == .spend && approval.displayedCommand == nil)
+        #expect(approval.choices.map { ApprovalChoiceCopy.label(for: $0, kind: approval.kind) } == ["Allow", "Deny"])
+        #expect(await chat.respondApproval(approval, choice: "once", include: nil))
+        #expect(requests(server, "approval.respond").last?.params == [
+            "session_id": "local-abc", "execution_generation": 2, "prompt_id": "p1", "choice": "once",
+        ])
+
+        // Never a card that says nothing about what it buys.
+        ask("p2", "")
+        #expect(await eventually { chat.store.pendingApproval?.displayedCommand == "veo3.1" })
+    }
+
     @Test func stopIsAlwaysMarkedAsAPersons() async throws {
         let script = Script()
         script.set("session.interrupt", .result(["session_id": "local-abc", "execution_generation": 2]))
