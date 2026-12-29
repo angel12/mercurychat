@@ -1449,8 +1449,9 @@ final class ChatController: Identifiable {
     private static let commandsRunWithoutFiles: Set<String> = [
         "bg", "background", "steer", "s", "loop", "proactive", "new", "reset",
     ]
-    /// Commands a session authority gives files to; `hermes serve` can't.
-    private static let commandsRunWithFiles: Set<String> = ["review", "refine"]
+    /// Commands a session authority gives files to. `hermes serve` can't:
+    /// its /review takes none, and its /btw can't read them.
+    private static let commandsRunWithFiles: Set<String> = ["btw", "review", "refine"]
 
     /// The command wasn't run: its text and files go back to the composer.
     private func giveBack(_ command: SlashCommand, attachments: [PendingAttachment]) {
@@ -1472,9 +1473,12 @@ final class ChatController: Identifiable {
     ) async throws -> Bool? {
         if !Self.commandsRunWithFiles.contains(command.name) {
             // A command the user defined may be another name for one of them.
-            // Only the server knows, and it refuses the files if not.
+            // Only the server knows, and it refuses the files if not. It
+            // reads `-` and `_` alike.
+            func spelled(_ name: String) -> String { name.replacingOccurrences(of: "_", with: "-") }
             guard await connection.isSessionAuthority,
-                let own = try? await connection.userSlashCommands(sessionID: runtimeID), own.contains(command.name)
+                try await connection.userSlashCommands(sessionID: runtimeID)
+                    .contains(where: { spelled($0) == spelled(command.name) })
             else { return nil }
         }
         do {
@@ -1601,13 +1605,9 @@ final class ChatController: Identifiable {
             return true
         }
         do {
-            // Staged on the session until the question names them: no prompt
-            // may go out in between and take them.
-            try await RuntimeSubmissionQueue.perform(on: connection, runtimeID: runtimeID) {
-                _ = try await self.withStaged(attachments, text: question, runtimeID: runtimeID) {
-                    @Sendable [connection] text, uploads in
-                    try await connection.askSideQuestion(sessionID: runtimeID, text: text, attachments: uploads)
-                }
+            _ = try await withStaged(attachments, text: question, runtimeID: runtimeID) {
+                @Sendable [connection] text, uploads in
+                try await connection.askSideQuestion(sessionID: runtimeID, text: text, attachments: uploads)
             }
             let names = attachments.map(\.filename).joined(separator: ", ")
             store.appendNotice("Asking on the side: \(question)" + (names.isEmpty ? "" : " (\(names))"))

@@ -187,23 +187,49 @@ struct AuthorityChatTests {
         #expect(chat.attachments.items.map(\.id) == ["a"])
     }
 
+    @Test func sideQuestionTakesItsFiles() async throws {
+        let script = Script()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
+        script.set("file.attach", .result(["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]))
+        script.set("prompt.btw", .result(["task_id": "t1"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let files = [
+            PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image),
+            PendingAttachment(id: "n", filename: "n.txt", data: Data([1]), kind: .file),
+        ]
+
+        await chat.submit("/btw what is this?", attachments: files)
+        let asked = try #require(requests(server, "prompt.btw").last?.params)
+        #expect(asked["text"] == "what is this?\n@file:/s/n.txt")
+        #expect(asked["attachments"] == [["path": "/s/a.png", "mime": "image/png"]])
+        #expect(chat.attachments.items.isEmpty)
+        #expect(notices(chat).last == "Asking on the side: what is this? (a.png, n.txt)")
+
+        // A server too old for it refuses: everything goes back.
+        script.set("prompt.btw", .error(code: 4001, message: "invalid_params"))
+        await chat.submit("/btw and now?", attachments: files)
+        #expect(chat.attachments.items.map(\.id) == ["a", "n"])
+        #expect(chat.composerPrefill == "/btw and now?")
+    }
+
     /// The server refuses the files before it runs anything, so the command
     /// runs once, without them.
     @Test func aUserCommandThatTakesNoFilesStillRuns() async throws {
         let script = Script()
         script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
-        script.set("commands.catalog", .result(["categories": [["name": "User commands", "pairs": [["/up", "x"]]]]]))
+        script.set("commands.catalog", .result(["categories": [["name": "User commands", "pairs": [["/Up_now", "x"]]]]]))
         script.setCommandFiles(
             .error(
                 code: 4001, message: "invalid_params",
-                data: ["reason": "invalid_params", "detail": "/up does not take attachments"]))
+                data: ["reason": "invalid_params", "detail": "/up_now does not take attachments"]))
         script.set("slash.exec", .result(["type": "exec", "output": "3 days"]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
 
-        await chat.submit("/up", attachments: [Self.image])
+        await chat.submit("/up-now", attachments: [Self.image])
         #expect(requests(server, "slash.exec").count == 2)
-        #expect(notices(chat).first == "/up\n3 days")
+        #expect(notices(chat).first == "/up-now\n3 days")
         #expect(chat.attachments.items.map(\.id) == ["a"])
 
         // Another name for /loop would start it without them.
@@ -212,9 +238,17 @@ struct AuthorityChatTests {
             .error(
                 code: 4001, message: "invalid_params",
                 data: ["reason": "invalid_params", "detail": "/loop does not take attachments"]))
-        await chat.submit("/up 1h", attachments: [Self.image])
+        await chat.submit("/up-now 1h", attachments: [Self.image])
         #expect(requests(server, "slash.exec").count == 3)
-        #expect(chat.composerPrefill == "/up 1h")
+        #expect(chat.composerPrefill == "/up-now 1h")
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+
+        // Not knowing whose command it is, don't run it without them.
+        chat.attachments.clear()
+        script.set("commands.catalog", .error(code: 5020, message: "boom"))
+        await chat.submit("/up-now 2h", attachments: [Self.image])
+        #expect(requests(server, "slash.exec").count == 3)
+        #expect(chat.composerPrefill == "/up-now 2h")
         #expect(chat.attachments.items.map(\.id) == ["a"])
     }
 
