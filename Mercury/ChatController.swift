@@ -1443,7 +1443,7 @@ final class ChatController: Identifiable {
                 if sessionTools.isAuthority, AuthorityCommands.managesQueue(command.arg),
                     attachments.isEmpty || !command.arg.isEmpty
                 {
-                    self.attachments.putBack(attachments)
+                    if isInvalidated { unusedFiles += attachments } else { self.attachments.putBack(attachments) }
                     store.appendNotice(
                         "Queued messages show above the composer, where you can edit, remove or send them. To add one: /queue <message>")
                 } else {
@@ -1960,10 +1960,21 @@ final class ChatController: Identifiable {
             return
         }
         guard let storedID else { throw HermesError.notConnected }
-        guard
-            let undone = try await connection.rewindTurns(
+        let undone: RewoundTurns?
+        do {
+            undone = try await connection.rewindTurns(
                 sessionID: runtimeID, storedID: storedID, turns: turns, profile: effectiveProfile ?? profile)
-        else {
+        } catch let error as HermesError {
+            switch error {
+            case .timeout, .connectionClosed:
+                // The next /undo asks after this one first (`rewindTurns`).
+                store.appendNotice(
+                    "The connection dropped during /undo, so it may have gone through. If the message is gone, run /undo again before sending anything to get its text back.")
+            default: break
+            }
+            throw error
+        }
+        guard let undone else {
             store.appendNotice(turns == 1 ? "Nothing to undo." : "This chat has fewer than \(turns) messages to undo.")
             return
         }

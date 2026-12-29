@@ -850,6 +850,22 @@ struct AuthorityChatTests {
         #expect(notices(chat).last == "Compressed")
     }
 
+    /// It may have gone through: only a repeat brings the text back.
+    @Test func undoWithoutAReplySaysToRepeatIt() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        let gate = TestReplyGate()
+        script.set("session.mutate", .held(Self.undone, gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { gate.open(); cleanup() }
+
+        let undo = Task { await chat.submit("/undo") }
+        try #require(await gate.reached.wait())
+        server.dropSockets()
+        await undo.value
+        #expect(notices(chat).contains { $0?.contains("run /undo again before sending anything") == true })
+    }
+
     @Test func undoThatCannotRunChangesNothing() async throws {
         let script = Script()
         script.setHistory(Self.twoTurns)
