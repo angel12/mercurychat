@@ -91,6 +91,49 @@ struct SlashCommandControllerTests {
         #expect(chat.replyTarget == nil)
     }
 
+    @Test func aSkillTakesItsAttachments() async throws {
+        let script = LegacyChatScript()
+        script.set("slash.exec", .result(["type": "skill", "name": "work", "message": "BODY", "display": "/work fix it"]))
+        script.set("image.attach_bytes", .result(["attached": true, "path": "staged.png"]))
+        script.set("prompt.submit", .error(code: 5000, message: "boom"))
+        let (chat, server, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+        let image = PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image)
+
+        await chat.submit("/work fix it", attachments: [image])
+        let echo = try #require(chatUserMessages(chat).first)
+        #expect(echo.text == "/work fix it")
+        #expect(echo.attachments.map(\.filename) == ["a.png"])
+
+        // A retry sends the file again.
+        script.set("prompt.submit", .result(["status": "streaming"]))
+        await chat.retrySend(messageID: echo.id)
+        #expect(requests(server, "image.attach_bytes").count == 2)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["BODY", "BODY"])
+        #expect(chat.attachments.items.isEmpty)
+    }
+
+    /// Nothing went out for the files to go with.
+    @Test func otherCommandsLeaveAttachmentsInTheComposer() async throws {
+        let script = LegacyChatScript()
+        script.set("slash.exec", .result(["output": "fine"]))
+        let (chat, server, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+        let image = PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image)
+
+        await chat.submit("/status", attachments: [image])
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+        #expect(notices(chat).last?.text.contains("still in the composer") == true)
+
+        // These would answer without the files, so they don't run.
+        chat.attachments.clear()
+        await chat.submit("/btw what is this?", attachments: [image])
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+        #expect(chat.composerPrefill == "/btw what is this?")
+        #expect(requests(server, "prompt.btw").isEmpty)
+        #expect(requests(server, "image.attach_bytes").isEmpty)
+    }
+
     @Test func retryingAFailedSkillResendsTheBody() async throws {
         let script = LegacyChatScript()
         script.set(
