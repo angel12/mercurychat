@@ -437,23 +437,23 @@ struct ApprovalSheet: View {
     let request: ApprovalRequest
     let displayedKey: String
     let controller: ConversationController
+    @State private var showsAll = false
     @State private var selectedJobs: Set<Int>
+    @State private var detent: PresentationDetent
 
     init(request: ApprovalRequest, displayedKey: String, controller: ConversationController) {
         self.request = request
         self.displayedKey = displayedKey
         self.controller = controller
         _selectedJobs = State(initialValue: Set(request.jobs.map(\.index)))
+        // At half height the four choices can push what the command reaches
+        // below the fold, and the sheet would look complete without it.
+        _detent = State(initialValue: request.needsRoom ? .large : .medium)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            // Only the details scroll when a list of jobs outgrows the sheet:
-            // the choices stay visible.
-            ViewThatFits(in: .vertical) {
-                details
-                ScrollView(.vertical) { details }
-            }
+            ApprovalDetailsArea { details }
             VStack(spacing: 8) {
                 ForEach(request.choices, id: \.self) { choice in
                     Button {
@@ -475,14 +475,15 @@ struct ApprovalSheet: View {
         #if os(macOS)
             .frame(minWidth: 420)
         #else
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large], selection: $detent)
         #endif
     }
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 16) {
             ApprovalKindDetails(
-                request: request, selectedJobs: $selectedJobs, headlineFont: .title2.bold())
+                request: request, selectedJobs: $selectedJobs, showsAll: $showsAll,
+                headlineFont: .title2.bold())
             if let command = request.displayedCommand {
                 ScrollView(.horizontal) {
                     Text(command)
@@ -491,6 +492,7 @@ struct ApprovalSheet: View {
                 }
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
             }
+            ApprovalContextDetails(request: request)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
