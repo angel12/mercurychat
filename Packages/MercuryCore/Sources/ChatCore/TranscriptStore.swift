@@ -872,9 +872,34 @@ public final class TranscriptStore {
         unstartedEchoes.append(id)
         lastError = nil
         clearSuggestion()
-        userEchoCounter += 1
+        // Scrolls to it: not for one an earlier chat failed to send.
+        if state != .failed { userEchoCounter += 1 }
         return id
     }
+
+    /// Remove a prompt that failed to send, at the user's request.
+    public func discardFailedMessage(id: String) {
+        guard case .user(let message)? = items.first(where: { $0.id == id }), message.sendState == .failed
+        else { return }
+        removeEcho(id)
+    }
+
+    /// Remove an echo and what binds it, so its prompt is drawn anew if the
+    /// server runs it after all.
+    private func removeEcho(_ echoID: String) {
+        echoAdmissions[echoID] = nil
+        promptSubmissions = promptSubmissions.filter { $0.value != echoID }
+        markPromptStarted(echoID)
+        turnBoundaries.deferred.remove(echoID)
+        items.removeAll { $0.id == echoID }
+        reindexAfterMutation()
+        recomputeWorkFolds()
+        // The marker may have been anchored after this echo.
+        recomputeForkMarker()
+    }
+
+    /// Whether the loaded history holds the prompt sent under `submissionID`.
+    public func hasStored(submissionID: String) -> Bool { storedSubmissions.contains(submissionID) }
 
     /// Update one echo's delivery state (identity-keyed: a retry mid-flight
     /// must not repaint a different message with the same text).
@@ -1227,15 +1252,7 @@ public final class TranscriptStore {
             pendingEdits[admission]?.cancelled = true
             return
         }
-        echoAdmissions[echoID] = nil
-        promptSubmissions = promptSubmissions.filter { $0.value != echoID }
-        markPromptStarted(echoID)
-        turnBoundaries.deferred.remove(echoID)
-        items.removeAll { $0.id == echoID }
-        reindexAfterMutation()
-        recomputeWorkFolds()
-        // The marker may have been anchored after this echo.
-        recomputeForkMarker()
+        removeEcho(echoID)
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other

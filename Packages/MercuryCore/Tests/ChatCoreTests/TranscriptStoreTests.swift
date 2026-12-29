@@ -1912,3 +1912,30 @@ struct TranscriptToolDetailTests {
         return nil
     }
 }
+
+@MainActor
+@Suite("Failed messages")
+struct FailedMessageTests {
+    @Test func onlyAFailedMessageCanBeDiscarded() {
+        let store = TranscriptStore()
+        let sent = store.appendUserMessage("sent")
+        let failed = store.appendUserMessage("failed", state: .failed)
+        store.discardFailedMessage(id: sent)
+        store.discardFailedMessage(id: failed)
+        #expect(store.items.map(\.id) == [sent])
+    }
+
+    /// Its confirmation was lost, but the server runs it after all.
+    @Test func aDiscardedMessageIsDrawnIfItsTurnStarts() {
+        let store = TranscriptStore()
+        let failed = store.appendUserMessage("hi", state: .failed)
+        store.bindEcho(failed, submissionID: "s1")
+        store.discardFailedMessage(id: failed)
+        store.apply(
+            GatewayEvent(
+                type: "message.start", sessionID: "s",
+                payload: ["turn_id": "t1", "user_text": "hi", "user_submission_id": "s1"]))
+        let users = store.items.compactMap { if case .user(let message) = $0 { message.text } else { nil } }
+        #expect(users == ["hi"])
+    }
+}
