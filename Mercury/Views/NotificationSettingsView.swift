@@ -89,7 +89,7 @@
                                     Text("Sessions")
                                 } footer: {
                                     if model.push.supportsSessionScope {
-                                        Text("Only this device's: sessions you start or send a message in from this device. Away means no computer connected to Hermes has been used in the last 5 minutes. Mercury Chat on a Mac counts only while it's the active app. Cron and test notifications always arrive.")
+                                        Text("Only this device's: sessions you start or send a message in from this device. Away means no computer with Hermes Desktop, its web app or Mercury Chat open has been used in the last 5 minutes. Mercury Chat on a Mac counts only while it's the active app. This choice doesn't affect cron and test notifications.")
                                     }
                                 }
                                 .disabled(inFlight > 0)

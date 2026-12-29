@@ -1,6 +1,6 @@
 # Privacy Policy for Mercury Chat
 
-**Last updated:** December 25, 2026
+**Last updated:** December 28, 2026
 
 Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.
 
@@ -52,6 +52,9 @@ When you use Mercury Chat, your Hermes Agent server receives the following infor
   branching, or deleting a session.
 - Responses to prompts your server raises, including tool-approval decisions and any values you
   supply to administrator-password or secret requests.
+- On a Mac, about once a minute: how long ago the keyboard or pointer was last used in any app (not
+  what was typed or where), and whether Mercury Chat is the active app. Your server uses this to tell
+  whether you are at your computer.
 
 That server is operated by you or by whoever you obtained it from. **Mercury Chat does not control what
 happens to data once it reaches your server.** Hermes Agent may in turn send your conversation

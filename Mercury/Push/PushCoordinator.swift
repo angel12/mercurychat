@@ -401,11 +401,11 @@ final class PushCoordinator {
             server: server, profile: profile, deviceName: system.deviceName, preferences: choice.preferences,
             sessionScope: choice.sessionScope == .ownedOrAway ? .owned : choice.sessionScope)
         // `pair` can't tell whether this plugin supports session scopes (an older one ignores the
-        // scope); one read of the device can. If either step fails the device is paired but maybe
-        // not with the scope the settings show: that shows as an error, and the next sync retries.
-        if case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile) {
-            try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
-        }
+        // scope); one read of the device can. If either step fails the device may not have the
+        // scope the settings show: that shows as an error, and the next sync retries.
+        guard case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile)
+        else { throw PushDevicesError.deviceNotFound }
+        try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
         setStatus(profile, .paired, gen)
         confirm(profile, gen)
     }
