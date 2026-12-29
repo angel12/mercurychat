@@ -125,11 +125,15 @@ struct SlashCommandControllerTests {
         #expect(chat.attachments.items.map(\.id) == ["a"])
         #expect(notices(chat).last?.text.contains("still in the composer") == true)
 
-        // These would answer without the files, so they don't run.
-        chat.attachments.clear()
-        await chat.submit("/btw what is this?", attachments: [image])
-        #expect(chat.attachments.items.map(\.id) == ["a"])
-        #expect(chat.composerPrefill == "/btw what is this?")
+        // These would act without the files, so they don't run. /review and
+        // /btw take them only on a session authority.
+        for refused in ["/steer look at this", "/review look at this", "/btw what is this?"] {
+            chat.attachments.clear()
+            await chat.submit(refused, attachments: [image])
+            #expect(chat.attachments.items.map(\.id) == ["a"])
+            #expect(chat.composerPrefill == refused)
+        }
+        #expect(requests(server, "slash.exec").count == 1)
         #expect(requests(server, "prompt.btw").isEmpty)
         #expect(requests(server, "image.attach_bytes").isEmpty)
 

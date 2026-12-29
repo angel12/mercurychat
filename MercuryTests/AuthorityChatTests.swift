@@ -13,7 +13,9 @@ import Testing
 struct AuthorityChatTests {
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
-        private var replies: [String: TestRPCReply] = [:]
+        private var replies: [String: TestRPCReply] = [
+            "runtime.describe": .result(["capabilities": ["slash-exec-attachments-v1"]])
+        ]
         private var history = #"{"messages": []}"#
         private var historyFetches = 0
 
@@ -72,7 +74,14 @@ struct AuthorityChatTests {
         func refuseReplies() { lock.withLock { refusesReplies = true } }
         private var refusesReplies = false
 
+        /// What `slash.exec` answers when it names files.
+        func setCommandFiles(_ reply: TestRPCReply) { lock.withLock { commandFiles = reply } }
+        private var commandFiles: TestRPCReply?
+
         func reply(_ method: String, _ params: JSONValue) -> TestRPCReply? {
+            if method == "slash.exec", params["attachments"] != nil, let reply = lock.withLock({ commandFiles }) {
+                return reply
+            }
             if params["reply_to"] != nil, lock.withLock({ refusesReplies }) {
                 return .error(code: 4001, message: "invalid_params", data: ["reason": "invalid_params"])
             }
@@ -153,6 +162,128 @@ struct AuthorityChatTests {
         server.pushEvent(
             "session.info", sessionID: "local-abc",
             payload: ["revision": 3, "execution_generation": 2, "running": true, "pending": .array(rows)])
+    }
+
+    private static let image = PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image)
+
+    @Test(arguments: ["review", "rv"])
+    func aReviewTakesItsFiles(name: String) async throws {
+        let script = Script()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
+        script.set(
+            "commands.catalog", .result(["categories": [["name": "User commands", "pairs": [["/rv", "my review"]]]]]))
+        script.setCommandFiles(.result(["type": "exec", "output": "Reviewing", "attachments_used": true]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/\(name) the layout", attachments: [Self.image])
+        let run = requests(server, "slash.exec").map(\.params)
+        #expect(run.map { $0["command"] } == [.string("\(name) the layout")])
+        #expect(run.last?["attachments"] == [["path": "/s/a.png", "mime": "image/png"]])
+        #expect(notices(chat) == ["/\(name) the layout\nReviewing"])
+        #expect(chat.attachments.items.isEmpty)
+
+        // A usage line, say: they weren't used.
+        script.setCommandFiles(.result(["type": "exec", "output": "Nothing to review", "attachments_used": false]))
+        await chat.submit("/\(name)", attachments: [Self.image])
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+    }
+
+    @Test func sideQuestionTakesItsFiles() async throws {
+        let script = Script()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
+        script.set("file.attach", .result(["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]))
+        script.set("prompt.btw", .result(["task_id": "t1"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let files = [
+            PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image),
+            PendingAttachment(id: "n", filename: "n.txt", data: Data([1]), kind: .file),
+        ]
+
+        await chat.submit("/btw what is this?", attachments: files)
+        let asked = try #require(requests(server, "prompt.btw").last?.params)
+        #expect(asked["text"] == "what is this?\n@file:/s/n.txt")
+        #expect(asked["attachments"] == [["path": "/s/a.png", "mime": "image/png"]])
+        #expect(chat.attachments.items.isEmpty)
+        #expect(notices(chat).last == "Asking on the side: what is this? (a.png, n.txt)")
+
+        // Refused: everything goes back.
+        script.set("prompt.btw", .error(code: 4001, message: "invalid_params"))
+        await chat.submit("/btw and now?", attachments: files)
+        #expect(chat.attachments.items.map(\.id) == ["a", "n"])
+        #expect(chat.composerPrefill == "/btw and now?")
+
+        // An older server would take the question and drop n.txt: not asked.
+        script.set("runtime.describe", .result(["capabilities": ["session-client-v1"]]))
+        chat.attachments.items.removeAll()
+        chat.composerPrefill = nil
+        await chat.submit("/btw this one?", attachments: [files[1]])
+        #expect(requests(server, "prompt.btw").count == 2)
+        #expect(requests(server, "file.attach").count == 2)
+        #expect(chat.attachments.items.map(\.id) == ["n"])
+        #expect(chat.composerPrefill == "/btw this one?")
+    }
+
+    /// The server never said whether it takes files: an older one would take
+    /// the question and drop them, so it isn't asked.
+    @Test func aCommandWhoseFileCheckFailsIsNotRun() async throws {
+        let script = Script()
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        let gate = TestReplyGate()
+        defer { gate.open() }
+        script.set("runtime.describe", .held(.result([:]), gate))
+
+        let sent = Task { await chat.submit("/btw this one?", attachments: [Self.image]) }
+        try #require(await gate.reached.wait())
+        script.set("runtime.describe", .result(["capabilities": ["slash-exec-attachments-v1"]]))
+        server.dropSockets()
+        await sent.value
+        #expect(requests(server, "image.attach_bytes").isEmpty)
+        #expect(requests(server, "prompt.btw").isEmpty)
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+        #expect(chat.composerPrefill == "/btw this one?")
+        #expect(notices(chat).contains { $0?.hasPrefix("/btw failed: ") == true })
+    }
+
+    /// The server refuses the files before it runs anything, so the command
+    /// runs once, without them.
+    @Test func aUserCommandThatTakesNoFilesStillRuns() async throws {
+        let script = Script()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "/s/a.png", "mime": "image/png"]))
+        script.set("commands.catalog", .result(["categories": [["name": "User commands", "pairs": [["/Up_now", "x"]]]]]))
+        script.setCommandFiles(
+            .error(
+                code: 4001, message: "invalid_params",
+                data: ["reason": "invalid_params", "detail": "/up_now does not take attachments"]))
+        script.set("slash.exec", .result(["type": "exec", "output": "3 days"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/up-now", attachments: [Self.image])
+        #expect(requests(server, "slash.exec").count == 2)
+        #expect(notices(chat).first == "/up-now\n3 days")
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+
+        // Another name for /loop would start it without them.
+        chat.attachments.clear()
+        script.setCommandFiles(
+            .error(
+                code: 4001, message: "invalid_params",
+                data: ["reason": "invalid_params", "detail": "/loop does not take attachments"]))
+        await chat.submit("/up-now 1h", attachments: [Self.image])
+        #expect(requests(server, "slash.exec").count == 3)
+        #expect(chat.composerPrefill == "/up-now 1h")
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+
+        // Not knowing whose command it is, don't run it without them.
+        chat.attachments.clear()
+        script.set("commands.catalog", .error(code: 5020, message: "boom"))
+        await chat.submit("/up-now 2h", attachments: [Self.image])
+        #expect(requests(server, "slash.exec").count == 3)
+        #expect(chat.composerPrefill == "/up-now 2h")
+        #expect(chat.attachments.items.map(\.id) == ["a"])
     }
 
     @Test func aSendBindsToItsAdmissionAndWaitsInTheQueue() async throws {

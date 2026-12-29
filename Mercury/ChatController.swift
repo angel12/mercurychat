@@ -1267,92 +1267,16 @@ final class ChatController: Identifiable {
             // simply leaves them unreferenced. Retrying a file send re-stages
             // it and the earlier orphan stays on the gateway disk as
             // `name-2.ext`; that residual is accepted.
-            let receipt = try await AttachmentUpload.dispatch(
-                text: text,
-                attachments: attachments,
-                // @Sendable: the sequencer is nonisolated, so these closures
-                // leave the MainActor — they touch nothing but the connection
-                // actor and the values captured here.
-                attach: { @Sendable [connection] attachment in
-                    func uploadFile() async throws -> StagedAttachment {
-                        let result = try await connection.attachFile(
-                            sessionID: runtimeID,
-                            dataURL: FileAttachmentWire.dataURL(
-                                attachment.data, filename: attachment.filename),
-                            name: attachment.filename)
-                        return StagedAttachment(detachPaths: [], refText: result.refText)
-                    }
-
-                    switch attachment.kind {
-                    case .image:
-                        let result = try await connection.attachImageBytes(
-                            sessionID: runtimeID,
-                            base64: attachment.data.base64EncodedString(),
-                            filename: attachment.filename)
-                        return StagedAttachment(
-                            detachPaths: [result.path], refText: nil,
-                            uploads: result.stagedUpload.map { [$0] } ?? [])
-                    case .pdf:
-                        do {
-                            let result = try await connection.attachPDF(
-                                sessionID: runtimeID,
-                                base64: attachment.data.base64EncodedString(),
-                                filename: attachment.filename)
-                            // Pages render to PNGs in the image staging folder.
-                            return StagedAttachment(
-                                detachPaths: result.pagePaths, refText: nil,
-                                uploads: result.pagePaths.map {
-                                    StagedUpload(path: $0, mime: "image/png")
-                                })
-                        } catch let HermesError.rpcError(code, _, _)
-                            where code == 5028 || code == -32601
-                        {
-                            // No poppler on the gateway (or a pre-pdf.attach backend):
-                            // degrade to a workspace file the agent reads with its tools.
-                            return try await uploadFile()
-                        }
-                    case .file:
-                        return try await uploadFile()
-                    case .audio, .video:
-                        do {
-                            // Staged like an image: the next submit takes it,
-                            // and a failed send detaches it.
-                            let result = try await connection.attachMediaBytes(
-                                sessionID: runtimeID,
-                                base64: attachment.data.base64EncodedString(),
-                                filename: attachment.filename)
-                            return StagedAttachment(
-                                detachPaths: [result.path], refText: nil,
-                                uploads: [result.stagedUpload])
-                        } catch let error as HermesError where error.isMethodNotFound {
-                            // A backend before v1.0.4: send the clip as a
-                            // workspace file the agent opens with its tools.
-                            return try await uploadFile()
-                        }
-                    }
-                },
-                // Cleanup must outlive cancellation: a cancelled send still
-                // has to unstage what it staged, and an inherited-cancellation
-                // detach would no-op and leak the image into the next prompt.
-                // The shield is an unstructured `Task` (NOT detached): it
-                // doesn't inherit the caller's cancellation, so a cancelled
-                // send still completes the detach. Detached isn't needed for
-                // that and would only leave the actor context. Awaiting its
-                // value keeps the sequencer's ordering.
-                detach: { @Sendable [connection] path in
-                    await Task {
-                        try? await connection.detachImage(sessionID: runtimeID, path: path)
-                    }.value
-                },
+            let receipt = try await withStaged(attachments, text: text, runtimeID: runtimeID) {
                 // On a session authority the submit names its uploads
                 // (`attachments`): that is all it attaches, so an upload a
                 // failed send staged can't ride on the next prompt there,
                 // where `image.detach` doesn't reach it.
-                submit: { @Sendable [connection, submissionID, replyTo] text, uploads in
-                    try await connection.submit(
-                        sessionID: runtimeID, text: text, submissionID: submissionID,
-                        attachments: uploads, replyTo: replyTo)
-                })
+                @Sendable [connection, submissionID, replyTo] text, uploads in
+                try await connection.submit(
+                    sessionID: runtimeID, text: text, submissionID: submissionID,
+                    attachments: uploads, replyTo: replyTo)
+            }
             let status = receipt.status
             hasSharedQueue = await connection.isSessionAuthority
             if hasSharedQueue, let admission = receipt.admissionID {
@@ -1413,20 +1337,112 @@ final class ChatController: Identifiable {
         }
     }
 
+    /// Stage `attachments`, then run `submit` with the text naming the files
+    /// and the uploads to list. A failure unstages them and rethrows.
+    private func withStaged<Receipt: Sendable>(
+        _ attachments: [PendingAttachment], text: String, runtimeID: String,
+        submit: @escaping @Sendable (String, [StagedUpload]) async throws -> Receipt
+    ) async throws -> Receipt {
+        try await AttachmentUpload.dispatch(
+            text: text,
+            attachments: attachments,
+            // @Sendable: the sequencer is nonisolated, so these closures
+            // leave the MainActor — they touch nothing but the connection
+            // actor and the values captured here.
+            attach: { @Sendable [connection] attachment in
+                func uploadFile() async throws -> StagedAttachment {
+                    let result = try await connection.attachFile(
+                        sessionID: runtimeID,
+                        dataURL: FileAttachmentWire.dataURL(
+                            attachment.data, filename: attachment.filename),
+                        name: attachment.filename)
+                    return StagedAttachment(detachPaths: [], refText: result.refText)
+                }
+
+                switch attachment.kind {
+                case .image:
+                    let result = try await connection.attachImageBytes(
+                        sessionID: runtimeID,
+                        base64: attachment.data.base64EncodedString(),
+                        filename: attachment.filename)
+                    return StagedAttachment(
+                        detachPaths: [result.path], refText: nil,
+                        uploads: result.stagedUpload.map { [$0] } ?? [])
+                case .pdf:
+                    do {
+                        let result = try await connection.attachPDF(
+                            sessionID: runtimeID,
+                            base64: attachment.data.base64EncodedString(),
+                            filename: attachment.filename)
+                        // Pages render to PNGs in the image staging folder.
+                        return StagedAttachment(
+                            detachPaths: result.pagePaths, refText: nil,
+                            uploads: result.pagePaths.map {
+                                StagedUpload(path: $0, mime: "image/png")
+                            })
+                    } catch let HermesError.rpcError(code, _, _)
+                        where code == 5028 || code == -32601
+                    {
+                        // No poppler on the gateway (or a pre-pdf.attach backend):
+                        // degrade to a workspace file the agent reads with its tools.
+                        return try await uploadFile()
+                    }
+                case .file:
+                    return try await uploadFile()
+                case .audio, .video:
+                    do {
+                        // Staged like an image: the next submit takes it,
+                        // and a failed send detaches it.
+                        let result = try await connection.attachMediaBytes(
+                            sessionID: runtimeID,
+                            base64: attachment.data.base64EncodedString(),
+                            filename: attachment.filename)
+                        return StagedAttachment(
+                            detachPaths: [result.path], refText: nil,
+                            uploads: [result.stagedUpload])
+                    } catch let error as HermesError where error.isMethodNotFound {
+                        // A backend before v1.0.4: send the clip as a
+                        // workspace file the agent opens with its tools.
+                        return try await uploadFile()
+                    }
+                }
+            },
+            // Cleanup must outlive cancellation: a cancelled send still
+            // has to unstage what it staged, and an inherited-cancellation
+            // detach would no-op and leak the image into the next prompt.
+            // The shield is an unstructured `Task` (NOT detached): it
+            // doesn't inherit the caller's cancellation, so a cancelled
+            // send still completes the detach. Detached isn't needed for
+            // that and would only leave the actor context. Awaiting its
+            // value keeps the sequencer's ordering.
+            detach: { @Sendable [connection] path in
+                await Task {
+                    try? await connection.detachImage(sessionID: runtimeID, path: path)
+                }.value
+            },
+            submit: submit)
+    }
+
     // MARK: Slash commands
 
     /// Run a composer slash command the way Desktop does (hermes v0.23):
     /// `slash.exec`, falling back to `command.dispatch`, and act on the
     /// directive it returns. A few commands are the client's job.
-    /// `attachments` and `replyTo` go with the prompt a command sends; any
-    /// other command leaves them in the composer.
+    /// `attachments` go with the command when it takes files, `replyTo` and
+    /// they with the prompt it sends; any other leaves them in the composer.
     private func runSlash(
         _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, aliasDepth: Int = 0
     ) async {
-        if !attachments.isEmpty, Self.commandsRunWithoutFiles.contains(command.name) {
+        do {
+            if !attachments.isEmpty, try await refusesFiles(command) {
+                giveBack(command, attachments: attachments)
+                return
+            }
+        } catch {
+            // Not known to take them, so not run: it might drop them.
             composerPrefill = "/\(command.commandText)"
             self.attachments.putBack(attachments)
-            store.appendNotice("/\(command.name) can't take attachments here, so it wasn't run.")
+            store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
             return
         }
         guard await runSlashCommand(command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth),
@@ -1439,8 +1455,63 @@ final class ChatController: Identifiable {
     /// Commands that act on their text at once, without a prompt the files
     /// could go with, or that leave this chat and its composer.
     private static let commandsRunWithoutFiles: Set<String> = [
-        "btw", "bg", "background", "steer", "s", "review", "refine", "loop", "proactive", "new", "reset",
+        "bg", "background", "steer", "s", "loop", "proactive", "new", "reset",
     ]
+    /// Commands a session authority gives files to (hermes v1.0.7). Others
+    /// can't: their /review takes none, and their /btw can't read them.
+    private static let commandsRunWithFiles: Set<String> = ["btw", "review", "refine"]
+
+    /// The command wasn't run: its text and files go back to the composer.
+    private func giveBack(_ command: SlashCommand, attachments: [PendingAttachment]) {
+        composerPrefill = "/\(command.commandText)"
+        self.attachments.putBack(attachments)
+        store.appendNotice("/\(command.name) can't take attachments here, so it wasn't run.")
+    }
+
+    private func refusesFiles(_ command: SlashCommand) async throws -> Bool {
+        if Self.commandsRunWithoutFiles.contains(command.name) { return true }
+        guard Self.commandsRunWithFiles.contains(command.name) else { return false }
+        return try await !connection.commandsTakeFiles()
+    }
+
+    /// Run a command that takes files itself. False when its files still have
+    /// to go back; nil when it takes none and hasn't run yet.
+    private func runWithFiles(
+        _ command: SlashCommand, attachments: [PendingAttachment], runtimeID: String
+    ) async throws -> Bool? {
+        if !Self.commandsRunWithFiles.contains(command.name) {
+            // A command the user defined may be another name for one of them.
+            // Only the server knows, and it refuses the files if not. It
+            // reads `-` and `_` alike.
+            func spelled(_ name: String) -> String { name.replacingOccurrences(of: "_", with: "-") }
+            guard await connection.isSessionAuthority,
+                try await connection.userSlashCommands(sessionID: runtimeID)
+                    .contains(where: { spelled($0) == spelled(command.name) })
+            else { return nil }
+        }
+        do {
+            let result = try await withStaged(attachments, text: command.arg, runtimeID: runtimeID) {
+                @Sendable [connection] text, uploads in
+                var command = command
+                command.arg = text
+                return try await connection.runSlash(sessionID: runtimeID, command: command, attachments: uploads)
+            }
+            appendOutput(result.output, of: command)
+            return result.usedAttachments
+        } catch let error as HermesError where error.commandRefusingAttachments != nil {
+            // Nothing ran, and the server names what the command stands for.
+            guard let resolved = error.commandRefusingAttachments,
+                Self.commandsRunWithFiles.contains(resolved) || Self.commandsRunWithoutFiles.contains(resolved)
+            else { return nil }
+            giveBack(command, attachments: attachments)
+            return true
+        }
+    }
+
+    private func appendOutput(_ text: String, of command: SlashCommand) {
+        let body = text.trimmingCharacters(in: .newlines)
+        store.appendNotice("/\(command.commandText)\n\(body.isEmpty ? "(no output)" : body)", level: .output)
+    }
 
     /// True when the command sent nothing its attachments could go with.
     private func runSlashCommand(
@@ -1461,8 +1532,7 @@ final class ChatController: Identifiable {
             settingsRequested = true
             return true
         case "btw":
-            await askSideQuestion(command.arg)
-            return true
+            return await askSideQuestion(command.arg, attachments: attachments)
         default:
             break
         }
@@ -1472,6 +1542,11 @@ final class ChatController: Identifiable {
             return true
         }
         do {
+            if !attachments.isEmpty,
+                let settled = try await runWithFiles(command, attachments: attachments, runtimeID: runtimeID)
+            {
+                return !settled
+            }
             let outcome = try await connection.runSlash(sessionID: runtimeID, command: command)
             return await apply(
                 outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
@@ -1488,9 +1563,7 @@ final class ChatController: Identifiable {
     ) async -> Bool {
         switch outcome {
         case .output(let text):
-            let body = text.trimmingCharacters(in: .newlines)
-            store.appendNotice(
-                "/\(command.commandText)\n\(body.isEmpty ? "(no output)" : body)", level: .output)
+            appendOutput(text, of: command)
             return true
         case .alias(let target):
             // An alias chain that loops back on itself would never end.
@@ -1527,21 +1600,30 @@ final class ChatController: Identifiable {
     }
 
     /// `/btw` — answered on the side from a snapshot of the conversation;
-    /// the running turn keeps going. The answer lands as a note.
-    private func askSideQuestion(_ question: String) async {
+    /// the running turn keeps going. The answer lands as a note. True when it
+    /// wasn't asked, so its attachments go back.
+    private func askSideQuestion(_ question: String, attachments: [PendingAttachment]) async -> Bool {
         guard !question.isEmpty else {
             store.appendNotice("Usage: /btw <question> — asks on the side without stopping the agent.")
-            return
+            return true
         }
         guard let runtimeID else {
             errorMessage = "The session isn't open yet — try again in a moment."
-            return
+            if !attachments.isEmpty { composerPrefill = "/btw \(question)" }
+            return true
         }
         do {
-            try await connection.askSideQuestion(sessionID: runtimeID, text: question)
-            store.appendNotice("Asking on the side: \(question)")
+            _ = try await withStaged(attachments, text: question, runtimeID: runtimeID) {
+                @Sendable [connection] text, uploads in
+                try await connection.askSideQuestion(sessionID: runtimeID, text: text, attachments: uploads)
+            }
+            let names = attachments.map(\.filename).joined(separator: ", ")
+            store.appendNotice("Asking on the side: \(question)" + (names.isEmpty ? "" : " (\(names))"))
+            return false
         } catch {
+            if !attachments.isEmpty { composerPrefill = "/btw \(question)" }
             store.appendNotice("/btw failed: \(Self.describe(error))", level: .error)
+            return true
         }
     }
 
