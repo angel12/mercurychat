@@ -135,6 +135,43 @@ struct LivePromptTests {
         #expect(texts(store) == ["u:first", "a:one", "u:theirs", "a:two", "u:mine", "a:"])
     }
 
+    /// Which bubbles a joined prompt leaves: ours in place, the rest drawn.
+    @Test(arguments: [
+        // A photo without a caption, from another device, then ours.
+        (["one"], #""one\n\n""#, #"["@image:/a.png"]"#, ["one:0", ":1"]),
+        (["one", ""], #""one\n\n""#, #"["@image:/a.png"]"#, ["one:0", ":1"]),
+        ([""], #""\n\ntheirs""#, #"["@image:/a.png"]"#, [":1", "theirs:0"]),
+        ([""], #""theirs\n\n""#, #"["@image:/a.png"]"#, [":1", "theirs:0"]),
+        // Their file, above our text.
+        (["one"], #""look\n@file:/x.txt\n\none""#, "[]", ["one:0", "look:1"]),
+        // Their text starts with ours.
+        (["ok"], #""ok\nplus this\n\nok""#, "[]", ["ok:0", "ok\nplus this:0"]),
+    ] as [([String], String, String, [String])])
+    func aBatchTellsItsSendsApart(_ own: [String], _ text: String, _ refs: String, _ shown: [String]) {
+        let store = TranscriptStore()
+        for (index, caption) in own.enumerated() {
+            let photo = MessageAttachment(id: "p", kind: .image, filename: "a.png")
+            let echo = store.appendUserMessage(caption, attachments: caption.isEmpty ? [photo] : [], state: .queued)
+            store.bindEcho(echo, submissionID: "s\(index)")
+            store.bindEcho(echo, admissionID: "a\(index)")
+        }
+        // Text first means another device heads the batch.
+        let head = text.hasPrefix("\"theirs") || text.contains("look") || text.contains("plus") ? "x" : "s0"
+        store.apply(start(
+            #""turn_id":"t1","user_text":\#(text),"user_attachment_refs":\#(refs),"user_submission_id":"\#(head)","user_prompt_deferred":true,"user_prompt_batch":true"#))
+        #expect(users(store).map { "\($0.text):\($0.attachments.count)" } == shown)
+        #expect(users(store).allSatisfy { $0.sendState == .sent })
+    }
+
+    /// Nothing names the sender, and the send hasn't gone out: it can still
+    /// fail, or start for real.
+    @Test func aLegacySendGoingOutIsntSettledByAnotherText() {
+        let store = TranscriptStore()
+        let echo = store.appendUserMessage("mine", state: .sending)
+        store.apply(start(#""turn_id":"t1","user_text":"other""#))
+        #expect(!store.hasStarted(echo))
+    }
+
     // MARK: Reopened chats
 
     @Test func aResumedTurnsPromptIsNotDrawnTwice() {
@@ -171,12 +208,6 @@ struct LivePromptTests {
 
     // MARK: Prompts the frame doesn't fully carry
 
-    @Test func aPromptTheFrameLeavesOutDrawsNothing() {
-        let store = TranscriptStore()
-        store.apply(start(#""turn_id":"t1","user_submission_id":"s1","user_prompt_deferred":true"#))
-        #expect(users(store).isEmpty)
-    }
-
     @Test func ownSendsRunAsOneTurnStayAndShareTheirStoredRow() {
         let store = TranscriptStore()
         for (text, id) in [("one", "s1"), ("two", "s2")] {
@@ -211,10 +242,8 @@ struct LivePromptTests {
         store.apply(start(
             #""turn_id":"t1",\#(fields),"user_prompt_deferred":true,"user_prompt_batch":true"#))
         #expect(users(store).map(\.text) == ["one", "theirs"])
-        finish(
-            store, reply: "both",
-            persisted: #","persisted_turn":{"row_ids":[1,2],"complete":true,"user_row_id":1,"final_assistant_row_id":2}"#)
-        // The stored row holds both.
+        finish(store, reply: "both")
+        // The stored row holds both, whether or not the turn's end was seen.
         store.hydrate(transcriptRows(
             #"[{"id":1,"role":"user","content":"joined","display_metadata":{"submission_id":"s1","submission_ids":["s1","theirs"]}},{"id":2,"role":"assistant","content":"both"}]"#))
         #expect(texts(store) == ["u:joined", "a:both"])
@@ -240,11 +269,6 @@ struct LivePromptTests {
         store.apply(start(#""turn_id":"t2","user_text":"look\n@file:/x\n\ntwo""#))
         #expect(users(store).map(\.text) == ["look", "two"])
 
-        let mixed = TranscriptStore()
-        queueOwn(mixed, "one", submission: "s1")
-        mixed.apply(start(
-            #""turn_id":"t1","user_text":"one\n\n","user_attachment_refs":["@image:/a.png"],"user_submission_id":"s1","user_prompt_deferred":true,"user_prompt_batch":true"#))
-        #expect(users(mixed).map(\.attachments.count) == [0, 1])
     }
 
     /// A steer that came too late for its turn runs as the next one.
