@@ -299,7 +299,7 @@ final class ChatController: Identifiable {
 
     /// What a closed chat's composer held, for the next chat on its session.
     struct Draft: Identifiable {
-        let id = UUID()
+        var id = UUID()
         var key: UnsentKey
         var text: String
         /// The tray itself, so a file still being prepared lands in it.
@@ -316,10 +316,13 @@ final class ChatController: Identifiable {
     /// Set by AppModel: takes the draft an earlier chat on this session left.
     @ObservationIgnored var claimDraft: ((ChatController) -> Draft?)?
 
+    /// The composer's draft keeps one id, so saving it again replaces it.
+    private var draftID = UUID()
+
     /// The composer's unsent text and files; nil when it has neither.
     var draft: Draft? {
         let draft = Draft(
-            key: unsentKey, text: composerText == textJustSent ? "" : composerText, attachments: attachments,
+            id: draftID, key: unsentKey, text: composerText == textJustSent ? "" : composerText, attachments: attachments,
             replyTo: replyTarget)
         return draft.isEmpty ? nil : draft
     }
@@ -361,6 +364,7 @@ final class ChatController: Identifiable {
     /// another window left since.
     private func restoreDraft() {
         guard runtimeID == nil, draft == nil, textJustSent == nil, let draft = claimDraft?(self) else { return }
+        draftID = draft.id
         composerText = draft.text
         attachments = draft.attachments
         replyTarget = draft.replyTo
@@ -368,10 +372,10 @@ final class ChatController: Identifiable {
 
     // MARK: Unsent work
 
-    struct NewChat: Equatable { var cwd: String? }
+    struct NewChat: Codable, Equatable { var cwd: String? }
 
     /// Which chats may take a closed chat's unsent work.
-    struct UnsentKey {
+    struct UnsentKey: Codable, Equatable {
         var profile: String?
         var storedIDs: Set<String> = []
         var bot: String?

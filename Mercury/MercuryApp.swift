@@ -20,8 +20,14 @@ struct MercuryApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        let model = AppModel()
+        let model = AppModel(draftStore: .live())
         _model = State(initialValue: model)
+        NotificationCenter.default.addObserver(
+            forName: Self.willTerminate, object: nil, queue: nil
+        ) { [weak model] _ in
+            // Posted on the main thread.
+            MainActor.assumeIsolated { model?.appWillTerminate() }
+        }
         // Shortcuts and Siri reach the voice conversation through this.
         VoiceIntentBridge.shared = model
         #if os(macOS)
@@ -35,6 +41,12 @@ struct MercuryApp: App {
             MacPresence.start(for: model)
         #endif
     }
+
+    #if os(macOS)
+        private static let willTerminate = NSApplication.willTerminateNotification
+    #else
+        private static let willTerminate = UIApplication.willTerminateNotification
+    #endif
 
     var body: some Scene {
         mainScene
@@ -86,6 +98,7 @@ struct MercuryApp: App {
         .onChange(of: scenePhase) { _, phase in
             // Skip any reconnect backoff the moment the app is visible again.
             if phase == .active { model.appBecameActive() }
+            if phase != .active { model.appLeavingForeground() }
             if phase == .background { model.appEnteredBackground() }
         }
         .commands {

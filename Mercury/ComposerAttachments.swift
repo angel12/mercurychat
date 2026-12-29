@@ -35,6 +35,14 @@ final class ComposerAttachments {
     }
     var error: String?
 
+    init() {}
+
+    /// A saved draft's files.
+    init(restoring files: [(attachment: PendingAttachment, clip: MediaClipCache.DraftCopy?)]) {
+        items = files.map(\.attachment)
+        for case let clip? in files.map(\.clip) { draftClips[clip.url] = clip }
+    }
+
     /// In-flight preparations (read + decode/resize/encode), counted on the
     /// MainActor from BEFORE the detached work is spawned until every exit
     /// path of that work. Preparation is asynchronous, so without this the

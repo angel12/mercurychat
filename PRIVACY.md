@@ -1,6 +1,6 @@
 # Privacy Policy for Mercury Chat
 
-**Last updated:** December 28, 2026
+**Last updated:** December 29, 2026
 
 Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.
 
@@ -12,7 +12,7 @@ This policy explains what Mercury Chat stores, what it sends, and where it sends
 - Mercury Chat contains **no** analytics, advertising, tracking, or crash-reporting services, and no
   third-party SDKs of any kind.
 - Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.
-- Mercury Chat saves credentials in the device Keychain and server addresses in app preferences.
+- Mercury Chat saves credentials in the device Keychain and server addresses in app preferences. Messages you haven't sent yet are saved on your device.
 
 ## Information stored on your device
 
@@ -25,6 +25,7 @@ Mercury Chat stores the following information on your device.
 | Servers you explicitly allowed over plaintext HTTP | App preferences | So Mercury Chat does not re-prompt for a warning you already accepted |
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
 | Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
+| Messages you haven't sent yet, with their attached files and quoted reply | The app's own storage, not included in device backups | So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server |
 | The push installation ID and secret, and a pairing record for each paired profile | Device Keychain | To authenticate to the Mercury Push relay and manage pairings with your server |
 
 Keychain items are written with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: they are
@@ -36,7 +37,7 @@ server when you resume a session. Mercury Chat does not maintain its own separat
 your conversations.
 
 Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
-its address from app preferences. Deleting the app removes its app preferences, but Keychain items
+its address from app preferences, along with the drafts you left there. Deleting the app removes its app preferences, but Keychain items
 (saved credentials and push pairing records) can remain on the device afterward. To remove them, turn notifications off, wait for any pending removals to finish, then forget each server before deleting the app.
 
 ## Information sent to your Hermes Agent server
