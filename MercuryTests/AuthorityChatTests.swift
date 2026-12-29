@@ -409,6 +409,116 @@ struct AuthorityChatTests {
         ])
     }
 
+    /// The card shows its price, and an answer covers this one job.
+    @Test func aPaidVideoAsksWithItsPrice() async throws {
+        let script = Script()
+        script.set("approval.respond", .result(["status": "resolved"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        func ask(_ id: String, _ description: JSONValue) {
+            server.pushEvent(
+                "approval.request", sessionID: "local-abc",
+                payload: [
+                    "kind": "approval", "approval_kind": "spend", "prompt_id": .string(id), "execution_generation": 2,
+                    "command": "<video_generate> (start a paid video)", "description": description, "choices": ["once", "deny"],
+                ])
+        }
+        ask("p1", "$2.58 for Veo 3.1, 8s, 1080p.")
+        try await waitForMarker(server, chat)
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(approval.kind == .spend && approval.displayedCommand == nil)
+        #expect(approval.description == "$2.58 for Veo 3.1, 8s, 1080p.")
+        #expect(approval.choices.map { ApprovalChoiceCopy.label(for: $0, kind: approval.kind) } == ["Allow", "Deny"])
+        #expect(await chat.respondApproval(approval, choice: "once", include: nil))
+        #expect(requests(server, "approval.respond").last?.params == [
+            "session_id": "local-abc", "execution_generation": 2, "prompt_id": "p1", "choice": "once",
+        ])
+
+        // Never a card that says nothing about what it buys.
+        ask("p2", "")
+        #expect(await eventually { chat.store.pendingApproval?.displayedCommand == "<video_generate> (start a paid video)" })
+    }
+
+    private func resumeReply(epoch: String, prompts: [JSONValue]) -> TestRPCReply {
+        .result([
+            "session_id": "local-abc", "stored_session_id": "local-abc", "messages": [],
+            "running": true, "authority_epoch": 1, "replay_epoch": .string(epoch), "last_sequence": 9,
+            "subscription_id": "sub-2", "revision": 4, "execution_generation": 3,
+            "pending": [], "prompts": .array(prompts), "info": ["desktop_protocol": "hermes-gateway-v1"],
+        ])
+    }
+
+    private func spend(_ id: String) -> JSONValue {
+        [
+            "kind": "approval", "approval_kind": "spend", "prompt_id": .string(id), "execution_generation": 3,
+            "command": "<video_generate> (start a paid video)", "description": "$2.58 for Veo 3.1.",
+            "choices": ["once", "deny"],
+        ]
+    }
+
+    /// A prompt raised while the chat was closed, or answered elsewhere while
+    /// it was disconnected, is only in the resume's snapshot.
+    @Test func aResumeShowsWhatIsWaitingForAnAnswer() async throws {
+        let script = Script()
+        script.set("approval.respond", .result(["status": "resolved"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        func resume(epoch: String, prompts: [JSONValue]) async {
+            script.set("session.resume", resumeReply(epoch: epoch, prompts: prompts))
+            await chat.connectionBecameReady(isReconnect: true)
+        }
+        let question: JSONValue = [
+            "kind": "clarify", "prompt_id": "q1", "execution_generation": 3, "question": "Which?", "choices": ["a", "b"],
+        ]
+        await resume(epoch: "ep2", prompts: [spend("p1"), question])
+        let approval = try #require(chat.store.pendingApproval)
+        #expect(approval.kind == .spend && approval.description == "$2.58 for Veo 3.1.")
+        #expect(chat.store.pendingClarify?.requestID == "q1")
+        #expect(await chat.respondApproval(approval, choice: "deny", include: nil))
+        #expect(requests(server, "approval.respond").last?.params["prompt_id"] == "p1")
+
+        await resume(epoch: "ep3", prompts: [spend("p2")])
+        #expect(chat.store.pendingApproval?.requestID == "p2" && chat.store.pendingClarify == nil)
+        // The card on screen isn't swapped for an older one.
+        await resume(epoch: "ep4", prompts: [spend("p0"), spend("p2")])
+        #expect(chat.store.pendingApproval?.requestID == "p2")
+        await resume(epoch: "ep5", prompts: [])
+        #expect(chat.store.pendingApproval == nil)
+    }
+
+    /// Events can overtake the resume reply they postdate.
+    @Test func aPromptSettledOrRaisedDuringAResumeWins() async throws {
+        let script = Script()
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        func raise(_ id: String) { server.pushEvent("approval.request", sessionID: "local-abc", payload: spend(id)) }
+        func settle(_ id: String) {
+            server.pushEvent("approval.settled", sessionID: "local-abc", payload: ["prompt_id": .string(id)])
+        }
+        func resume(epoch: String, prompts: [JSONValue], meanwhile: () async -> Void) async throws {
+            let gate = TestReplyGate()
+            script.set("session.resume", .held(resumeReply(epoch: epoch, prompts: prompts), gate))
+            async let done: Void = chat.connectionBecameReady(isReconnect: true)
+            try #require(await gate.reached.wait())
+            await meanwhile()
+            gate.open()
+            await done
+        }
+        raise("p1")
+        #expect(await eventually { chat.store.pendingApproval?.requestID == "p1" })
+        try await resume(epoch: "ep2", prompts: [spend("p1")]) {
+            settle("p1")
+            #expect(await eventually { chat.store.pendingApproval == nil })
+        }
+        #expect(chat.store.pendingApproval == nil)
+        try await resume(epoch: "ep3", prompts: []) {
+            raise("p2")
+            #expect(await eventually { chat.store.pendingApproval?.requestID == "p2" })
+        }
+        #expect(chat.store.pendingApproval?.requestID == "p2")
+    }
+
     @Test func stopIsAlwaysMarkedAsAPersons() async throws {
         let script = Script()
         script.set("session.interrupt", .result(["session_id": "local-abc", "execution_generation": 2]))

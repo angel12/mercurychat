@@ -1525,6 +1525,9 @@ struct ApprovalKindDetails: View {
         case .scheduleEdit:
             Label("Change this job?", systemImage: "calendar.badge.clock")
                 .font(headlineFont)
+        case .spend:
+            Label("Start this paid video?", systemImage: "creditcard")
+                .font(headlineFont)
         }
         ForEach(request.jobs) { job in
             Toggle(isOn: isSelected(job)) {

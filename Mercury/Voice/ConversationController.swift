@@ -1540,7 +1540,7 @@ final class ConversationController {
 
         var text: String {
             switch self {
-            case .approval: "Hermes is asking for approval to run a command."
+            case .approval: "Hermes is asking for your approval."
             case .clarify(_, let remaining):
                 remaining > 1
                     ? "Hermes has \(remaining) questions for you."
@@ -2099,7 +2099,8 @@ final class ConversationController {
         if let approval {
             return VoicePrompt(
                 key: "approval-\(conversationNonce)-\(approvalEpoch)", kind: .approval,
-                pushRequestID: approval.requestID)
+                pushRequestID: approval.requestID,
+                needsSheet: approval.kind == .spend || !approval.jobs.isEmpty)
         }
         if let clarify {
             return VoicePrompt(

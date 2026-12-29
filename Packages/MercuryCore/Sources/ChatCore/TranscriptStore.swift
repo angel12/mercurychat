@@ -1698,6 +1698,16 @@ public final class TranscriptStore {
         if stale(pendingSecret?.serverRequestID) { pendingSecret = nil }
     }
 
+    /// The same for a session authority's prompts, which aren't requests.
+    public func reconcileAuthorityPrompts(keeping promptIDs: Set<String>) {
+        if let shown = pendingApproval, shown.serverRequestID == nil, !promptIDs.contains(shown.requestID ?? "") {
+            pendingApproval = nil
+        }
+        if let shown = pendingClarify, shown.serverRequestID == nil, !promptIDs.contains(shown.requestID) {
+            pendingClarify = nil
+        }
+    }
+
     // MARK: Assistant bubbles
 
     @discardableResult

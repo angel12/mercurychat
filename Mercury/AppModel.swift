@@ -1189,8 +1189,7 @@ final class AppModel {
         guard let controller = voiceConversation?.controller else { return }
         if action != .open, let front = controller.frontPrompt, front.kind == .approval,
             front.key == promptKey,
-            // Allowing several jobs means picking them, which needs the sheet.
-            action == .deny || controller.approval?.jobs.isEmpty != false
+            action == .deny || !front.needsSheet
         {
             controller.respondApproval(choice: action == .approveOnce ? "once" : "deny")
             return

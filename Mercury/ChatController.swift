@@ -232,6 +232,13 @@ final class ChatController: Identifiable {
     /// begin generation: once superseded it stops buffering, and the newer
     /// resume's own snapshot covers whatever was parked.
     private var resumeBarrierGeneration: Int?
+    /// Prompts raised or settled while `session.resume` is out. The server
+    /// may send them before the reply, whose snapshot can predate them.
+    private var promptsDuringResume: [GatewayEvent]?
+    private static let promptEvents: Set<String> = [
+        GatewayEvent.Kind.approvalRequest, GatewayEvent.Kind.approvalSettled,
+        GatewayEvent.Kind.clarifyRequest, GatewayEvent.Kind.clarifySettled,
+    ]
     private var resumeBarrierBuffer: [GatewayEvent] = []
 
     /// The last resume found a turn running but sent no `inflight` snapshot
@@ -687,9 +694,17 @@ final class ChatController: Identifiable {
                 // the OLDEST rows.
                 async let hydration = Self.fetchPage(
                     connection, storedID: session.storedID, offset: 0, profile: profile)
-                let handle = try await resumeWithRetry(
-                    storedID: session.storedID, profile: profile)
+                promptsDuringResume = []
+                let handle: SessionHandle
+                do {
+                    handle = try await resumeWithRetry(storedID: session.storedID, profile: profile)
+                } catch {
+                    if generation == beginGeneration { promptsDuringResume = nil }
+                    throw error
+                }
                 guard generation == beginGeneration else { return }
+                let prompts = promptsDuringResume?.filter { $0.sessionID == handle.runtimeID } ?? []
+                promptsDuringResume = nil
                 adopt(handle)
                 // A fresh branch (or any session whose resume info is lazy
                 // or untitled) would otherwise head as "Session".
@@ -712,6 +727,7 @@ final class ChatController: Identifiable {
                 applyFirstPage(page, replacingLive: false)
                 if case .success = page { historyError = nil }
                 applyResumeExtras(handle)
+                for event in prompts { store.apply(event) }
                 refetchWhenTurnEnds = store.running && handle.raw["inflight"]?.objectValue == nil
                 refreshForkPoint()
                 releaseResumeBarrier()
@@ -964,6 +980,20 @@ final class ChatController: Identifiable {
             reconcileOpenRequests(openRequests)
         }
         restoreOpenRequests(openRequests ?? [])
+        // A session authority lists waiting approvals and questions in
+        // `prompts` instead, the first of each also as `pending_*`. A card it
+        // no longer names was answered elsewhere; one it does stays up.
+        if let prompts = result["prompts"]?.arrayValue {
+            store.reconcileAuthorityPrompts(keeping: Set(prompts.compactMap { $0["prompt_id"]?.stringValue }))
+            if store.pendingApproval == nil, let payload = result["pending_approval"] {
+                store.apply(
+                    GatewayEvent(type: GatewayEvent.Kind.approvalRequest, sessionID: runtimeID, payload: payload))
+            }
+            if store.pendingClarify == nil, let payload = result["pending_clarify"] {
+                store.apply(
+                    GatewayEvent(type: GatewayEvent.Kind.clarifyRequest, sessionID: runtimeID, payload: payload))
+            }
+        }
         if let snapshot = result["pending_connection"], snapshot.objectValue != nil {
             store.apply(
                 GatewayEvent(
@@ -1225,6 +1255,7 @@ final class ChatController: Identifiable {
             if replayEpoch != nil, epoch != replayEpoch, sessionReplayEpoch == nil { lastSeenSeq = nil }
             replayEpoch = epoch
         }
+        if Self.promptEvents.contains(event.type) { promptsDuringResume?.append(event) }
         guard let runtimeID else { return }
         guard event.sessionID == nil || event.sessionID == runtimeID else { return }
         noteStatusTrigger(event)
@@ -2449,14 +2480,16 @@ extension ApprovalRequest {
         if fileDiff != nil { return nil }
         return switch kind {
         case .schedule, .scheduleEdit: nil
+        // Its price and what it buys are the description.
+        case .spend: description?.isEmpty == false ? nil : command
         case .command, .access, .network: command
         }
     }
 
     /// The card has more to read than a command: why Hermes asked, where it
-    /// runs and what it can reach, whom it reaches, or a file change.
+    /// runs and what it can reach, whom it reaches, a file change, or a price.
     var needsRoom: Bool {
-        why != nil || fileDiff != nil || effect != nil || (boundary != nil && runsOn != "local")
+        kind == .spend || why != nil || fileDiff != nil || effect != nil || (boundary != nil && runsOn != "local")
     }
 
     /// The `include` an answer needs: the picked jobs, in card order, or nil
