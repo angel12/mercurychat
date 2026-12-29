@@ -540,22 +540,6 @@ final class ChatController: Identifiable {
         await loadFirstPage(replacingLive: true)
     }
 
-    /// `reloadHistory` once a turn has ended. A page asked for before a newer
-    /// turn started may not hold it: that page leaves live rows alone, and the
-    /// history is read again when the newer turn is over.
-    private func reloadHistoryAfterTurn() async {
-        let generation = beginGeneration
-        while generation == beginGeneration {
-            let turns = store.startedTurns
-            await reloadHistory()
-            if turns == store.startedTurns { return }
-            if store.running {
-                refetchWhenTurnEnds = true
-                return
-            }
-        }
-    }
-
     /// Fetch the newest transcript page and hydrate the store from it.
     /// `hydrate` replaces the whole hydrated prefix, so older pages already
     /// prepended go too; paging restarts from this page. A failure resets
@@ -566,7 +550,6 @@ final class ChatController: Identifiable {
         guard let storedID, replacingLive || !isLoading else { return }
         let generation = beginGeneration
         let history = historyGeneration
-        let turns = store.startedTurns
         // An open in flight owns `isLoading` (and its progress row).
         let ownsLoading = openingGeneration != beginGeneration
         isLoading = true
@@ -579,10 +562,8 @@ final class ChatController: Identifiable {
             connection, storedID: storedID, offset: 0,
             profile: effectiveProfile ?? profile)
         guard generation == beginGeneration, history == historyGeneration else { return }
-        // Preserve live rows if a turn started during the rewind or fetch,
-        // even one that is over by now.
-        applyFirstPage(
-            page, replacingLive: replacingLive && !store.running && turns == store.startedTurns)
+        // Preserve live rows if a turn started during the rewind or fetch.
+        applyFirstPage(page, replacingLive: replacingLive && !store.running)
     }
 
     private func applyFirstPage(_ page: Result<TranscriptPage, Error>, replacingLive: Bool) {
@@ -1053,11 +1034,10 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
-            if store.takeStoredPromptRequest() { refetchWhenTurnEnds = true }
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
-            Task { await reloadHistoryAfterTurn() }
+            Task { await reloadHistory() }
         }
         if let change = SessionHistoryChange(event: event) {
             // Another viewer rewound (checkpoint restore, /undo), reset or
@@ -1350,7 +1330,7 @@ final class ChatController: Identifiable {
                     "Another app or bot is running a turn in this chat. Your message is queued behind it and runs once that turn ends."
                 )
             }
-            if status == "redirected" || status == "steered" { store.markPromptStarted(echoID) }
+            if status == "redirected" || status == "steered" { store.noteJoinedTurn(echoID) }
             switch status {
             case "redirected":
                 store.appendNotice("Redirecting the current turn to your message…")
@@ -1373,7 +1353,9 @@ final class ChatController: Identifiable {
         } catch {
             // The exact echo is marked, not removed: the user's text is
             // preserved for a one-tap retry (#17).
-            store.setUserMessageState(id: echoID, .failed)
+            // Unless its turn was seen starting: only the reply was lost, and
+            // a retry would run the prompt again.
+            if !store.hasStarted(echoID) { store.setUserMessageState(id: echoID, .failed) }
             errorMessage = Self.describe(error)
         }
     }

@@ -13,6 +13,12 @@ struct LivePromptTests {
         event("message.start", "{\(fields)}", admission: admission)
     }
 
+    private func queueOwn(_ store: TranscriptStore, _ text: String, submission: String) {
+        let echo = store.appendUserMessage(text, state: .queued)
+        store.bindEcho(echo, submissionID: submission)
+        store.bindEcho(echo, admissionID: "admission-" + submission)
+    }
+
     private func finish(_ store: TranscriptStore, reply: String, persisted: String = "") {
         store.apply(event("message.delta", #"{"text":"\#(reply)"}"#))
         store.apply(event("message.complete", #"{"text":"\#(reply)"\#(persisted)}"#))
@@ -42,7 +48,6 @@ struct LivePromptTests {
         #expect(store.items.map(\.rowID) == [5, 6])
         // Not this device's send: the view must not jump to it.
         #expect(store.userEchoCounter == echoes)
-        #expect(!store.takeStoredPromptRequest())
 
         store.hydrate(transcriptRows(
             #"[{"id":5,"role":"user","content":"from the Mac"},{"id":6,"role":"assistant","content":"Hi"}]"#))
@@ -74,7 +79,6 @@ struct LivePromptTests {
         let store = TranscriptStore()
         store.apply(start(#""turn_id":"t1""#))
         #expect(texts(store) == ["a:"])
-        #expect(!store.takeStoredPromptRequest())
         finish(store, reply: "one")
         store.apply(start(
             #""turn_id":"t2","display_kind":"process_complete","display_text":"Build finished","user_text":"raw""#))
@@ -131,16 +135,6 @@ struct LivePromptTests {
         #expect(texts(store) == ["u:first", "a:one", "u:theirs", "a:two", "u:mine", "a:"])
     }
 
-    @Test func anEditedQueuedPromptIsStillOurs() {
-        let store = TranscriptStore()
-        let echo = store.appendUserMessage("old", state: .queued)
-        store.bindEcho(echo, submissionID: "s1")
-        store.bindEcho(echo, admissionID: "a1")
-        store.bindEcho(echo, submissionID: "s2")
-        store.apply(start(#""turn_id":"t1","user_text":"new","user_submission_id":"s2""#, admission: "a2"))
-        #expect(users(store).count == 1)
-    }
-
     // MARK: Reopened chats
 
     @Test func aResumedTurnsPromptIsNotDrawnTwice() {
@@ -177,31 +171,20 @@ struct LivePromptTests {
 
     // MARK: Prompts the frame doesn't fully carry
 
-    /// Deferred only for its quote, which Mercury doesn't show.
-    @Test func aQuotedReplyNeedsNoReload() {
-        let store = TranscriptStore()
-        store.apply(start(
-            #""turn_id":"t1","user_text":"yes","user_submission_id":"s1","user_prompt_deferred":true"#))
-        #expect(users(store).map(\.text) == ["yes"])
-        #expect(!store.takeStoredPromptRequest())
-    }
-
-    @Test func aPromptTooLongForTheFrameIsReadFromHistory() {
+    @Test func aPromptTheFrameLeavesOutDrawsNothing() {
         let store = TranscriptStore()
         store.apply(start(#""turn_id":"t1","user_submission_id":"s1","user_prompt_deferred":true"#))
         #expect(users(store).isEmpty)
-        #expect(store.takeStoredPromptRequest())
     }
 
     @Test func ownSendsRunAsOneTurnStayAndShareTheirStoredRow() {
         let store = TranscriptStore()
         for (text, id) in [("one", "s1"), ("two", "s2")] {
-            store.bindEcho(store.appendUserMessage(text, state: .queued), submissionID: id)
+            queueOwn(store, text, submission: id)
         }
         store.apply(start(
             #""turn_id":"t1","user_text":"one\n\ntwo","user_submission_id":"s1","user_prompt_deferred":true,"user_prompt_batch":true"#))
         #expect(users(store).map(\.text) == ["one", "two"])
-        #expect(!store.takeStoredPromptRequest())
         finish(store, reply: "both")
         store.hydrate(transcriptRows(
             #"[{"id":1,"role":"user","content":"one\n\ntwo","display_metadata":{"submission_id":"s1","submission_ids":["s1","s2"]}},{"id":2,"role":"assistant","content":"both"}]"#))
@@ -216,28 +199,69 @@ struct LivePromptTests {
         store.apply(start(#""turn_id":"t2","user_text":"one\n\ntwo""#))
         #expect(texts(store) == ["u:one", "u:two", "a:"])
         #expect(users(store).allSatisfy { $0.sendState == .sent })
-        #expect(!store.takeStoredPromptRequest())
     }
 
     @Test(arguments: [
         (#""user_text":"one\n\ntheirs","user_submission_id":"s1""#),
         (#""user_text":"theirs\n\none","user_submission_id":"theirs""#),
     ])
-    func aBatchShowsOnlyWhatIsntHereAndIsReadFromHistory(_ fields: String) {
+    func aBatchShowsOnlyWhatIsntHere(_ fields: String) {
         let store = TranscriptStore()
-        store.bindEcho(store.appendUserMessage("one", state: .queued), submissionID: "s1")
+        queueOwn(store, "one", submission: "s1")
         store.apply(start(
             #""turn_id":"t1",\#(fields),"user_prompt_deferred":true,"user_prompt_batch":true"#))
         #expect(users(store).map(\.text) == ["one", "theirs"])
-        #expect(store.takeStoredPromptRequest())
+        finish(
+            store, reply: "both",
+            persisted: #","persisted_turn":{"row_ids":[1,2],"complete":true,"user_row_id":1,"final_assistant_row_id":2}"#)
+        // The stored row holds both.
+        store.hydrate(transcriptRows(
+            #"[{"id":1,"role":"user","content":"joined","display_metadata":{"submission_id":"s1","submission_ids":["s1","theirs"]}},{"id":2,"role":"assistant","content":"both"}]"#))
+        #expect(texts(store) == ["u:joined", "a:both"])
     }
 
-    @Test func aSteerThatJoinedATurnDoesntHideALaterPrompt() {
+    /// The echo's submit hasn't gone out: the same words in a batch aren't it.
+    @Test func aBatchDoesntClaimASendStillGoingOut() {
         let store = TranscriptStore()
-        store.markPromptStarted(store.appendUserMessage("focus"))
+        let echo = store.appendUserMessage("continue", state: .sending)
+        store.bindEcho(echo, submissionID: "mine")
+        store.apply(start(
+            #""turn_id":"t1","user_text":"look\n\ncontinue","user_submission_id":"x","user_prompt_deferred":true,"user_prompt_batch":true"#))
+        #expect(users(store).map(\.text) == ["continue", "look\n\ncontinue"])
+        #expect(users(store).first?.sendState == .sending)
+    }
+
+    @Test func aJoinedSendsFilesStayWithTheirSender() {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        store.appendUserMessage(
+            "look", attachments: [MessageAttachment(id: "f", kind: .file, filename: "x")], state: .queued)
+        store.appendUserMessage("two", state: .queued)
+        store.apply(start(#""turn_id":"t2","user_text":"look\n@file:/x\n\ntwo""#))
+        #expect(users(store).map(\.text) == ["look", "two"])
+
+        let mixed = TranscriptStore()
+        queueOwn(mixed, "one", submission: "s1")
+        mixed.apply(start(
+            #""turn_id":"t1","user_text":"one\n\n","user_attachment_refs":["@image:/a.png"],"user_submission_id":"s1","user_prompt_deferred":true,"user_prompt_batch":true"#))
+        #expect(users(mixed).map(\.attachments.count) == [0, 1])
+    }
+
+    /// A steer that came too late for its turn runs as the next one.
+    @Test func aSteerIsOursForTheNextStartOnly() {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        store.noteJoinedTurn(store.appendUserMessage("focus"))
         finish(store, reply: "ok")
         store.apply(start(#""turn_id":"t2","user_text":"focus""#))
-        #expect(users(store).count == 2)
+        #expect(users(store).count == 1)
+
+        store.noteJoinedTurn(store.appendUserMessage("again"))
+        finish(store, reply: "ok")
+        store.apply(start(#""turn_id":"t3","user_text":"other""#))
+        finish(store, reply: "ok")
+        store.apply(start(#""turn_id":"t4","user_text":"again""#))
+        #expect(users(store).map(\.text) == ["focus", "again", "other", "again"])
     }
 
     @Test func aFailedLegacySendThatRanIsSentNotDuplicated() {

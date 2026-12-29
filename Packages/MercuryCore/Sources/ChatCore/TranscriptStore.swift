@@ -76,18 +76,14 @@ public final class TranscriptStore {
     /// order. The legacy wire names no submission, so a start there is matched
     /// against these.
     private var unstartedEchoes: [String] = []
+    /// Steers and redirects: they join the running turn, or when they come too
+    /// late for it, run as the next one. Unstarted until that next start.
+    private var joinedEchoes: Set<String> = []
     /// `restoreInflight` already drew the running turn's prompt: a start for
     /// that turn that lands afterwards adds nothing.
     private var inflightPromptShown = false
     /// The bubbles drawn for other devices' prompts.
     private var peerPrompts: Set<String> = []
-    /// Turns seen starting. A history page asked for before one of them may
-    /// not hold it.
-    public private(set) var startedTurns = 0
-    /// Set when a turn's prompt on screen isn't what the server stores (this
-    /// device's and another's queued sends run as one, a text too long for the
-    /// frame): `takeStoredPromptRequest` hands it to the controller.
-    private var storedPromptNeeded = false
     /// Admissions seen waiting (`queued`) and not yet seen starting. A
     /// `message.complete` that cancels one of these only retires a queue row;
     /// it isn't the running turn's end. (A `steered` settle never is.) Kept across snapshots: the owner may
@@ -625,7 +621,10 @@ public final class TranscriptStore {
             if let existing = items.lastIndex(where: { item in
                 guard case .user(let m) = item, m.sendState == .sent,
                     waitingRow(forEcho: m.id) == nil else { return false }
-                return m.text == user || m.text == sent.text && m.attachments.count == sent.attachments.count
+                return m.text == user
+                    || m.text == sent.text
+                        // A staged image is on the bubble but not in the text.
+                        && (!sent.text.isEmpty || m.attachments.count == sent.attachments.count)
             }), matchesInflight(from: existing, corrections: corrections, assistant: assistant) {
                 turnStart = existing
                 markPromptStarted(items[existing].id)
@@ -877,28 +876,26 @@ public final class TranscriptStore {
         promptSubmissions[submissionID] = echoID
     }
 
-    /// Whether the running turn's prompt must be read from history once the
-    /// turn ends. Asking clears it.
-    public func takeStoredPromptRequest() -> Bool {
-        defer { storedPromptNeeded = false }
-        return storedPromptNeeded
+    /// This echo's prompt was steered into the running turn.
+    public func noteJoinedTurn(_ echoID: String) {
+        if unstartedEchoes.contains(echoID) { joinedEchoes.insert(echoID) }
     }
 
-    /// This echo's prompt is running, or joined a turn already running (a
-    /// steer or redirect, which gets no start of its own).
-    public func markPromptStarted(_ echoID: String) {
+    /// Whether this echo's turn was seen starting.
+    public func hasStarted(_ echoID: String) -> Bool { !unstartedEchoes.contains(echoID) }
+
+    private func markPromptStarted(_ echoID: String) {
         unstartedEchoes.removeAll { $0 == echoID }
     }
 
     /// A turn's human prompt as `message.start` carries it (hermes v1.1.1).
     /// Nil from an older server, and for hidden and backend-started turns.
     private struct StartedPrompt {
+        /// As sent, with any refs still in it.
+        var raw: String
         var text: String
         var attachments: [MessageAttachment]
         var submissionID: String?
-        /// The stored row says more than the frame. A quoted reply is
-        /// deferred too, but only for a quote Mercury doesn't show.
-        var isDeferred: Bool
         /// Several queued sends, joined by blank lines.
         var isBatch: Bool
 
@@ -910,23 +907,40 @@ public final class TranscriptStore {
             let parsed = AttachmentMarkers.parse(
                 text: ([payload["user_text"]?.stringValue ?? ""] + refs).joined(separator: "\n"),
                 rawContent: nil)
+            raw = payload["user_text"]?.stringValue ?? ""
             text = parsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
             attachments = parsed.attachments
             submissionID = payload["user_submission_id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
-            isDeferred = payload["user_prompt_deferred"]?.truthy == true
-            isBatch = isDeferred && payload["user_prompt_batch"]?.truthy == true
-            guard isDeferred || !isEmpty else { return nil }
+            isBatch = payload["user_prompt_batch"]?.truthy == true
+            // A deferred prompt can come without its text (too long, a voice
+            // note): it shows once history is read, but the turn is its own.
+            guard payload["user_prompt_deferred"]?.truthy == true || !text.isEmpty || !attachments.isEmpty
+            else { return nil }
         }
 
-        var isEmpty: Bool { text.isEmpty && attachments.isEmpty }
+        /// Takes out one of the sends this prompt joins, with the refs under
+        /// its caption. False when it isn't one of them.
+        mutating func remove(_ caption: String) -> Bool {
+            let whole = "\n\n" + raw + "\n\n"
+            guard !caption.isEmpty, let found = whole.range(of: "\n\n" + caption + "\n"),
+                let end = whole.range(
+                    of: "\n\n", range: whole.index(before: found.upperBound)..<whole.endIndex)
+            else { return false }
+            let below = whole[whole.index(before: found.upperBound)..<end.lowerBound]
+            guard AttachmentMarkers.parse(text: "x" + below, rawContent: nil).text == "x" else { return false }
+            raw = (whole[..<found.lowerBound] + "\n\n" + whole[end.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return true
+        }
     }
 
     /// Whose prompt a `message.start` runs.
     private enum StartedBy {
         /// The frame carries no prompt.
         case unknown
-        /// These echoes of this device, in send order.
-        case own([String])
+        /// These echoes of this device, in send order. `alone`: nothing else
+        /// was drawn for the turn. `moved`: they were moved to where it runs.
+        case own([String], alone: Bool, moved: Bool)
         case elsewhere
     }
 
@@ -938,12 +952,14 @@ public final class TranscriptStore {
             guard case .user(let message)? = items.first(where: { $0.id == id }) else { return nil }
             return message
         }
-        func own(_ ids: [String]) -> StartedBy {
+        func own(_ ids: [String], with rest: StartedPrompt? = nil) -> StartedBy {
             for id in ids {
                 markPromptStarted(id)
                 setUserMessageState(id: id, .sent)
             }
-            return .own(ids)
+            let moved = moveBelowPeerPrompts(ids)
+            if let rest { drawPeerPrompt(rest) }
+            return .own(ids, alone: rest == nil, moved: moved)
         }
         let named =
             prompt.submissionID.flatMap { promptSubmissions[$0] }
@@ -954,9 +970,10 @@ public final class TranscriptStore {
         // one; only a queued prompt restored after a relaunch has none.
         let bound = Set(promptSubmissions.values)
         let candidates = prompt.submissionID == nil ? echoes : echoes.filter { !bound.contains($0.id) }
-        let exact = candidates.filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.text
+        func caption(_ echo: UserMessage) -> String {
+            echo.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let exact = candidates.filter { caption($0) == prompt.text || caption($0) == prompt.raw }
         // A failed send may have reached the server before the socket dropped.
         if named == nil, let match = exact.first(where: { $0.sendState != .failed }) ?? exact.first {
             return own([match.id])
@@ -965,27 +982,26 @@ public final class TranscriptStore {
         // Queued sends that run as one turn are joined by blank lines. The
         // legacy wire joins them too, without saying so.
         if prompt.isBatch || prompt.submissionID == nil {
-            var rest = "\n\n" + prompt.text + "\n\n"
+            var rest = prompt
             let joined = echoes.filter { echo in
-                let text = echo.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard echo.sendState != .failed, !text.isEmpty,
-                    let range = rest.range(of: "\n\n" + text + "\n\n")
+                // The authority joins only what it admitted.
+                guard echo.sendState != .failed,
+                    prompt.submissionID == nil || echoAdmissions[echo.id] != nil || !bound.contains(echo.id)
                 else { return false }
-                rest.replaceSubrange(range, with: "\n\n")
-                return true
-            }.map(\.id)
-            rest = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let named, !joined.contains(named) {
-                // Reworded, so what the others sent can't be told apart.
-                storedPromptNeeded = true
-                return own([named] + joined)
+                return rest.remove(caption(echo))
             }
-            if !joined.isEmpty {
-                if !rest.isEmpty {
-                    storedPromptNeeded = true
-                    drawPeerPrompt(rest, attachments: [], submissionID: nil)
-                }
-                return own(joined)
+            let ids = joined.map(\.id)
+            // Reworded: what the others sent can't be told apart.
+            if let named, !ids.contains(named) { return own([named] + ids) }
+            if !ids.isEmpty {
+                let parsed = AttachmentMarkers.parse(text: rest.raw, rawContent: nil)
+                rest.text = parsed.text
+                rest.attachments = parsed.attachments
+                // The frame doesn't say whose its attachments are. They are
+                // the others' when none of ours has any.
+                if joined.allSatisfy(\.attachments.isEmpty) { rest.attachments = prompt.attachments }
+                if named != nil { rest.submissionID = nil }
+                return own(ids, with: rest.text.isEmpty && rest.attachments.isEmpty ? nil : rest)
             }
         }
 
@@ -998,25 +1014,24 @@ public final class TranscriptStore {
             // Nothing names the sender. The newest prompt, still unanswered,
             // is this turn's: sent here (the server may have reworded it), or
             // on a history page read after the turn began.
-            if echoes.contains(where: { $0.id == last.id && $0.sendState != .queued && $0.sendState != .failed }) {
+            if !joinedEchoes.contains(last.id),
+                echoes.contains(where: { $0.id == last.id && $0.sendState != .queued && $0.sendState != .failed })
+            {
                 return own([last.id])
             }
             if last.rowID != nil, last.text == prompt.text { return .elsewhere }
         }
         if inflightPromptShown || prompt.submissionID.map(storedSubmissions.contains) == true { return .elsewhere }
-        if prompt.isBatch || prompt.isEmpty { storedPromptNeeded = true }
-        if !prompt.isEmpty {
-            drawPeerPrompt(prompt.text, attachments: prompt.attachments, submissionID: prompt.submissionID)
-        }
+        if !prompt.text.isEmpty || !prompt.attachments.isEmpty { drawPeerPrompt(prompt) }
         return .elsewhere
     }
 
-    private func drawPeerPrompt(_ text: String, attachments: [MessageAttachment], submissionID: String?) {
+    private func drawPeerPrompt(_ prompt: StartedPrompt) {
         sealOpenBubble()
         let id = nextLiveID("user")
-        items.append(.user(UserMessage(id: id, text: text, attachments: attachments, timestamp: clock())))
+        items.append(.user(UserMessage(id: id, text: prompt.text, attachments: prompt.attachments, timestamp: clock())))
         peerPrompts.insert(id)
-        if let submissionID { promptSubmissions[submissionID] = id }
+        if let submissionID = prompt.submissionID { promptSubmissions[submissionID] = id }
         lastError = nil
     }
 
@@ -1024,9 +1039,7 @@ public final class TranscriptStore {
     /// in between, that puts them above it: move them to where they run.
     private func moveBelowPeerPrompts(_ echoIDs: [String]) -> Bool {
         guard let first = items.firstIndex(where: { echoIDs.contains($0.id) }), first >= hydratedCount,
-            let peer = items.lastIndex(where: { peerPrompts.contains($0.id) }), peer > first,
-            // Drawn for this very turn: nothing ran in between.
-            items[peer...].count > 1
+            let peer = items.lastIndex(where: { peerPrompts.contains($0.id) }), peer > first
         else { return false }
         sealOpenBubble()
         let moved = items.filter { echoIDs.contains($0.id) }
@@ -1277,18 +1290,18 @@ public final class TranscriptStore {
             let replayed = turnID != nil && turnID == lastStartTurnID
             if !replayed { sealedToolRows.removeAll() }
             if let turnID { lastStartTurnID = turnID }
-            if !replayed { startedTurns += 1 }
             // Read before the prompt's echo stops being marked queued.
             var deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
             var fromElsewhere = false
             var moved = false
             switch replayed ? .unknown : showStartedPrompt(event) {
             case .unknown: break
-            case .own(let ids):
-                moved = moveBelowPeerPrompts(ids)
+            case .own(let ids, let alone, let didMove):
+                moved = didMove
                 let boundaries = currentBoundaries()
                 deferredEcho = ids.first {
-                    !moved && boundaries.deferred.contains($0) && !boundaries.anchors.values.contains($0)
+                    alone && !moved && boundaries.deferred.contains($0)
+                        && !boundaries.anchors.values.contains($0)
                 }
             case .elsewhere:
                 fromElsewhere = true
@@ -1296,7 +1309,11 @@ public final class TranscriptStore {
             }
             running = true
             turnTextRendered = false
-            if !replayed { inflightPromptShown = false }
+            if !replayed {
+                inflightPromptShown = false
+                unstartedEchoes.removeAll { joinedEchoes.contains($0) }
+                joinedEchoes.removeAll()
+            }
             // Another device's prompt running says nothing about ours.
             if !fromElsewhere { markQueuedPromptsStarted() }
             if !replayed { appendTurnHeader(event.payload) }
@@ -1341,6 +1358,7 @@ public final class TranscriptStore {
                 stampPersistedTurn(event.persistedTurn)
             } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
+                if let echoID = echoID(forAdmission: admission) { markPromptStarted(echoID) }
             } else if let admission, outcome == "cancelled",
                 waitingAdmissions.contains(admission)
             {

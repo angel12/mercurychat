@@ -30,12 +30,6 @@ struct AuthorityChatTests {
             lock.withLock { olderPage = text }
         }
 
-        /// Hold every newest-page request, already answered, until
-        /// `newestGate` is signalled once for each.
-        func holdNewestPages() { lock.withLock { holdsNewest = true } }
-        let newestGate = DispatchSemaphore(value: 0)
-        private var holdsNewest = false
-
         let olderGate = DispatchSemaphore(value: 0)
         private var olderPage: String?
         private var olderRequests = 0
@@ -54,12 +48,10 @@ struct AuthorityChatTests {
                 olderGate.wait()
                 return older
             }
-            let (page, held) = lock.withLock {
+            return lock.withLock {
                 historyFetches += 1
-                return (history, holdsNewest)
+                return history
             }
-            if held { newestGate.wait() }
-            return page
         }
 
         private static func page(_ rows: [JSONValue], hasMore: Bool) -> String {
@@ -708,45 +700,6 @@ struct AuthorityChatTests {
         #expect(await eventually { users(chat).count == 2 })
         #expect(users(chat).map(\.text) == ["mine", "theirs"])
         #expect(assistantTexts(chat).first == "one")
-    }
-
-    /// A prompt too long for the frame is read from history when the turn
-    /// ends. A turn that ran while that page was loading stays on screen.
-    @Test func aDeferredPromptIsReadFromHistoryWhenTheTurnEnds() async throws {
-        let script = Script()
-        let (chat, server, cleanup) = try await openChat(script)
-        defer { cleanup() }
-        server.pushEvent(
-            "message.start", sessionID: "local-abc",
-            payload: ["turn_id": "t1", "user_submission_id": "desktop-1", "user_prompt_deferred": true])
-        server.pushEvent("message.complete", sessionID: "local-abc", payload: ["text": "done"])
-        #expect(await eventually { assistantTexts(chat) == ["done"] })
-        #expect(users(chat).isEmpty)
-        let fetchesBefore = script.historyFetchCount
-        let first: [JSONValue] = [
-            ["id": 1, "role": "user", "content": "long text", "display_metadata": ["submission_id": "desktop-1"]],
-            ["id": 2, "role": "assistant", "content": "done"],
-        ]
-        script.setHistory(first)
-        script.holdNewestPages()
-        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
-        #expect(await eventually { script.historyFetchCount == fetchesBefore + 1 })
-        server.pushEvent(
-            "message.start", sessionID: "local-abc",
-            payload: ["turn_id": "t2", "user_text": "next", "user_submission_id": "desktop-2"])
-        server.pushEvent("message.complete", sessionID: "local-abc", payload: ["text": "two"])
-        server.pushEvent("session.info", sessionID: "local-abc", payload: ["running": false])
-        #expect(await eventually { !chat.store.running && users(chat).map(\.text) == ["next"] })
-        // The held page was read before the second turn; the next one after.
-        script.setHistory(first + [
-            ["id": 3, "role": "user", "content": "next", "display_metadata": ["submission_id": "desktop-2"]],
-            ["id": 4, "role": "assistant", "content": "two"],
-        ])
-        script.newestGate.signal()
-        #expect(await eventually { script.historyFetchCount == fetchesBefore + 2 })
-        #expect(users(chat).map(\.text) == ["long text", "next"])
-        script.newestGate.signal()
-        #expect(await eventually { chat.store.items.map(\.rowID) == [1, 2, 3, 4] })
     }
 
     /// A rewind notice for another session on the socket is not this chat's.
