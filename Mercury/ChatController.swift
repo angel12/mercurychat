@@ -1128,6 +1128,12 @@ final class ChatController: Identifiable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if let command = SlashCommand(trimmed) {
+            // Every prompt queues behind the running turn, and a gateway
+            // refuses /queue as a command: send what it queues.
+            if !attachments.isEmpty, ["queue", "q"].contains(command.name) {
+                await submit(command.arg, attachments: attachments)
+                return
+            }
             await runSlash(command, attachments: attachments, replyTo: replyTarget)
             return
         }
@@ -1422,9 +1428,9 @@ final class ChatController: Identifiable {
     }
 
     /// Commands that act on their text at once, without a prompt the files
-    /// could go with: running one would answer without them.
+    /// could go with, or that leave this chat and its composer.
     private static let commandsRunWithoutFiles: Set<String> = [
-        "btw", "bg", "background", "steer", "s", "review", "refine",
+        "btw", "bg", "background", "steer", "s", "review", "refine", "new", "reset",
     ]
 
     /// True when the command sent nothing its attachments could go with.
@@ -1453,6 +1459,7 @@ final class ChatController: Identifiable {
         }
         guard let runtimeID else {
             errorMessage = "The session isn't open yet — try again in a moment."
+            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
             return true
         }
         do {
@@ -1460,7 +1467,12 @@ final class ChatController: Identifiable {
             return await apply(
                 outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
-            store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
+            // The text goes back with the files, unless a newer draft is there.
+            var failed = command.name
+            if !attachments.isEmpty {
+                if hasUnsentDraft { failed = command.commandText } else { composerPrefill = "/\(command.commandText)" }
+            }
+            store.appendNotice("/\(failed) failed: \(Self.describe(error))", level: .error)
             return true
         }
     }

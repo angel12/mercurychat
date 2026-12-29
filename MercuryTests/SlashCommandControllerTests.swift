@@ -132,6 +132,30 @@ struct SlashCommandControllerTests {
         #expect(chat.composerPrefill == "/btw what is this?")
         #expect(requests(server, "prompt.btw").isEmpty)
         #expect(requests(server, "image.attach_bytes").isEmpty)
+
+        // A failed command gives its text back with them.
+        chat.attachments.clear()
+        script.set("slash.exec", .error(code: 5000, message: "boom"))
+        script.set("command.dispatch", .error(code: 5000, message: "boom"))
+        await chat.submit("/work fix it", attachments: [image])
+        #expect(chat.attachments.items.map(\.id) == ["a"])
+        #expect(chat.composerPrefill == "/work fix it")
+    }
+
+    /// A gateway refuses /queue as a command, and every prompt queues anyway.
+    @Test func queueSendsItsTextWithTheFiles() async throws {
+        let script = LegacyChatScript()
+        script.set("image.attach_bytes", .result(["attached": true, "path": "staged.png"]))
+        script.set("prompt.submit", .result(["status": "streaming"]))
+        let (chat, server, cleanup) = try await openScriptedChat(script)
+        defer { cleanup() }
+
+        await chat.submit(
+            "/queue look at this",
+            attachments: [PendingAttachment(id: "a", filename: "a.png", data: Data([1]), kind: .image)])
+        #expect(requests(server, "slash.exec").isEmpty)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["look at this"])
+        #expect(requests(server, "image.attach_bytes").count == 1)
     }
 
     @Test func retryingAFailedSkillResendsTheBody() async throws {
