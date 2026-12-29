@@ -107,6 +107,8 @@ struct AuthorityChatTests {
                 ? TestHTTPResponse(200, #"{"auth_required": false}"#)
                 : request.path.hasPrefix("/api/sessions/local-abc/messages")
                     ? TestHTTPResponse(200, script.historyPage(query: request.query))
+                : request.path == "/api/sessions/local-abc/mutation-snapshot"
+                    ? TestHTTPResponse(200, #"{"exists": true, "runtime_revision": 3, "runtime_generation": 2}"#)
                     : TestHTTPResponse(200, #"{"messages": []}"#)
         }
         server.sessionAuthority = true
@@ -780,6 +782,150 @@ struct AuthorityChatTests {
             if case .assistant(let message) = item { return message.text == "second reply" }
             return false
         })
+    }
+
+    // MARK: Commands the gateway leaves to the client
+
+    private static let twoTurns: [JSONValue] = [
+        ["id": 1, "role": "user", "content": "first ask"],
+        ["id": 2, "role": "assistant", "content": "first reply"],
+        ["id": 3, "role": "user", "content": "second ask"],
+        ["id": 4, "role": "assistant", "content": "second reply"],
+    ]
+    private static let undone: TestRPCReply = .result([
+        "rewound_count": 2, "revision": 5, "execution_generation": 3,
+        "target_message": ["id": 3, "role": "user", "content": "second ask"],
+    ])
+
+    @Test func undoTakesBackTheLastMessage() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        // The server's own `session.updated` reloads the chat too, around the
+        // reply. The notice outlives both reloads.
+        let gate = TestReplyGate()
+        script.set("session.mutate", .held(Self.undone, gate))
+        let undo = Task { await chat.submit("/undo") }
+        try #require(await gate.reached.wait())
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        server.pushEvent(
+            "session.updated", sessionID: "local-abc",
+            payload: ["operation": "rewind", "rewound_count": 2, "revision": 5, "execution_generation": 3])
+        gate.open()
+        await undo.value
+
+        let sent = try #require(requests(server, "session.mutate").last?.params)
+        #expect(sent["operation"] == "rewind")
+        #expect(sent["payload"] == ["target_message_id": 3])
+        #expect(sent["expected_revision"] == 3)
+        #expect(await eventually {
+            users(chat).map(\.text) == ["first ask"]
+                && notices(chat).last??.hasPrefix("Took back your last message") == true
+        })
+        #expect(chat.composerText == "second ask")
+        #expect(requests(server, "slash.exec").isEmpty)
+        #expect(requests(server, "prompt.submit").isEmpty)
+    }
+
+    /// A draft typed while /undo ran is kept, and the removed text isn't lost.
+    @Test func undoKeepsANewDraft() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", Self.undone)
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        chat.composerText = "new thought"
+        await chat.submit("/undo")
+        #expect(chat.composerText == "new thought")
+        #expect(notices(chat).last??.hasSuffix("Its text was:\nsecond ask") == true)
+    }
+
+    @Test func undoThatCannotRunChangesNothing() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", .error(code: 4001, message: "session_busy", data: ["reason": "session_busy"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/undo everything")
+        await chat.submit("/undo 3")
+        #expect(requests(server, "session.mutate").isEmpty)
+        #expect(notices(chat).last == "This chat has fewer than 3 messages to undo.")
+
+        await chat.submit("/undo")
+        #expect(chat.composerText.isEmpty)
+        #expect(notices(chat).last == "/undo failed: This chat is busy. Stop the current turn, then try again.")
+    }
+
+    @Test func stopSteerQueueAndCompressRunHere() async throws {
+        let script = Script()
+        script.set("process.stop", .result(["killed": 2, "delegations": 0]))
+        script.set("session.steer", .result(["status": "queued"]))
+        script.set("prompt.submit", .result(["status": "accepted", "admission_id": "a1", "sequence": 1]))
+        script.set(
+            "session.mutate",
+            .result(["status": "noop", "summary": ["headline": "No changes", "token_line": "~1k tokens"]]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/stop")
+        #expect(requests(server, "session.interrupt").count == 1)
+        #expect(notices(chat).last == "Stopped 2 background processes.")
+
+        await chat.submit("/steer use blue")
+        #expect(requests(server, "session.steer").last?.params["text"] == "use blue")
+        #expect(notices(chat).last == "Added to the running turn: use blue")
+
+        await chat.submit("/compress here 2")
+        #expect(requests(server, "session.mutate").last?.params["payload"] == ["focus": "here 2"])
+        #expect(notices(chat).last == "No changes\n~1k tokens")
+
+        // Hermes's own subcommands are never sent as messages.
+        await chat.submit("/queue clear")
+        #expect(requests(server, "prompt.submit").isEmpty)
+        await chat.submit("/queue then the tests")
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["then the tests"])
+
+        // No turn to steer: the text is the next message.
+        script.set("session.steer", .error(code: 4001, message: "stale", data: ["reason": "stale_generation"]))
+        await chat.submit("/s and lint")
+        #expect(requests(server, "prompt.submit").last?.params["text"] == "and lint")
+        #expect(requests(server, "slash.exec").isEmpty)
+    }
+
+    @Test func refusedCommandsAreNotSuggested() async throws {
+        let script = Script()
+        script.set(
+            "commands.catalog",
+            .result([
+                "commands": [
+                    "/skin": ["slash_exec": false], "/undo": ["slash_exec": false], "/stop": ["slash_exec": false],
+                    "/status": ["slash_exec": true],
+                ],
+                "categories": [["name": "User commands", "pairs": [["/stop", "exec: halt"]]]],
+            ]))
+        script.set(
+            "complete.slash",
+            .result([
+                "items": [["text": "skin"], ["text": "undo"], ["text": "status"], ["text": "stop"], ["text": "work"]],
+                "replace_from": 1,
+            ]))
+        script.set("slash.exec", .result(["output": "halted"]))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        #expect(await chat.slashCompletions(for: "/s")?.items.map(\.text) == ["undo", "status", "stop", "work"])
+        #expect(await chat.slashCompletions(for: "/skin d")?.items.isEmpty == true)
+        #expect(requests(server, "commands.catalog").count == 1)
+
+        // The user's own /stop runs as theirs.
+        await chat.submit("/stop")
+        #expect(requests(server, "slash.exec").last?.params["command"] == "stop")
+        #expect(requests(server, "process.stop").isEmpty)
     }
 
     /// Another viewer restored a checkpoint (or ran /undo): the server's

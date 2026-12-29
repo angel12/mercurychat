@@ -186,6 +186,10 @@ final class ChatController: Identifiable {
     /// Bumped when the server rewrites this session's history (a rewind
     /// reload): a page fetched before then is stale and must not land.
     private var historyGeneration = 0
+    /// Shown once the newest reload lands (`reloadHistory`).
+    private var noticeAfterReload: String?
+    /// The commands this chat refuses (`refusedSlashCommands`); nil until known.
+    private var refusedCommands: Set<String>?
     private static let pageSize = 100
 
     /// Profile the current session was actually resumed under
@@ -559,6 +563,8 @@ final class ChatController: Identifiable {
         transcriptHoldActive = false
         // Turns run while the socket was down aren't replayed to clear it.
         store.clearSuggestion()
+        // A reconnect may land on another version of Hermes.
+        refusedCommands = nil
         // Events a superseded replay parked are covered by this resume's
         // snapshot, like the held events above.
         replayGeneration = nil
@@ -802,10 +808,18 @@ final class ChatController: Identifiable {
     /// rows, older pages already scrolled in, and live rows alike. Runs even
     /// while an older-page fetch is in flight; bumping `historyGeneration`
     /// discards that page when it lands.
-    private func reloadHistory() async {
+    ///
+    /// The reload drops live notices, so `notice` is shown after it; when a
+    /// newer reload takes over, after that one.
+    private func reloadHistory(notice: String? = nil) async {
+        if let notice { noticeAfterReload = notice }
         historyError = nil
         historyGeneration += 1
+        let history = historyGeneration
         await loadFirstPage(replacingLive: true)
+        guard history == historyGeneration, let notice = noticeAfterReload else { return }
+        noticeAfterReload = nil
+        store.appendNotice(notice)
     }
 
     /// Another device's reply starts without its quote: read it from the
@@ -1344,8 +1358,7 @@ final class ChatController: Identifiable {
             // refetches too; the newer reload wins.
             store.clearSuggestion()
             Task {
-                await reloadHistory()
-                if let notice = change.notice { store.appendNotice(notice) }
+                await reloadHistory(notice: change.notice)
             }
         }
         // A session.title event may also rename; keep the stored id fresh
@@ -1417,8 +1430,13 @@ final class ChatController: Identifiable {
         if let command = SlashCommand(trimmed) {
             // A gateway refuses /queue as a command, but queues any prompt
             // behind the running turn: send the text as it is.
-            if !attachments.isEmpty, ["queue", "q"].contains(command.name) {
-                await submitPrompt(command.arg, attachments: attachments)
+            if ["queue", "q"].contains(command.name), !attachments.isEmpty || sessionTools.isAuthority {
+                if attachments.isEmpty, AuthorityCommands.managesQueue(command.arg) {
+                    store.appendNotice(
+                        "Queued messages show above the composer, where you can edit, remove or send them. To add one: /queue <message>")
+                } else {
+                    await submitPrompt(command.arg, attachments: attachments)
+                }
                 return
             }
             await runSlash(command, attachments: attachments, replyTo: replyTarget)
@@ -1830,7 +1848,7 @@ final class ChatController: Identifiable {
             // times out with 5030); Desktop opens a new chat itself too.
             onNewChatRequested?()
             return true
-        case "model" where command.arg.isEmpty, "reasoning" where command.arg.isEmpty:
+        case "model" where command.arg.isEmpty || sessionTools.isAuthority, "reasoning" where command.arg.isEmpty:
             settingsRequested = true
             return true
         case "btw":
@@ -1849,12 +1867,105 @@ final class ChatController: Identifiable {
             {
                 return !settled
             }
+            // Not a command of the user's own by the same name: that one runs.
+            if sessionTools.isAuthority, refusedCommands?.isEmpty != false || refusedCommands?.contains(command.name) == true,
+                try await runRefusedCommand(command, runtimeID: runtimeID)
+            {
+                return true
+            }
             let outcome = try await connection.runSlash(sessionID: runtimeID, command: command)
             return await apply(
                 outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
             store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
             return commandFailed(command, attachments: attachments, replyTo: replyTo)
+        }
+    }
+
+    /// Run a command a session authority refuses and leaves to the client.
+    /// False for any other.
+    private func runRefusedCommand(_ command: SlashCommand, runtimeID: String) async throws -> Bool {
+        switch command.name {
+        case "undo":
+            try await undo(command, runtimeID: runtimeID)
+        case "stop":
+            let wasRunning = store.running
+            await interrupt()
+            let stopped = try await connection.stopBackgroundWork(sessionID: runtimeID)
+            var ended: [String] = []
+            if stopped.processes > 0 { ended.append("\(stopped.processes) background process\(stopped.processes == 1 ? "" : "es")") }
+            if stopped.subagents > 0 { ended.append("\(stopped.subagents) background subagent\(stopped.subagents == 1 ? "" : "s")") }
+            if wasRunning { ended.insert("the current turn", at: 0) }
+            store.appendNotice(ended.isEmpty ? "Nothing was running." : "Stopped \(ended.joined(separator: ", ")).")
+        case "steer", "s":
+            guard !command.arg.isEmpty else {
+                store.appendNotice("Usage: /steer <message> — adds it to the running turn without stopping it.")
+                break
+            }
+            do {
+                if try await connection.steerSession(sessionID: runtimeID, text: command.arg) {
+                    store.appendNotice("Added to the running turn: \(command.arg)")
+                } else {
+                    // No turn took it: it's the next message.
+                    await submitPrompt(command.arg, attachments: [])
+                }
+            } catch {
+                if !isInvalidated, !Self.isCommandRetry { prefillComposer("/\(command.commandText)") }
+                throw error
+            }
+        case "compress", "compact":
+            store.appendNotice("Compressing the chat…")
+            let report = try await connection.compress(sessionID: runtimeID, arg: command.arg)
+            let text = report.lines.isEmpty ? "Compression: \(report.status)" : report.lines.joined(separator: "\n")
+            if report.status == "compressed" {
+                await reloadHistory(notice: text)
+            } else {
+                store.appendNotice(text)
+            }
+        default:
+            return false
+        }
+        return true
+    }
+
+    /// `/undo [N]`: take back the newest N messages and what followed them,
+    /// and put the oldest of them in the composer.
+    private func undo(_ command: SlashCommand, runtimeID: String) async throws {
+        guard let turns = AuthorityCommands.undoCount(command.arg) else {
+            store.appendNotice("Usage: /undo [number of messages]")
+            return
+        }
+        guard let storedID else { throw HermesError.notConnected }
+        guard
+            let undone = try await connection.rewindTurns(
+                sessionID: runtimeID, storedID: storedID, turns: turns, profile: effectiveProfile ?? profile)
+        else {
+            store.appendNotice(turns == 1 ? "Nothing to undo." : "This chat has fewer than \(turns) messages to undo.")
+            return
+        }
+        let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
+        var notice =
+            undone.turns == 1
+            ? "Took back your last message and what followed it."
+            : "Took back your last \(undone.turns) messages and what followed them."
+        notice += " Files the agent changed stay as they are."
+        if !message.attachments.isEmpty { notice += " Attach the message's files again to resend them." }
+        if isInvalidated || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !message.text.isEmpty { returnToComposer(message.text) }
+        } else {
+            // Typed meanwhile: keep it. The reload would drop a notice made now.
+            notice += " Its text was:\n\(message.text)"
+        }
+        await reloadHistory(notice: notice)
+    }
+
+    /// Text a command took out of the chat.
+    private func returnToComposer(_ text: String) {
+        if isInvalidated {
+            // No composer is left to edit it in.
+            unsentCommands.append(UnsentWork.Message(text: text, attachments: []))
+        } else {
+            prefillComposer(text)
         }
     }
 
@@ -1879,12 +1990,7 @@ final class ChatController: Identifiable {
             return false
         case .prefill(let message, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
-            if isInvalidated {
-                // /undo took it out of the chat: no composer is left to edit it in.
-                unsentCommands.append(UnsentWork.Message(text: message, attachments: []))
-            } else {
-                prefillComposer(message)
-            }
+            returnToComposer(message)
             return true
         case .send(let message, let display, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
@@ -2094,9 +2200,17 @@ final class ChatController: Identifiable {
     }
 
     /// Ranked completions for the composer's `/` token; empty on any error,
-    /// so a slow or old backend just shows no list.
+    /// so a slow or old backend just shows no list. Commands this chat would
+    /// refuse are left out.
     func slashCompletions(for text: String) async -> SlashCompletions? {
-        try? await connection.slashCompletions(text: text, sessionID: runtimeID)
+        guard let found = try? await connection.slashCompletions(text: text, sessionID: runtimeID) else { return nil }
+        if refusedCommands == nil, let runtimeID {
+            let generation = beginGeneration
+            let refused = try? await connection.refusedSlashCommands(sessionID: runtimeID)
+            // A failure hides nothing, and the next lookup asks again.
+            if generation == beginGeneration { refusedCommands = refused }
+        }
+        return AuthorityCommands.offered(found, typed: text, refused: refusedCommands ?? [])
     }
 
     /// A Bot Chat never forks: compress the working context in place and
