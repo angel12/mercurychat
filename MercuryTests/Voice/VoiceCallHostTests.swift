@@ -16,7 +16,7 @@ extension SharedMeterTests {
                 let start = h.start(.new(cwd: nil, profile: nil, request: UUID()))
                 #expect(await eventually { system.starts.count == 1 })
                 #expect(system.starts.first?.name == "Voice conversation")
-                #expect(await eventually(within: 5) { h.model.voiceCallCenter.waitingForAudio })
+                #expect(await eventually { h.model.voiceCallCenter.waitingForAudio })
                 try #require(h.voices.launches.count == 1)
                 #expect(h.voices.launches[0].recorder.startCalls == 0)
                 h.model.voiceCallCenter.systemDidActivateAudio()

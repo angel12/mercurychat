@@ -18,7 +18,7 @@ struct VoiceCallCenterTests {
         let (center, system, _) = make()
         center.startCall(displayName: "Plan")
         let wait = Task { await center.waitForAudio() }
-        #expect(await eventually(within: 5) { center.waitingForAudio })
+        #expect(await eventually { center.waitingForAudio })
         center.systemDidActivateAudio()
         #expect(await wait.value == .activated)
         #expect(await eventually { system.starts.map(\.name) == ["Plan"] })
@@ -110,7 +110,7 @@ struct VoiceCallCenterTests {
         let (center, _, _) = make()
         center.startCall(displayName: "Plan")
         let wait = Task { await center.waitForAudio() }
-        #expect(await eventually(within: 5) { center.waitingForAudio })
+        #expect(await eventually { center.waitingForAudio })
         center.endCall()
         #expect(await wait.value == .unavailable)
     }
