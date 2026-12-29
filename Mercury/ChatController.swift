@@ -1193,6 +1193,7 @@ final class ChatController: Identifiable {
             message.sendState == .failed
         else { return }
         store.setUserMessageState(id: messageID, .sending)
+        store.clearSuggestion()
         await dispatch(text: promptTextForEcho[messageID] ?? message.text, echoID: messageID)
     }
 
