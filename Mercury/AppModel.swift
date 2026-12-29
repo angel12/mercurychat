@@ -354,7 +354,12 @@ final class AppModel {
     private func keepUnsent(_ unsent: ChatController.UnsentWork) {
         guard !deletedSessions.contains(where: { matches(unsent, $0) }) else { return }
         // One chat only: a retry in each of two windows would send it twice.
-        if let chat = openChats.first(where: { $0.canRestoreUnsent && matches(unsent, $0.unsentKey) }) {
+        // A new chat already open isn't the one it was written in.
+        if let chat = openChats.first(where: {
+            var key = $0.unsentKey
+            key.newChat = nil
+            return $0.canRestoreUnsent && matches(unsent, key)
+        }) {
             chat.restore(unsent)
         } else {
             unsentWork.append(unsent)
@@ -2109,12 +2114,12 @@ final class AppModel {
         await push.sync(server: connection.rest, profiles: profiles.map(\.name), reconnected: reconnected)
     }
 
-    /// A running turn, an unsent draft or a failed message in any open chat,
+    /// A running turn, a send, a draft or a failed message in any open chat,
     /// or a message a closed one is still sending or couldn't send.
     var hasWorkAtRisk: Bool {
         voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || openChats.contains {
             $0.store.running || $0.hasUnsentDraft || $0.attachments.isBusyPreparing || !$0.attachments.items.isEmpty
-                || $0.unsentWork() != nil
+                || $0.submissionsInFlight > 0 || $0.unsentWork() != nil
         }
     }
 

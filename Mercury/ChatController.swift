@@ -324,10 +324,10 @@ final class ChatController: Identifiable {
     }
 
     /// Sends, retries and commands that haven't finished.
-    private var submissionsInFlight = 0
+    private(set) var submissionsInFlight = 0
     private var submissionWaiters: [CheckedContinuation<Void, Never>] = []
-    /// Commands that failed once the chat was closed, with no composer to go
-    /// back to, and files others left unused.
+    /// Commands that failed once the chat was closed, and text one handed
+    /// back, with no composer to go to; and files others left unused.
     private var unsentCommands: [UnsentWork.Message] = []
     private var unusedFiles: [PendingAttachment] = []
     /// Failed bubbles that stand for a command an earlier chat didn't run.
@@ -1777,7 +1777,12 @@ final class ChatController: Identifiable {
             return false
         case .prefill(let message, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
-            composerPrefill = message
+            if isInvalidated {
+                // /undo took it out of the chat: no composer is left to edit it in.
+                unsentCommands.append(UnsentWork.Message(text: message, attachments: []))
+            } else {
+                composerPrefill = message
+            }
             return true
         case .send(let message, let display, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }

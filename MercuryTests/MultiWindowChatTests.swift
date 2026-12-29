@@ -387,16 +387,49 @@ struct MultiWindowChatTests {
         #expect(users(next).filter { $0.sendState == .failed }.map(\.text) == ["/goal that"])
     }
 
+    /// /undo removed the prompt from the chat before handing its text back.
+    @Test func textUndoHandsBackAfterItsChatClosedIsKept() async throws {
+        let script = Script()
+        let (model, server, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let gate = TestReplyGate()
+        script.set("slash.exec", .held(.result(["type": "prefill", "message": "my long prompt"]), gate))
+        let chat = try await resumedChat(model, "stored-a")
+        chat.startSubmission { await chat.submit("/undo") }
+        try #require(await gate.reached.wait())
+        #expect(model.hasWorkAtRisk)
+        let closed = model.closeChat(chat)
+        gate.open()
+        await closed?.value
+
+        let next = try await resumedChat(model, "stored-a")
+        #expect(users(next).map(\.text) == ["my long prompt"])
+        await next.retrySend(messageID: try #require(users(next).first).id)
+        #expect(server.rpcRequests.last { $0.method == "prompt.submit" }?.params["text"] == "my long prompt")
+    }
+
     /// A new chat may never be listed, so the next one in its folder takes
     /// what it failed to send, even if it closed while still opening.
     @Test func theNextNewChatTakesAnUnsentFirstMessage() async throws {
         let script = Script()
         let gate = TestReplyGate()
-        let (model, _, cleanup) = try await connectedModel(script, createGate: gate)
+        let (model, server, cleanup) = try await connectedModel(script, createGate: gate)
         defer { cleanup() }
+        func newChat(_ cwd: String) async throws -> ChatController {
+            let chat = try #require(model.openChat(profile: nil))
+            await chat.begin(.create(cwd: cwd, title: Self.createTitle))
+            return chat
+        }
+        gate.open()
+        let alreadyOpen = try await newChat("/work")
         let chat = try #require(model.openChat(profile: nil))
         let opening = Task { await chat.begin(.create(cwd: "/work", title: Self.createTitle)) }
-        try #require(await gate.reached.wait())
+        try #require(
+            await eventually {
+                server.rpcRequests.filter {
+                    $0.method == "session.create" && $0.params["title"]?.stringValue == Self.createTitle
+                }.count == 2
+            })
         chat.startSubmission { await chat.submit("read this", attachments: [Self.note]) }
         let closed = model.closeChat(chat)
         gate.open()
@@ -405,11 +438,7 @@ struct MultiWindowChatTests {
         await opening.value
         await closed?.value
 
-        func newChat(_ cwd: String) async throws -> ChatController {
-            let chat = try #require(model.openChat(profile: nil))
-            await chat.begin(.create(cwd: cwd, title: Self.createTitle))
-            return chat
-        }
+        #expect(users(alreadyOpen).isEmpty)
         #expect(users(try await newChat("/elsewhere")).isEmpty)
         #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
         #expect(users(try await newChat("/work")).map(\.text) == ["read this"])

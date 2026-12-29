@@ -872,7 +872,8 @@ public final class TranscriptStore {
         unstartedEchoes.append(id)
         lastError = nil
         clearSuggestion()
-        userEchoCounter += 1
+        // Scrolls to it: not for one an earlier chat failed to send.
+        if state != .failed { userEchoCounter += 1 }
         return id
     }
 
