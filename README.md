@@ -30,7 +30,7 @@ Packages/MercuryCore/
                                  Bot Chat composer rule
 ```
 
-The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.21.1` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
+The protocol layer is **MercuryKit** ([angel12/mercurykit](https://github.com/angel12/mercurykit)), the Swift client for Hermes shared with Mercury Voice: endpoints, credentials and Keychain storage, authentication (including native PKCE), the JSON-RPC gateway and its supervisor, REST, session and Bot Mode RPCs, and the wire models. It is pinned exactly to `0.22.0` in two places that must move together: `Packages/MercuryCore/Package.swift` (for ChatCore) and `project.yml` (for the app and `MercuryTests`). Its own tests run in its repository. Chat keeps app UI and composer rules, such as `BotChatPolicy.isCompactCommand`.
 
 Saved credentials live in the Keychain under the service `com.mercury.tokens` (`AppModel.keychainService`). Keep that string: it predates the rename to Mercury Chat, and changing it strands every saved sign-in.
 
@@ -56,6 +56,7 @@ Both test workflows fetch MercuryKit from GitHub.
 - Blocking prompts (approval, clarify, sudo, secret) arrive as contract-7 server requests and are answered with `request.answer`: `{choice}`, `{answer}` and `{value}` results. Batch clarify locks each answer with `clarify.lock`. A late answer returns `{"status":"expired"}`, which leaves a transcript notice. A reconnect restores open prompts from `open_requests`.
 - Scheduled-job approvals (hermes v1.1.0+) show the job, or each change to it. A card with several jobs lists them with switches, and an allow keeps only the ones left on.
 - Command approvals show what Hermes says about them, worded as Desktop does: where the command runs and what it can reach (nothing for the agent's own machine), the change for a guarded file write, whom a connector call reaches, and why it asked. Lines in these diffs that start with `---` or `+++` are changes, as Hermes sends no file headers.
+- Paid videos (Hermes after v1.1.2) ask before they start and show the price: allow it once, or deny (MercuryKit 0.22.0).
 - Stop also pauses the chat's running goal on a session authority: it always sends `hold_queue`, true only when messages are queued.
 - Forgetting a server also ends its browser sign-in on the gateway (`/auth/native/logout`, hermes v1.1.0+), if the gateway can be reached.
 - Requests Chat doesn't answer (`vault.*`, `terminal.read`, `tour`, `display.install.sudo`, …) are left open for another attached client, such as Hermes Desktop. If Chat is the only client, the agent waits out that request's deadline.
