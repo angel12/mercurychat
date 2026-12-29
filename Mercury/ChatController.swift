@@ -1034,6 +1034,7 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
+            if store.takeStoredPromptRequest() { refetchWhenTurnEnds = true }
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
@@ -1198,6 +1199,7 @@ final class ChatController: Identifiable {
         let attachments = pendingUploads[echoID] ?? []
         let submissionID = submissionIDs[echoID] ?? UUID().uuidString.lowercased()
         submissionIDs[echoID] = submissionID
+        store.bindEcho(echoID, submissionID: submissionID)
         do {
             // Submitting while busy doesn't error: the server queues,
             // redirects, or steers per its busy-input policy and says which
@@ -1918,11 +1920,15 @@ final class ChatController: Identifiable {
         guard let runtimeID else { return "The session isn't open yet." }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "A queued prompt can't be empty." }
+        let submissionID = UUID().uuidString.lowercased()
+        if let echoID = store.echoID(forAdmission: row.admissionID) {
+            store.bindEcho(echoID, submissionID: submissionID)
+        }
         do {
             try await store.editQueuedEcho(admissionID: row.admissionID, text: trimmed) {
                 let receipt = try await connection.replaceQueued(
                     sessionID: runtimeID, admissionID: row.admissionID, text: trimmed,
-                    submissionID: UUID().uuidString.lowercased())
+                    submissionID: submissionID)
                 return receipt.admissionID
             }
             return nil

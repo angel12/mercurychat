@@ -67,6 +67,22 @@ public final class TranscriptStore {
     public private(set) var queueHeld = false
     /// This device's echoes and the admission each became (authority only).
     private var echoAdmissions: [String: String] = [:]
+    /// The bubble each known submission id is drawn as: this device's sends,
+    /// and prompts other devices sent that were drawn at their turn's start.
+    private var promptSubmissions: [String: String] = [:]
+    /// Submission ids of the user rows on the hydrated page.
+    private var storedSubmissions: Set<String> = []
+    /// This device's prompts whose turn hasn't been seen starting, in send
+    /// order. The legacy wire names no submission, so a start there is matched
+    /// against these.
+    private var unstartedEchoes: [String] = []
+    /// `restoreInflight` already drew the running turn's prompt: a start for
+    /// that turn that lands afterwards adds nothing.
+    private var inflightPromptShown = false
+    /// Set when a turn's prompt on screen isn't what the server stores (a
+    /// quoted reply, several queued sends run as one, a text too long for the
+    /// frame): `takeStoredPromptRequest` hands it to the controller.
+    private var storedPromptNeeded = false
     /// Admissions seen waiting (`queued`) and not yet seen starting. A
     /// `message.complete` that cancels one of these only retires a queue row;
     /// it isn't the running turn's end. (A `steered` settle never is.) Kept across snapshots: the owner may
@@ -204,16 +220,26 @@ public final class TranscriptStore {
         // sent after them, so none of them can be what it became.
         let previouslyKnownRowIDs = knownRowIDs
         knownRowIDs.removeAll(keepingCapacity: true)
+        storedSubmissions.removeAll(keepingCapacity: true)
 
+        // The hydrated user row each submission id was stored as.
+        var hydratedIDBySubmission: [String: String] = [:]
         var arguments: [String: String] = [:]
         for message in messages {
             guard let item = Self.historyItem(message, arguments: &arguments) else { continue }
             if let rowID = message.rowID { knownRowIDs.insert(rowID) }
             hydrated.append(item)
+            if case .user = item {
+                for submission in Self.submissionIDs(of: message) {
+                    storedSubmissions.insert(submission)
+                    hydratedIDBySubmission[submission] = item.id
+                }
+            }
         }
 
         // Each newly hydrated user row can consume at most one live echo.
-        // Stamped row IDs take precedence, then text and attachment count.
+        // Stamped row IDs and submission IDs take precedence, then text and
+        // attachment count.
         // Known rows predate the live suffix. Rows without IDs count as new.
         // PDF page counts vary, so match them after the other attachments.
         // Sealed assistant bubbles match by text.
@@ -222,7 +248,7 @@ public final class TranscriptStore {
         // order — the PDF fallback pass below finds a row by TEXT, prefers one
         // whose count is not 1, and checks its count-key is still unclaimed.
         var hydratedUserRows: [(text: String, key: String, count: Int)] = []
-        var hydratedUserKeyByRowID: [Int: String] = [:]
+        var hydratedUserKeyByID: [String: String] = [:]
         let hydratedTexts = Set(hydrated.compactMap { item -> String? in
             switch item {
             case .user(let m):
@@ -230,7 +256,7 @@ public final class TranscriptStore {
                 let key = "u:" + m.text + "#\(m.attachments.count)"
                 hydratedUserKeys[key, default: 0] += 1
                 hydratedUserRows.append((m.text, key, m.attachments.count))
-                if let rowID = m.rowID { hydratedUserKeyByRowID[rowID] = key }
+                hydratedUserKeyByID[m.id] = key
                 return nil
             case .assistant(let m): return "a:" + m.text
             default: return nil
@@ -279,14 +305,21 @@ public final class TranscriptStore {
             }
         }
         var droppedUserIndices: Set<Int> = []
-        // An echo stamped from `persisted_turn` IS its row: it claims that
-        // row's key first, one-to-one, so the key can't be spent on a
-        // different same-text echo (#89).
+        // An echo stamped from `persisted_turn`, or whose submission the row
+        // names, IS that row: it claims the row's key first, so the key can't
+        // be spent on a different same-text echo (#89). Several queued sends
+        // that ran as one turn share one row, so its key is spent only once.
+        let hydratedIDByRowID = Dictionary(
+            hydrated.compactMap { item in item.rowID.map { ($0, item.id) } },
+            uniquingKeysWith: { first, _ in first })
+        let submissionsByEcho = Dictionary(grouping: promptSubmissions.keys) { promptSubmissions[$0] ?? "" }
         for (index, item) in liveSuffix.enumerated() {
-            guard case .user(let m) = item, let rowID = m.rowID, knownRowIDs.contains(rowID)
-            else { continue }
+            guard case .user(let m) = item else { continue }
+            let stamped = m.rowID.flatMap { hydratedIDByRowID[$0] }
+            let named = submissionsByEcho[m.id]?.lazy.compactMap { hydratedIDBySubmission[$0] }.first
+            guard let row = stamped ?? named else { continue }
             droppedUserIndices.insert(index)
-            if let key = hydratedUserKeyByRowID[rowID], let remaining = hydratedUserKeys[key],
+            if let key = hydratedUserKeyByID.removeValue(forKey: row), let remaining = hydratedUserKeys[key],
                 remaining > 0
             {
                 hydratedUserKeys[key] = remaining - 1
@@ -377,9 +410,20 @@ public final class TranscriptStore {
 
         items = hydrated + survivors
         hydratedCount = hydrated.count
+        let shown = Set(survivors.map(\.id))
+        promptSubmissions = promptSubmissions.filter { shown.contains($0.value) }
+        unstartedEchoes.removeAll { !shown.contains($0) }
         reindexAfterMutation()
         recomputeWorkFolds()
         recomputeForkMarker()
+    }
+
+    /// The client submissions a stored user row holds: one, or several when
+    /// queued sends ran as one turn.
+    private static func submissionIDs(of message: TranscriptMessage) -> [String] {
+        let metadata = message.displayMetadata
+        let listed = metadata?["submission_ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        return listed.isEmpty ? [metadata?["submission_id"]?.stringValue].compactMap { $0 } : listed
     }
 
     // Stored arguments live on the preceding assistant call, sometimes on
@@ -568,6 +612,7 @@ public final class TranscriptStore {
     ) {
         var turnStart = items.count
         if !user.isEmpty {
+            inflightPromptShown = true
             if let existing = items.lastIndex(where: { item in
                 guard case .user(let m) = item, m.sendState == .sent,
                     waitingRow(forEcho: m.id) == nil else { return false }
@@ -575,7 +620,7 @@ public final class TranscriptStore {
             }), matchesInflight(from: existing, corrections: corrections, assistant: assistant) {
                 turnStart = existing
             } else {
-                appendUserMessage(user)
+                markPromptStarted(appendUserMessage(user))
                 turnStart = items.count - 1
             }
         }
@@ -586,7 +631,7 @@ public final class TranscriptStore {
             })
         for correction in corrections where !correction.isEmpty {
             if seenUserTexts.insert(correction).inserted {
-                appendUserMessage(correction)
+                markPromptStarted(appendUserMessage(correction))
             }
         }
 
@@ -705,6 +750,7 @@ public final class TranscriptStore {
         // The next turn's text hasn't rendered yet — covers a next turn
         // whose `message.start` is lost along with its deltas (#110).
         turnTextRendered = false
+        inflightPromptShown = false
         if let index = openBubbleIndex, case .assistant(var bubble) = items[index] {
             bubble.isStreaming = false
             items[index] = .assistant(bubble)
@@ -767,6 +813,7 @@ public final class TranscriptStore {
                     timestamp: Date())))
         // Sent while a turn runs: drawn here, but its own turn starts later.
         if running || state == .queued { turnBoundaries.deferred.insert(id) }
+        unstartedEchoes.append(id)
         lastError = nil
         userEchoCounter += 1
         return id
@@ -810,6 +857,124 @@ public final class TranscriptStore {
                 items[index] = .user(message)
             }
         }
+    }
+
+    // MARK: Prompts from other devices
+
+    /// Tie an echo to the id it is submitted under, before the submit goes
+    /// out: its turn can start before the receipt lands.
+    public func bindEcho(_ echoID: String, submissionID: String) {
+        promptSubmissions[submissionID] = echoID
+    }
+
+    /// Whether the running turn's prompt must be read from history once the
+    /// turn ends. Asking clears it.
+    public func takeStoredPromptRequest() -> Bool {
+        defer { storedPromptNeeded = false }
+        return storedPromptNeeded
+    }
+
+    private func markPromptStarted(_ echoID: String) {
+        unstartedEchoes.removeAll { $0 == echoID }
+    }
+
+    /// A turn's human prompt as `message.start` carries it (hermes v1.1.1).
+    /// Nil from an older server, and for hidden and backend-started turns.
+    private struct StartedPrompt {
+        var text: String
+        var attachments: [MessageAttachment]
+        var submissionID: String?
+        /// The stored row says more than the frame.
+        var isDeferred: Bool
+        /// Several queued sends, joined by blank lines.
+        var isBatch: Bool
+
+        init?(_ payload: JSONValue) {
+            guard payload["display_kind"]?.stringValue == nil else { return nil }
+            let refs = payload["user_attachment_refs"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            // The refs in the form a stored row carries them, so the bubble
+            // matches its row.
+            let parsed = AttachmentMarkers.parse(
+                text: ([payload["user_text"]?.stringValue ?? ""] + refs).joined(separator: "\n"),
+                rawContent: nil)
+            text = parsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            attachments = parsed.attachments
+            submissionID = payload["user_submission_id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            isDeferred = payload["user_prompt_deferred"]?.truthy == true
+            isBatch = isDeferred && payload["user_prompt_batch"]?.truthy == true
+            guard isDeferred || !isEmpty else { return nil }
+        }
+
+        var isEmpty: Bool { text.isEmpty && attachments.isEmpty }
+    }
+
+    /// The bubble already on screen for a prompt that is starting.
+    private func shownPrompt(_ prompt: StartedPrompt, admissionID: String?) -> String? {
+        if let submission = prompt.submissionID, let id = promptSubmissions[submission] { return id }
+        if let admissionID, let id = echoID(forAdmission: admissionID) { return id }
+        let bound = Set(promptSubmissions.values)
+        let waiting = unstartedEchoes.compactMap { id -> UserMessage? in
+            guard case .user(let message)? = items.first(where: { $0.id == id }),
+                message.sendState != .failed,
+                // A start that names its submission isn't an echo sent under
+                // another one.
+                prompt.submissionID == nil || !bound.contains(id)
+            else { return nil }
+            return message
+        }
+        if let match = waiting.first(where: {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == prompt.text
+        }) {
+            return match.id
+        }
+        guard prompt.submissionID == nil, case .user(let last)? = items.last(where: { item in
+            if case .notice = item { return false }
+            return true
+        }) else { return nil }
+        // Nothing names the sender. The newest prompt, still unanswered, is
+        // this turn's: sent here (the server may have reworded it), or on a
+        // history page read after the turn began.
+        if waiting.contains(where: { $0.id == last.id && $0.sendState != .queued }) { return last.id }
+        return last.rowID != nil && last.text == prompt.text ? last.id : nil
+    }
+
+    /// `message.start`: draw the prompt another device sent, unless its bubble
+    /// is already here. Returns whether another device sent it.
+    private func showStartedPrompt(_ event: GatewayEvent) -> Bool {
+        guard let prompt = StartedPrompt(event.payload) else { return false }
+        if let shownID = shownPrompt(prompt, admissionID: event.admissionID) {
+            let covered = markBatchStarted(prompt, from: shownID)
+            if prompt.isBatch, !covered { storedPromptNeeded = true }
+            return false
+        }
+        if inflightPromptShown || prompt.submissionID.map(storedSubmissions.contains) == true { return false }
+        if prompt.isDeferred { storedPromptNeeded = true }
+        guard !prompt.isEmpty else { return true }
+        sealOpenBubble()
+        let id = nextLiveID("user")
+        items.append(
+            .user(UserMessage(id: id, text: prompt.text, attachments: prompt.attachments, timestamp: clock())))
+        if let submission = prompt.submissionID { promptSubmissions[submission] = id }
+        lastError = nil
+        return true
+    }
+
+    /// Marks the started prompt's bubble, and for a batch the sends that
+    /// follow it. Returns whether those bubbles hold the whole prompt, so
+    /// nothing has to be read from history.
+    private func markBatchStarted(_ prompt: StartedPrompt, from firstID: String) -> Bool {
+        defer { markPromptStarted(firstID) }
+        guard prompt.isBatch, let first = unstartedEchoes.firstIndex(of: firstID) else { return false }
+        var texts: [String] = []
+        for (offset, id) in unstartedEchoes[first...].enumerated() {
+            guard case .user(let message)? = items.first(where: { $0.id == id }) else { continue }
+            texts.append(message.text)
+            if texts.joined(separator: "\n\n") == prompt.text {
+                unstartedEchoes.removeSubrange(first...(first + offset))
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: Shared queue (session authority)
@@ -1046,10 +1211,13 @@ public final class TranscriptStore {
             let replayed = turnID != nil && turnID == lastStartTurnID
             if !replayed { sealedToolRows.removeAll() }
             if let turnID { lastStartTurnID = turnID }
-            let deferredEcho = replayed ? nil : deferredEcho(startedBy: event)
+            let fromElsewhere = !replayed && showStartedPrompt(event)
+            let deferredEcho = replayed || fromElsewhere ? nil : deferredEcho(startedBy: event)
             running = true
             turnTextRendered = false
-            markQueuedPromptsStarted()
+            if !replayed { inflightPromptShown = false }
+            // Another device's prompt running says nothing about ours.
+            if !fromElsewhere { markQueuedPromptsStarted() }
             if !replayed { appendTurnHeader(event.payload) }
             let hadOpenBubble = openBubbleIndex != nil
             let bubbleIndex = openBubble()
@@ -1062,7 +1230,7 @@ public final class TranscriptStore {
             }
             // A turn is live again: whatever it continues unfolds while it
             // runs. A new boundary closes the turn before it.
-            if starting || deferredEcho != nil { recomputeWorkFolds() }
+            if starting || deferredEcho != nil || fromElsewhere { recomputeWorkFolds() }
 
         case GatewayEvent.Kind.messageDelta:
             appendToBubble(text: event.payload["text"]?.stringValue ?? "")
@@ -1088,6 +1256,7 @@ public final class TranscriptStore {
                 // An interrupted turn its interrupter will continue: seal the
                 // bubble but leave `running` to the continuing turn.
                 sealOpenBubble()
+                inflightPromptShown = false
                 stampPersistedTurn(event.persistedTurn)
             } else if let admission, outcome == "steered" {
                 waitingAdmissions.remove(admission)
@@ -1097,6 +1266,7 @@ public final class TranscriptStore {
                 retireCancelledAdmission(admission)
             } else {
                 completeTurnMessage(event.payload)
+                inflightPromptShown = false
                 stampPersistedTurn(event.persistedTurn)
                 // The store didn't take the reply (a full disk, say): it is
                 // on screen now but gone after a reload, so say so.
