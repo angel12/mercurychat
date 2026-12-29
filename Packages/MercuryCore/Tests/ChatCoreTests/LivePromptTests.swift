@@ -235,6 +235,39 @@ struct LivePromptTests {
         #expect(users(store).allSatisfy { $0.sendState == .sent })
     }
 
+    /// The server stores a joined turn as one row, whoever sent its parts, and
+    /// whether or not its end was seen here.
+    @Test(arguments: ["one\\n\\ntheirs", "theirs\\n\\none", "one\\n\\ntwo"], [true, false])
+    func aLegacyJoinedTurnGivesWayToItsStoredRow(_ text: String, _ endSeen: Bool) {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        for own in ["one", "two"] where text.contains(own) { store.appendUserMessage(own, state: .queued) }
+        store.apply(start(#""turn_id":"t2","user_text":"\#(text)""#))
+        #expect(users(store).count == 2)
+        if endSeen {
+            finish(
+                store, reply: "both",
+                persisted: #","persisted_turn":{"row_ids":[5,6],"complete":true,"user_row_id":5,"final_assistant_row_id":6}"#)
+        }
+        store.hydrate(transcriptRows(
+            #"[{"id":5,"role":"user","content":"\#(text)"},{"id":6,"role":"assistant","content":"both"}]"#))
+        #expect(users(store).count == 1)
+        #expect(texts(store).last == "a:both")
+        #expect(store.items.count == 2)
+    }
+
+    /// Reconnecting before the row is stored: the snapshot's prompt is the
+    /// bubbles already here.
+    @Test func aResumeMatchesALegacyJoinedTurn() {
+        let store = TranscriptStore()
+        store.setRunning(true)
+        store.appendUserMessage("one", state: .queued)
+        store.apply(start(#""turn_id":"t2","user_text":"one\n\ntheirs""#))
+        store.hydrate([])
+        store.restoreInflight(user: "one\n\ntheirs", assistant: "so far", streaming: true)
+        #expect(texts(store) == ["u:one", "u:theirs", "a:so far"])
+    }
+
     @Test(arguments: [
         (#""user_text":"one\n\ntheirs","user_submission_id":"s1""#),
         (#""user_text":"theirs\n\none","user_submission_id":"theirs""#),

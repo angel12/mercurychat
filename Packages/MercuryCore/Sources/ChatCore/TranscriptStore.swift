@@ -85,6 +85,9 @@ public final class TranscriptStore {
     /// The bubbles drawn for other devices' prompts, and the submission each
     /// was drawn from: this device's own when a batch starts with its send.
     private var peerPrompts: [String: String?] = [:]
+    /// Bubbles whose prompts ran as one turn, and the text they ran as: the
+    /// server stores one user row for all of them.
+    private var joinedPrompts: [(echoes: [String], text: String)] = []
     /// Admissions seen waiting (`queued`) and not yet seen starting. A
     /// `message.complete` that cancels one of these only retires a queue row;
     /// it isn't the running turn's end. (A `steered` settle never is.) Kept across snapshots: the owner may
@@ -315,12 +318,27 @@ public final class TranscriptStore {
             hydrated.compactMap { item in item.rowID.map { ($0, item.id) } },
             uniquingKeysWith: { first, _ in first })
         let submissionsByEcho = Dictionary(grouping: promptSubmissions.keys) { promptSubmissions[$0] ?? "" }
+        // Only the bubble that leads a joined turn gets the row's id, and none
+        // does when the turn's end was missed: then the joined text names it.
+        var joinedRows: [String: String] = [:]
+        for joined in joinedPrompts {
+            let rowIDs = liveSuffix.compactMap { joined.echoes.contains($0.id) ? $0.rowID : nil }
+            let row =
+                rowIDs.isEmpty
+                ? hydrated.first { item in
+                    guard case .user(let m) = item, hydratedUserKeyByID[m.id] != nil else { return false }
+                    return m.text.trimmingCharacters(in: .whitespacesAndNewlines) == joined.text
+                        && !joinedRows.values.contains(m.id)
+                }?.id
+                : rowIDs.lazy.compactMap { hydratedIDByRowID[$0] }.first
+            for echo in joined.echoes { joinedRows[echo] = row }
+        }
         for (index, item) in liveSuffix.enumerated() {
             guard case .user(let m) = item else { continue }
             let stamped = m.rowID.flatMap { hydratedIDByRowID[$0] }
             let submissions = (submissionsByEcho[m.id] ?? []) + [peerPrompts[m.id] ?? nil].compactMap { $0 }
             let named = submissions.lazy.compactMap { hydratedIDBySubmission[$0] }.first
-            guard let row = stamped ?? named else { continue }
+            guard let row = stamped ?? named ?? joinedRows[m.id] else { continue }
             droppedUserIndices.insert(index)
             if let key = hydratedUserKeyByID.removeValue(forKey: row), let remaining = hydratedUserKeys[key],
                 remaining > 0
@@ -417,6 +435,7 @@ public final class TranscriptStore {
         promptSubmissions = promptSubmissions.filter { shown.contains($0.value) }
         unstartedEchoes.removeAll { !shown.contains($0) }
         peerPrompts = peerPrompts.filter { shown.contains($0.key) }
+        joinedPrompts.removeAll { !$0.echoes.contains(where: shown.contains) }
         reindexAfterMutation()
         recomputeWorkFolds()
         recomputeForkMarker()
@@ -620,6 +639,7 @@ public final class TranscriptStore {
             // The snapshot has the text as sent, refs included; bubbles show
             // the refs as chips.
             let sent = AttachmentMarkers.parse(text: user, rawContent: nil)
+            let sentText = sent.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let existing = items.lastIndex(where: { item in
                 guard case .user(let m) = item, m.sendState == .sent,
                     waitingRow(forEcho: m.id) == nil else { return false }
@@ -627,6 +647,8 @@ public final class TranscriptStore {
                     || m.text == sent.text
                         // A staged image is on the bubble but not in the text.
                         && (!sent.text.isEmpty || m.attachments.count == sent.attachments.count)
+                    // The last of several bubbles that ran as this prompt.
+                    || joinedPrompts.contains { $0.text == sentText && $0.echoes.contains(m.id) }
             }), matchesInflight(from: existing, corrections: corrections, assistant: assistant) {
                 turnStart = existing
                 markPromptStarted(items[existing].id)
@@ -976,7 +998,8 @@ public final class TranscriptStore {
                 setUserMessageState(id: id, .sent)
             }
             let moved = moveBelowPeerPrompts(ids)
-            if let rest { drawPeerPrompt(rest) }
+            let bubbles = ids + (rest.map { [drawPeerPrompt($0)] } ?? [])
+            if bubbles.count > 1 { joinedPrompts.append((bubbles, prompt.text)) }
             return .own(ids, alone: rest == nil, moved: moved)
         }
         let named =
@@ -1039,13 +1062,15 @@ public final class TranscriptStore {
         return .elsewhere
     }
 
-    private func drawPeerPrompt(_ prompt: StartedPrompt) {
+    @discardableResult
+    private func drawPeerPrompt(_ prompt: StartedPrompt) -> String {
         sealOpenBubble()
         let id = nextLiveID("user")
         items.append(.user(UserMessage(id: id, text: prompt.text, attachments: prompt.attachments, timestamp: clock())))
         peerPrompts[id] = prompt.submissionID
         if let submissionID = prompt.submissionID, promptSubmissions[submissionID] == nil { promptSubmissions[submissionID] = id }
         lastError = nil
+        return id
     }
 
     /// Echoes are drawn where they were sent. When another device's prompt ran
