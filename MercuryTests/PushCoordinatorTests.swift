@@ -473,6 +473,9 @@ struct PushCoordinatorTests {
         #expect(!h.coordinator.supportsSessionScope)
         await h.coordinator.setSessionScope(.owned, server: h.rest)
         #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server and restart its gateway to use this"))
+        // Still so after a sync: the plugin goes on sending every session.
+        await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.coordinator.profileStatus["default"] == .error("Update Mercury Push on the server and restart its gateway to use this"))
     }
 
     @Test func pairingWithTheAwayScopeEndsUpInIt() async throws {
@@ -506,9 +509,13 @@ struct PushCoordinatorTests {
         h.backend.failReads = true
         await h.coordinator.setSessionScope(.ownedOrAway, server: h.rest)
         await h.coordinator.enable(server: h.rest, profiles: ["default"])
-        #expect(h.coordinator.profileStatus["default"] != .paired)
+        guard case .error = h.coordinator.profileStatus["default"] else {
+            Issue.record("expected an error, got \(String(describing: h.coordinator.profileStatus["default"]))")
+            return
+        }
         h.backend.failReads = false
         await h.coordinator.sync(server: h.rest, profiles: ["default"])
+        #expect(h.coordinator.profileStatus["default"] == .paired)
         #expect(h.backend.scope(of: try h.pairedDevice("default")) == "owned_or_away")
     }
 

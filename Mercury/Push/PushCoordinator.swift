@@ -417,6 +417,8 @@ final class PushCoordinator {
     ) async throws {
         guard let current = device.sessionScope else {
             if gen == generation { scopeSupportedProfiles.remove(profile) }
+            // This plugin sends every session, whatever it was asked for.
+            if scope != .all { throw PushDevicesError.featureUnsupported }
             return
         }
         if gen == generation { scopeSupportedProfiles.insert(profile) }
