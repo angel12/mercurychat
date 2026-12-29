@@ -1127,16 +1127,26 @@ final class ChatController: Identifiable {
     func submit(_ text: String, attachments: [PendingAttachment] = []) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        if attachments.isEmpty, let command = SlashCommand(trimmed) {
-            await runSlash(command, replyTo: replyTarget)
+        if let command = SlashCommand(trimmed) {
+            // A gateway refuses /queue as a command, but queues any prompt
+            // behind the running turn: send the text as it is.
+            if !attachments.isEmpty, ["queue", "q"].contains(command.name) {
+                await submitPrompt(command.arg, attachments: attachments)
+                return
+            }
+            await runSlash(command, attachments: attachments, replyTo: replyTarget)
             return
         }
+        await submitPrompt(trimmed, attachments: attachments)
+    }
+
+    private func submitPrompt(_ text: String, attachments: [PendingAttachment]) async {
         let echoed = attachments.map(Self.echoAttachment(for:))
         let echoID = store.appendUserMessage(
-            trimmed, attachments: echoed, state: .sending, replyTo: replyTarget)
+            text, attachments: echoed, state: .sending, replyTo: replyTarget)
         replyTarget = nil
         if !attachments.isEmpty { pendingUploads[echoID] = attachments }
-        await dispatch(text: trimmed, echoID: echoID)
+        await dispatch(text: text, echoID: echoID)
     }
 
     /// Reply to a message: the composer quotes it until the next prompt or
@@ -1403,75 +1413,111 @@ final class ChatController: Identifiable {
     /// Run a composer slash command the way Desktop does (hermes v0.23):
     /// `slash.exec`, falling back to `command.dispatch`, and act on the
     /// directive it returns. A few commands are the client's job.
-    /// `replyTo` goes with the prompt a command sends; any other command
-    /// leaves it in the composer.
-    private func runSlash(_ command: SlashCommand, replyTo: ReplyTarget?, aliasDepth: Int = 0) async {
+    /// `attachments` and `replyTo` go with the prompt a command sends; any
+    /// other command leaves them in the composer.
+    private func runSlash(
+        _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, aliasDepth: Int = 0
+    ) async {
+        if !attachments.isEmpty, Self.commandsRunWithoutFiles.contains(command.name) {
+            composerPrefill = "/\(command.commandText)"
+            self.attachments.putBack(attachments)
+            store.appendNotice("/\(command.name) can't take attachments here, so it wasn't run.")
+            return
+        }
+        guard await runSlashCommand(command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth),
+            !attachments.isEmpty
+        else { return }
+        self.attachments.putBack(attachments)
+        store.appendNotice("/\(command.name) didn't use your attachments. They're still in the composer.")
+    }
+
+    /// Commands that act on their text at once, without a prompt the files
+    /// could go with, or that leave this chat and its composer.
+    private static let commandsRunWithoutFiles: Set<String> = [
+        "btw", "bg", "background", "steer", "s", "review", "refine", "loop", "proactive", "new", "reset",
+    ]
+
+    /// True when the command sent nothing its attachments could go with.
+    private func runSlashCommand(
+        _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, aliasDepth: Int
+    ) async -> Bool {
         // Apply the same policy to typed commands and expanded aliases.
         if isCanonicalBotChat, BotChatPolicy.isCompactCommand(command) {
             await runCanonicalCompact()
-            return
+            return true
         }
         switch command.name {
         case "new", "reset":
             // Over this socket the slash worker can't start a session (it
             // times out with 5030); Desktop opens a new chat itself too.
             onNewChatRequested?()
-            return
+            return true
         case "model" where command.arg.isEmpty, "reasoning" where command.arg.isEmpty:
             settingsRequested = true
-            return
+            return true
         case "btw":
             await askSideQuestion(command.arg)
-            return
+            return true
         default:
             break
         }
         guard let runtimeID else {
             errorMessage = "The session isn't open yet — try again in a moment."
-            return
+            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
+            return true
         }
         do {
             let outcome = try await connection.runSlash(sessionID: runtimeID, command: command)
-            await apply(outcome, of: command, replyTo: replyTo, aliasDepth: aliasDepth)
+            return await apply(
+                outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
+            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
             store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
+            return true
         }
     }
 
     private func apply(
-        _ outcome: SlashOutcome, of command: SlashCommand, replyTo: ReplyTarget?, aliasDepth: Int
-    ) async {
+        _ outcome: SlashOutcome, of command: SlashCommand, attachments: [PendingAttachment],
+        replyTo: ReplyTarget?, aliasDepth: Int
+    ) async -> Bool {
         switch outcome {
         case .output(let text):
             let body = text.trimmingCharacters(in: .newlines)
             store.appendNotice(
                 "/\(command.commandText)\n\(body.isEmpty ? "(no output)" : body)", level: .output)
+            return true
         case .alias(let target):
             // An alias chain that loops back on itself would never end.
             guard aliasDepth < 3,
                 let next = SlashCommand("/\(target)" + (command.arg.isEmpty ? "" : " \(command.arg)"))
             else {
                 store.appendNotice("/\(command.name): alias loop", level: .error)
-                return
+                return true
             }
-            await runSlash(next, replyTo: replyTo, aliasDepth: aliasDepth + 1)
+            // It puts back what it doesn't send itself.
+            await runSlash(next, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth + 1)
+            return false
         case .prefill(let message, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
             composerPrefill = message
+            return true
         case .send(let message, let display, let notice):
             if let notice, !notice.isEmpty { store.appendNotice(notice) }
             guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 store.appendNotice("/\(command.name): nothing to send", level: .error)
-                return
+                return true
             }
             // A skill's message is the expanded skill body, written for the
             // model: the bubble shows the invocation instead.
             let shown = display ?? message
             let echoID = store.appendUserMessage(
-                shown, attachments: [], state: .sending, replyTo: replyTo)
+                shown, attachments: attachments.map(Self.echoAttachment(for:)), state: .sending, replyTo: replyTo)
+            if !attachments.isEmpty { pendingUploads[echoID] = attachments }
             if replyTarget == replyTo { replyTarget = nil }
             if shown != message { promptTextForEcho[echoID] = message }
             await dispatch(text: message, echoID: echoID)
+            return false
         }
     }
 

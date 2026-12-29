@@ -93,6 +93,12 @@ final class ComposerAttachments {
         error = nil
     }
 
+    /// Attachments a command didn't send go back in front of anything added
+    /// since, even past the cap: dropping one would lose the user's file.
+    func putBack(_ unsent: [PendingAttachment]) {
+        items = unsent + items
+    }
+
     /// Start of one user-initiated batch (a drop, one file-importer result,
     /// one picker selection, one paste). The error line is batch-scoped: it
     /// is cleared HERE and never by an individual success, so a failure
