@@ -72,6 +72,9 @@ final class ChatController: Identifiable {
     /// The stored session a resume was asked for — set before the RPC goes
     /// out, so a chat still opening a session already claims it (#112).
     private var requestedStoredID: String?
+    /// A Bot Chat's own id in the registry, which stays when compaction gives
+    /// the chat a new stored id.
+    private var registryStoredID: String?
 
     /// What identifies the server session this chat holds or is opening.
     /// Two windows on one stored session share one runtime: the backend's
@@ -96,7 +99,7 @@ final class ChatController: Identifiable {
     @ObservationIgnored var isHeldElsewhere: ((Set<SessionClaim>) -> Bool)?
     /// Set by AppModel: takes what an earlier chat on this session failed to
     /// send before it closed.
-    @ObservationIgnored var claimUnsent: ((Set<SessionClaim>) -> [UnsentWork])?
+    @ObservationIgnored var claimUnsent: ((ChatController) -> [UnsentWork])?
     /// Set by AppModel (#112): this chat settled server request `requestID`
     /// on runtime `runtimeID`. The backend emits nothing when a request is
     /// answered (only `request.cancel` on timeout/cancel), so the other
@@ -275,7 +278,6 @@ final class ChatController: Identifiable {
     /// suspended mid-RPC from publishing its results.
     func invalidate() {
         isInvalidated = true
-        draftFileIDs = Set(attachments.items.map(\.id))
         beginGeneration += 1
         processMonitor.detach()
         releaseOpenWaiters()
@@ -287,29 +289,49 @@ final class ChatController: Identifiable {
     /// session.
     struct UnsentWork {
         struct Message {
-            var echo: UserMessage
+            var text: String
+            var attachments: [PendingAttachment]
+            var replyTo: ReplyTarget?
+            /// The expanded prompt a command's bubble stands for.
             var prompt: String?
             var submissionID: String?
-            var attachments: [PendingAttachment]
+            /// The text is a slash command that wasn't run.
+            var isCommand = false
         }
-        /// Stored ids only: a runtime id doesn't outlive the close.
-        var claims: Set<SessionClaim>
+        var profile: String?
+        var storedIDs: Set<String>
         var messages: [Message]
-        /// A command that wasn't run, and files it or another didn't use.
-        var command: String?
-        var files: [PendingAttachment]
+        /// Files a command ran without.
+        var unusedFiles: [PendingAttachment]
     }
 
-    /// Submits and retries that haven't finished, commands included.
+    /// Sends, retries and commands that haven't finished.
     private var submissionsInFlight = 0
     private var submissionWaiters: [CheckedContinuation<Void, Never>] = []
-    /// The tray when the chat closed: an unsent draft's files, which go with
-    /// the draft.
-    private var draftFileIDs: Set<String> = []
+    /// Commands that failed once the chat was closed, with no composer to go
+    /// back to, and files others left unused.
+    private var unsentCommands: [UnsentWork.Message] = []
+    private var unusedFiles: [PendingAttachment] = []
+    /// Failed bubbles that stand for a command an earlier chat didn't run.
+    private var failedCommands: Set<String> = []
 
-    private func trackingSubmission(_ operation: () async -> Void) async {
+    /// Run a send the user just asked for. It counts at once, not when the
+    /// task gets its turn, so a chat closed in between still waits for it.
+    func startSubmission(_ work: @escaping @MainActor () async -> Void) {
         submissionsInFlight += 1
-        await operation()
+        Task {
+            await work()
+            submissionEnded()
+        }
+    }
+
+    private func trackingSubmission(_ work: () async -> Void) async {
+        submissionsInFlight += 1
+        await work()
+        submissionEnded()
+    }
+
+    private func submissionEnded() {
         submissionsInFlight -= 1
         guard submissionsInFlight == 0 else { return }
         let waiters = submissionWaiters
@@ -324,47 +346,65 @@ final class ChatController: Identifiable {
         await withCheckedContinuation { submissionWaiters.append($0) }
     }
 
+    /// The ids this chat's session is stored under.
+    var storedIDs: Set<String> { Set([storedID, requestedStoredID, registryStoredID].compactMap { $0 }) }
+
     /// What this closed chat failed to send. Nil when everything went out, or
     /// the session never got a stored id to find it by.
     func unsentWork() -> UnsentWork? {
-        let messages = store.items.compactMap { item -> UnsentWork.Message? in
+        let failed = store.items.compactMap { item -> UnsentWork.Message? in
             guard case .user(let echo) = item, echo.sendState == .failed else { return nil }
             return UnsentWork.Message(
-                echo: echo, prompt: promptTextForEcho[echo.id], submissionID: submissionIDs[echo.id],
-                attachments: pendingUploads[echo.id] ?? [])
+                text: echo.text, attachments: pendingUploads[echo.id] ?? [], replyTo: echo.replyTo,
+                prompt: promptTextForEcho[echo.id], submissionID: submissionIDs[echo.id],
+                isCommand: failedCommands.contains(echo.id))
         }
-        let files = attachments.items.filter { !draftFileIDs.contains($0.id) }
-        let claims = sessionClaims.filter { if case .stored = $0 { true } else { false } }
-        guard !claims.isEmpty, !messages.isEmpty || composerPrefill != nil || !files.isEmpty else { return nil }
-        return UnsentWork(claims: claims, messages: messages, command: composerPrefill, files: files)
+        let messages = failed + unsentCommands
+        guard !storedIDs.isEmpty, !messages.isEmpty || !unusedFiles.isEmpty else { return nil }
+        return UnsentWork(
+            profile: branchProfile, storedIDs: storedIDs, messages: messages, unusedFiles: unusedFiles)
     }
 
-    /// Open, with its history loaded: ready to show unsent work.
-    var canRestoreUnsent: Bool { runtimeID != nil && !isLoading && !isInvalidated }
+    /// Open, with its first history page loaded: ready to show unsent work.
+    var canRestoreUnsent: Bool { runtimeID != nil && openingGeneration == nil && !isInvalidated }
 
-    /// Show what an earlier chat on this session failed to send: messages as
-    /// failed ones to retry, a command and its files in the composer.
+    /// Show what an earlier chat on this session failed to send, as failed
+    /// messages to retry or delete.
     func restore(_ unsent: UnsentWork) {
         for message in unsent.messages {
             // Only its reply was lost.
             if let id = message.submissionID, store.hasStored(submissionID: id) { continue }
-            let echo = message.echo
             let echoID = store.appendUserMessage(
-                echo.text, attachments: echo.attachments, state: .failed, replyTo: echo.replyTo)
+                message.text, attachments: message.attachments.map(Self.echoAttachment(for:)), state: .failed,
+                replyTo: message.replyTo)
             if !message.attachments.isEmpty { pendingUploads[echoID] = message.attachments }
+            if message.isCommand { failedCommands.insert(echoID) }
             if let prompt = message.prompt { promptTextForEcho[echoID] = prompt }
             if let id = message.submissionID {
                 submissionIDs[echoID] = id
                 store.bindEcho(echoID, submissionID: id)
             }
         }
-        if !unsent.files.isEmpty { attachments.putBack(unsent.files) }
-        if let command = unsent.command {
-            composerPrefill = command
-            store.appendNotice("This wasn't sent when you left the chat, so it's back in the composer:\n\(command)")
-        } else if !unsent.files.isEmpty {
+        if !unsent.unusedFiles.isEmpty {
+            attachments.putBack(unsent.unusedFiles)
             store.appendNotice("A command didn't use your attachments. They're back in the composer.")
         }
+    }
+
+    /// A command that wasn't run: its text goes back to the composer, or is
+    /// kept for the next chat when this one is closed. True when its files
+    /// still have to go back.
+    private func commandFailed(
+        _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?
+    ) -> Bool {
+        if isInvalidated {
+            unsentCommands.append(
+                UnsentWork.Message(
+                    text: "/\(command.commandText)", attachments: attachments, replyTo: replyTo, isCommand: true))
+            return false
+        }
+        if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
+        return true
     }
 
     /// Delete a message that failed to send.
@@ -373,6 +413,7 @@ final class ChatController: Identifiable {
         pendingUploads[messageID] = nil
         promptTextForEcho[messageID] = nil
         submissionIDs[messageID] = nil
+        failedCommands.remove(messageID)
     }
 
     /// Wake every send parked behind the open; each re-checks `runtimeID`.
@@ -418,7 +459,7 @@ final class ChatController: Identifiable {
                 isLoading = false
                 openingGeneration = nil
                 releaseOpenWaiters()
-                if canRestoreUnsent { claimUnsent?(sessionClaims).forEach(restore) }
+                if canRestoreUnsent { claimUnsent?(self).forEach(restore) }
             }
         }
         // Learn the epoch this session's seqs are stamped under (#93). The
@@ -469,6 +510,7 @@ final class ChatController: Identifiable {
                 }
                 guard generation == beginGeneration else { return }
                 requestedStoredID = existing.resolvedID ?? existing.storedID
+                registryStoredID = existing.storedID
                 try await performResume(
                     SessionSummary(
                         json: .object([
@@ -1305,6 +1347,12 @@ final class ChatController: Identifiable {
         guard case .user(let message)? = store.items.first(where: { $0.id == messageID }),
             message.sendState == .failed
         else { return }
+        if failedCommands.contains(messageID), let command = SlashCommand(message.text) {
+            let files = pendingUploads[messageID] ?? []
+            discardFailed(messageID: messageID)
+            await trackingSubmission { await runSlash(command, attachments: files, replyTo: message.replyTo) }
+            return
+        }
         store.setUserMessageState(id: messageID, .sending)
         store.clearSuggestion()
         await trackingSubmission {
@@ -1541,19 +1589,24 @@ final class ChatController: Identifiable {
     ) async {
         do {
             if !attachments.isEmpty, try await refusesFiles(command) {
-                giveBack(command, attachments: attachments)
+                giveBack(command, attachments: attachments, replyTo: replyTo)
                 return
             }
         } catch {
             // Not known to take them, so not run: it might drop them.
-            composerPrefill = "/\(command.commandText)"
-            self.attachments.putBack(attachments)
+            if commandFailed(command, attachments: attachments, replyTo: replyTo) {
+                self.attachments.putBack(attachments)
+            }
             store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
             return
         }
         guard await runSlashCommand(command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth),
             !attachments.isEmpty
         else { return }
+        guard !isInvalidated else {
+            unusedFiles += attachments
+            return
+        }
         self.attachments.putBack(attachments)
         store.appendNotice("/\(command.name) didn't use your attachments. They're still in the composer.")
     }
@@ -1568,9 +1621,10 @@ final class ChatController: Identifiable {
     private static let commandsRunWithFiles: Set<String> = ["btw", "review", "refine"]
 
     /// The command wasn't run: its text and files go back to the composer.
-    private func giveBack(_ command: SlashCommand, attachments: [PendingAttachment]) {
-        composerPrefill = "/\(command.commandText)"
-        self.attachments.putBack(attachments)
+    private func giveBack(_ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?) {
+        if commandFailed(command, attachments: attachments, replyTo: replyTo) {
+            self.attachments.putBack(attachments)
+        }
         store.appendNotice("/\(command.name) can't take attachments here, so it wasn't run.")
     }
 
@@ -1583,7 +1637,7 @@ final class ChatController: Identifiable {
     /// Run a command that takes files itself. False when its files still have
     /// to go back; nil when it takes none and hasn't run yet.
     private func runWithFiles(
-        _ command: SlashCommand, attachments: [PendingAttachment], runtimeID: String
+        _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?, runtimeID: String
     ) async throws -> Bool? {
         if !Self.commandsRunWithFiles.contains(command.name) {
             // A command the user defined may be another name for one of them.
@@ -1609,7 +1663,7 @@ final class ChatController: Identifiable {
             guard let resolved = error.commandRefusingAttachments,
                 Self.commandsRunWithFiles.contains(resolved) || Self.commandsRunWithoutFiles.contains(resolved)
             else { return nil }
-            giveBack(command, attachments: attachments)
+            giveBack(command, attachments: attachments, replyTo: replyTo)
             return true
         }
     }
@@ -1638,18 +1692,18 @@ final class ChatController: Identifiable {
             settingsRequested = true
             return true
         case "btw":
-            return await askSideQuestion(command.arg, attachments: attachments)
+            return await askSideQuestion(command, attachments: attachments, replyTo: replyTo)
         default:
             break
         }
         guard let runtimeID else {
             errorMessage = "The session isn't open yet — try again in a moment."
-            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
-            return true
+            return commandFailed(command, attachments: attachments, replyTo: replyTo)
         }
         do {
             if !attachments.isEmpty,
-                let settled = try await runWithFiles(command, attachments: attachments, runtimeID: runtimeID)
+                let settled = try await runWithFiles(
+                    command, attachments: attachments, replyTo: replyTo, runtimeID: runtimeID)
             {
                 return !settled
             }
@@ -1657,9 +1711,8 @@ final class ChatController: Identifiable {
             return await apply(
                 outcome, of: command, attachments: attachments, replyTo: replyTo, aliasDepth: aliasDepth)
         } catch {
-            if !attachments.isEmpty { composerPrefill = "/\(command.commandText)" }
             store.appendNotice("/\(command.name) failed: \(Self.describe(error))", level: .error)
-            return true
+            return commandFailed(command, attachments: attachments, replyTo: replyTo)
         }
     }
 
@@ -1708,15 +1761,17 @@ final class ChatController: Identifiable {
     /// `/btw` — answered on the side from a snapshot of the conversation;
     /// the running turn keeps going. The answer lands as a note. True when it
     /// wasn't asked, so its attachments go back.
-    private func askSideQuestion(_ question: String, attachments: [PendingAttachment]) async -> Bool {
+    private func askSideQuestion(
+        _ command: SlashCommand, attachments: [PendingAttachment], replyTo: ReplyTarget?
+    ) async -> Bool {
+        let question = command.arg
         guard !question.isEmpty else {
             store.appendNotice("Usage: /btw <question> — asks on the side without stopping the agent.")
             return true
         }
         guard let runtimeID else {
             errorMessage = "The session isn't open yet — try again in a moment."
-            if !attachments.isEmpty { composerPrefill = "/btw \(question)" }
-            return true
+            return commandFailed(command, attachments: attachments, replyTo: replyTo)
         }
         do {
             _ = try await withStaged(attachments, text: question, runtimeID: runtimeID) {
@@ -1727,9 +1782,8 @@ final class ChatController: Identifiable {
             store.appendNotice("Asking on the side: \(question)" + (names.isEmpty ? "" : " (\(names))"))
             return false
         } catch {
-            if !attachments.isEmpty { composerPrefill = "/btw \(question)" }
             store.appendNotice("/btw failed: \(Self.describe(error))", level: .error)
-            return true
+            return commandFailed(command, attachments: attachments, replyTo: replyTo)
         }
     }
 

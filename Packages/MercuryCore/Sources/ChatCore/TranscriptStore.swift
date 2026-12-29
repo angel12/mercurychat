@@ -878,11 +878,23 @@ public final class TranscriptStore {
 
     /// Remove a prompt that failed to send, at the user's request.
     public func discardFailedMessage(id: String) {
-        items.removeAll {
-            guard case .user(let message) = $0 else { return false }
-            return message.id == id && message.sendState == .failed
-        }
-        unstartedEchoes.removeAll { $0 == id }
+        guard case .user(let message)? = items.first(where: { $0.id == id }), message.sendState == .failed
+        else { return }
+        removeEcho(id)
+    }
+
+    /// Remove an echo and what binds it, so its prompt is drawn anew if the
+    /// server runs it after all.
+    private func removeEcho(_ echoID: String) {
+        echoAdmissions[echoID] = nil
+        promptSubmissions = promptSubmissions.filter { $0.value != echoID }
+        markPromptStarted(echoID)
+        turnBoundaries.deferred.remove(echoID)
+        items.removeAll { $0.id == echoID }
+        reindexAfterMutation()
+        recomputeWorkFolds()
+        // The marker may have been anchored after this echo.
+        recomputeForkMarker()
     }
 
     /// Whether the loaded history holds the prompt sent under `submissionID`.
@@ -1239,15 +1251,7 @@ public final class TranscriptStore {
             pendingEdits[admission]?.cancelled = true
             return
         }
-        echoAdmissions[echoID] = nil
-        promptSubmissions = promptSubmissions.filter { $0.value != echoID }
-        markPromptStarted(echoID)
-        turnBoundaries.deferred.remove(echoID)
-        items.removeAll { $0.id == echoID }
-        reindexAfterMutation()
-        recomputeWorkFolds()
-        // The marker may have been anchored after this echo.
-        recomputeForkMarker()
+        removeEcho(echoID)
     }
 
     /// Visible one-liner in the transcript (blocking-prompt expiry and other

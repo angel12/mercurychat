@@ -1913,19 +1913,9 @@ struct TranscriptToolDetailTests {
     }
 }
 
-/// A chat reopened after a failed send shows it again only if history lacks it.
 @MainActor
 @Suite("Failed messages")
 struct FailedMessageTests {
-    @Test func historyNamesTheSubmissionsItHolds() throws {
-        let store = TranscriptStore()
-        let row = try #require(
-            TranscriptMessage(json: ["id": 1, "role": "user", "content": "hi", "display_metadata": ["submission_id": "s1"]]))
-        store.hydrate([row])
-        #expect(store.hasStored(submissionID: "s1"))
-        #expect(!store.hasStored(submissionID: "s2"))
-    }
-
     @Test func onlyAFailedMessageCanBeDiscarded() {
         let store = TranscriptStore()
         let sent = store.appendUserMessage("sent")
@@ -1933,5 +1923,19 @@ struct FailedMessageTests {
         store.discardFailedMessage(id: sent)
         store.discardFailedMessage(id: failed)
         #expect(store.items.map(\.id) == [sent])
+    }
+
+    /// Its confirmation was lost, but the server runs it after all.
+    @Test func aDiscardedMessageIsDrawnIfItsTurnStarts() {
+        let store = TranscriptStore()
+        let failed = store.appendUserMessage("hi", state: .failed)
+        store.bindEcho(failed, submissionID: "s1")
+        store.discardFailedMessage(id: failed)
+        store.apply(
+            GatewayEvent(
+                type: "message.start", sessionID: "s",
+                payload: ["turn_id": "t1", "user_text": "hi", "user_submission_id": "s1"]))
+        let users = store.items.compactMap { if case .user(let message) = $0 { message.text } else { nil } }
+        #expect(users == ["hi"])
     }
 }

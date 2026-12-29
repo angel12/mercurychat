@@ -469,7 +469,7 @@ private struct ChatContentView: View {
     private func itemView(_ item: TranscriptItem) -> some View {
         TranscriptItemView(
             item: item,
-            onRetryUser: { id in Task { await controller.retrySend(messageID: id) } },
+            onRetryUser: { id in controller.startSubmission { await controller.retrySend(messageID: id) } },
             onDiscardUser: { controller.discardFailed(messageID: $0) },
             branch: branchState(for: item))
     }
@@ -1194,7 +1194,7 @@ private struct ComposerView: View {
         let outgoing = attachments.items
         text = ""
         attachments.clear()
-        Task {
+        controller.startSubmission {
             // The keyboard can commit pending marked/autocorrect text OVER a
             // synchronous clear, resurrecting the sent message in the field
             // (#4). Re-clear once that commit has settled — but only when

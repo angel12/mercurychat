@@ -344,27 +344,96 @@ struct MultiWindowChatTests {
         #expect(users(try await resumedChat(model, "stored-a")).isEmpty)
     }
 
-    @Test func aCommandThatFailsAfterItsChatClosedGoesBackInTheComposer() async throws {
+    @Test func commandsThatFailAfterTheirChatClosedCanBeRetried() async throws {
         let script = Script()
-        let (model, _, cleanup) = try await connectedModel(script)
+        let (model, server, cleanup) = try await connectedModel(script)
         defer { cleanup() }
         let gate = TestReplyGate()
         script.set("slash.exec", .held(.error(code: 5000, message: "no"), gate))
         script.set("command.dispatch", .error(code: 5000, message: "no"))
         let chat = try await resumedChat(model, "stored-a")
-        let draft = PendingAttachment(id: "d", filename: "d.txt", data: Data([1]), kind: .file)
-        chat.attachments.items = [draft]
-        let sent = Task { await chat.submit("/plan this", attachments: [Self.note]) }
-        try #require(await gate.reached.wait())
+        chat.attachments.items = [PendingAttachment(id: "d", filename: "d.txt", data: Data([1]), kind: .file)]
+        // Counted from the tap, before its task runs.
+        chat.startSubmission { await chat.submit("/plan this", attachments: [Self.note]) }
+        chat.startSubmission { await chat.submit("/goal that") }
         let closed = model.closeChat(chat)
+        try #require(await gate.reached.wait())
+        script.set("slash.exec", .error(code: 5000, message: "no"))
         gate.open()
-        await sent.value
+        gate.open()
         await closed?.value
 
-        // Only what was sent comes back, not the files of an unsent draft.
+        // Not the files of a draft that was never sent.
         let next = try await resumedChat(model, "stored-a")
-        #expect(next.composerPrefill == "/plan this")
-        #expect(next.attachments.items.map(\.id) == ["n"])
+        #expect(Set(users(next).map(\.text)) == ["/plan this", "/goal that"])
+        #expect(users(next).allSatisfy { $0.sendState == .failed })
+        #expect(next.attachments.items.isEmpty && next.composerPrefill == nil)
+
+        script.set("slash.exec", .result(["type": "send", "message": "make a plan"]))
+        script.set(
+            "file.attach",
+            .result(["attached": true, "name": "n.txt", "path": "/s/n.txt", "ref_text": "@file:/s/n.txt"]))
+        await next.retrySend(messageID: try #require(users(next).first { $0.text == "/plan this" }).id)
+        #expect(server.rpcRequests.last { $0.method == "slash.exec" }?.params["command"] == "plan this")
+        #expect(
+            server.rpcRequests.last { $0.method == "prompt.submit" }?.params["text"]
+                == "make a plan\n@file:/s/n.txt")
+        #expect(users(next).filter { $0.sendState == .failed }.map(\.text) == ["/goal that"])
+    }
+
+    /// An imported profile keeps its source's stored ids.
+    @Test func anotherProfilesChatDoesNotGetTheMessage() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        script.set("prompt.submit", .error(code: 5000, message: "no"))
+        let (gate, _, closed) = try await closedWhileUploading("read this", model, script)
+        gate.open()
+        await closed.value
+        let copy = try #require(model.openChat(profile: "copy"))
+        await copy.begin(.resume(try session("stored-a").scoped(to: "copy")))
+        #expect(users(copy).isEmpty)
+        #expect(users(try await resumedChat(model, "stored-a")).map(\.text) == ["read this"])
+    }
+
+    @Test func nothingIsKeptForADeletedSession() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        script.set("prompt.submit", .error(code: 5000, message: "no"))
+        let (gate, _, closed) = try await closedWhileUploading("read this", model, script)
+        await model.deleteSession(try session("stored-a"))
+        gate.open()
+        await closed.value
+        #expect(!model.hasWorkAtRisk)
+    }
+
+    @Test func disconnectLetsGoOfAChatStillSending() async throws {
+        let script = Script()
+        let (model, _, cleanup) = try await connectedModel(script)
+        defer { cleanup() }
+        let (gate, _, closed) = try await closedWhileUploading("read this", model, script)
+        defer { gate.open() }
+        #expect(model.hasWorkAtRisk)
+        model.disconnect()
+        #expect(!model.hasWorkAtRisk)
+        await closed.value
+        #expect(!model.hasWorkAtRisk)
+    }
+
+    @Test func aMessageHistoryAlreadyHoldsIsNotRestored() async throws {
+        let (model, _, cleanup) = try await connectedModel(Script())
+        defer { cleanup() }
+        let chat = try await resumedChat(model, "stored-a")
+        let row = try #require(
+            TranscriptMessage(json: ["id": 1, "role": "user", "content": "hi", "display_metadata": ["submission_id": "s1"]]))
+        chat.store.hydrate([row])
+        func message(_ id: String) -> ChatController.UnsentWork.Message {
+            .init(text: "hi", attachments: [], submissionID: id)
+        }
+        chat.restore(
+            .init(profile: nil, storedIDs: ["stored-a"], messages: [message("s1"), message("s2")], unusedFiles: []))
+        #expect(users(chat).map(\.sendState) == [.sent, .failed])
     }
 
     /// #111's relinquish of an abandoned create is guarded the same way: a
