@@ -26,6 +26,9 @@ struct RootView: View {
         .onChange(of: scenePhase == .active && model.isConnected, initial: true) { _, ready in
             if ready { model.offerShare(in: navigation) }
         }
+        .onChange(of: model.shareArrivals) {
+            if scenePhase == .active { model.offerShare(in: navigation) }
+        }
         .onChange(of: scenePhase) { _, phase in
             // Another window may be the next one on screen.
             if phase == .background { navigation.shareOffer = nil }
@@ -33,7 +36,8 @@ struct RootView: View {
         .sheet(
             item: Binding(
                 get: { model.isConnected ? navigation.shareOffer : nil },
-                set: { if $0 == nil { model.deferShares(in: navigation) } })
+                // Losing the connection also closes it, and isn't Not Now.
+                set: { if $0 == nil, model.isConnected { model.deferShares(in: navigation) } })
         ) { share in
             ShareTargetSheet(share: share)
                 .environment(model)

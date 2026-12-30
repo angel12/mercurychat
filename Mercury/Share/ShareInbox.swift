@@ -1,4 +1,5 @@
 import Foundation
+import notify
 
 /// What other apps shared with Mercury, waiting for the user to choose a chat.
 /// The share extension writes it and the app reads it, in the folder the two
@@ -17,6 +18,7 @@ struct ShareInbox: Sendable {
     /// Also the composer's limits.
     static let maxFiles = 5
     static let maxFileBytes = 60 * 1024 * 1024
+    static let maxPDFBytes = 50 * 1024 * 1024
 
     static let appGroup = "group.com.spencermcguire.mercurychat"
     private static let recordName = "share.json"
@@ -75,6 +77,7 @@ struct ShareInbox: Sendable {
         let share = Share(id: unfinished.id, date: now, text: text, files: unfinished.files)
         try JSONEncoder().encode(share).write(to: unfinished.folder.appending(path: Self.recordName))
         try FileManager.default.moveItem(at: unfinished.folder, to: folder(share.id))
+        notify_post(Self.arrival)
         return share
     }
 
@@ -83,6 +86,15 @@ struct ShareInbox: Sendable {
     }
 
     // MARK: Reading (the app)
+
+    private static let arrival = "com.spencermcguire.mercurychat.shared"
+
+    /// Call `handler` whenever a share is finished, for as long as the app
+    /// runs: on an iPad, Mercury may be on screen beside the other app.
+    static func onArrival(_ handler: @escaping @MainActor @Sendable () -> Void) {
+        var token: Int32 = 0
+        notify_register_dispatch(arrival, &token, .main) { _ in MainActor.assumeIsolated { handler() } }
+    }
 
     /// Every finished share, oldest first.
     func pending() -> [Share] {
@@ -99,8 +111,8 @@ struct ShareInbox: Sendable {
         share.files.map { folder(share.id).appending(path: $0) }
     }
 
-    func remove(_ share: Share) {
-        try? FileManager.default.removeItem(at: folder(share.id))
+    func remove(_ id: UUID) {
+        try? FileManager.default.removeItem(at: folder(id))
     }
 
     /// Delete what an interrupted share left behind. One less than an hour old

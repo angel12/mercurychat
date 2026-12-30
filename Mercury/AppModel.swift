@@ -407,7 +407,7 @@ final class AppModel {
     private let draftStore: DraftStore?
     /// The server whose saved drafts `drafts` started from. Nil until they've
     /// loaded, so nothing saves over them before.
-    @ObservationIgnored private var draftServer: String?
+    @ObservationIgnored private(set) var draftServer: String?
     /// The last save failed, so a draft may exist only here.
     private var draftSaveFailed = false
     /// How long a draft's changes gather before they're saved.
@@ -465,16 +465,16 @@ final class AppModel {
         }
     }
 
-    /// `completion` gets true once every draft is on disk, or when drafts
-    /// aren't saved at all.
-    func saveDrafts(completion: (@MainActor (Bool) -> Void)? = nil) {
-        guard let draftStore, let draftServer else {
-            completion?(draftStore == nil)
-            return
-        }
+    func saveDrafts() {
+        guard let draftStore, let draftServer else { return }
+        let placed = placedShares.filter { $0.value == draftServer }.keys
         draftStore.save(draftsToSave, server: draftServer) { [weak self] saved in
-            completion?(saved)
-            guard let self, self.draftServer == draftServer else { return }
+            guard let self else { return }
+            // The inbox has the only other copy of what these drafts got. If
+            // they were lost with their server, it's offered again.
+            if saved { placed.forEach { self.shareInbox?.remove($0) } }
+            if saved || self.draftServer != draftServer { placed.forEach { self.placedShares[$0] = nil } }
+            guard self.draftServer == draftServer else { return }
             if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }
         }
     }
@@ -497,8 +497,12 @@ final class AppModel {
     // MARK: Shared from other apps (AppModel+Share)
 
     @ObservationIgnored let shareInbox: ShareInbox?
-    /// Already in a composer, though perhaps not yet out of the inbox.
-    @ObservationIgnored var placedShares: Set<UUID> = []
+    /// Their files are being prepared for a composer.
+    @ObservationIgnored var arrivingShares: Set<UUID> = []
+    /// In a composer but not in a saved draft yet, with the chat's server.
+    @ObservationIgnored var placedShares: [UUID: String] = [:]
+    /// Goes up when another app shares something while this one runs.
+    var shareArrivals = 0
     /// "Not Now", until the app is next opened.
     @ObservationIgnored var sharesDeferred = false
 

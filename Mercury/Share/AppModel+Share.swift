@@ -17,11 +17,17 @@ extension AppModel {
             window.route == window.incomingShare?.route ? window.incomingShare?.share.id : nil
         }
         guard let offer = shareInbox.pending().first(where: {
-            !placedShares.contains($0.id) && !onItsWay.contains($0.id)
+            placedShares[$0.id] == nil && !arrivingShares.contains($0.id) && !onItsWay.contains($0.id)
         }) else { return }
         // The chat it was meant for was left before it opened.
         for window in liveWindows where window.incomingShare?.share.id == offer.id { window.incomingShare = nil }
         navigation.shareOffer = offer
+    }
+
+    /// Another app just shared something; the window on screen asks about it.
+    func shareArrived() {
+        sharesDeferred = false
+        shareArrivals += 1
     }
 
     /// Not now: ask again the next time the app is opened.
@@ -34,7 +40,7 @@ extension AppModel {
     func discardShare(in navigation: WindowNavigation) {
         guard let share = navigation.shareOffer else { return }
         navigation.shareOffer = nil
-        shareInbox?.remove(share)
+        shareInbox?.remove(share.id)
         offerShare(in: navigation)
     }
 
@@ -53,36 +59,48 @@ extension AppModel {
         navigation.incomingShare = nil
         guard incoming.route == navigation.route else { return }
         let share = incoming.share
-        placedShares.insert(share.id)
-        guard await chat.takeShare(share, files: shareInbox.urls(of: share)) else {
-            placedShares.remove(share.id)
-            sharesDeferred = true
+        arrivingShares.insert(share.id)
+        let taken = await chat.takeShare(share, files: shareInbox.urls(of: share))
+        arrivingShares.remove(share.id)
+        guard taken else {
+            // Its composer says why. One closed meanwhile can't: ask again.
+            if chat.isInvalidated { offerShare(in: navigation) } else { sharesDeferred = true }
             return
         }
-        // The inbox has the only copy until the draft is saved.
-        saveDrafts { saved in
-            if saved { shareInbox.remove(share) }
-        }
+        // Still connected, or the chat would have been closed.
+        placedShares[share.id] = draftServer ?? ""
+        saveDrafts()
         offerShare(in: navigation)
     }
 }
 
 extension ChatController {
-    /// False, with the reason shown, when its files don't fit: none are taken.
+    /// All of it at once, when its files are ready. False, with nothing taken
+    /// and the reason shown, when they don't fit or none could be read, and
+    /// when the chat was closed meanwhile: its draft is already on its way.
     func takeShare(_ share: ShareInbox.Share, files: [URL]) async -> Bool {
-        let attachments = attachments
         attachments.beginBatch()
         guard files.count <= attachments.availableSlots else {
             attachments.error =
                 "Up to \(ComposerAttachments.maxAttachments) attachments per message. What you shared is waiting: send or remove some, then open Mercury Chat again."
             return false
         }
+        // Holds Send until they're in.
+        attachments.reserveSlots(files.count)
+        defer { for _ in files { attachments.endPreparation() } }
+        let ready = ComposerAttachments()
+        ready.reserveSlots(files.count)
+        for file in files { await ready.addReserved(contentsOf: file) }
+        guard !isInvalidated else { return false }
+        guard !ready.items.isEmpty || !share.text.isEmpty else {
+            attachments.error = ready.error
+            return false
+        }
+        attachments.take(from: ready)
         if !share.text.isEmpty {
             let typed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
             composerText = typed.isEmpty ? share.text : composerText + "\n" + share.text
         }
-        attachments.reserveSlots(files.count)
-        for file in files { await attachments.addReserved(contentsOf: file) }
         return true
     }
 }

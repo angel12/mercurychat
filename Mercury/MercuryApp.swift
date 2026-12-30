@@ -28,6 +28,9 @@ struct MercuryApp: App {
             let model = AppModel(draftStore: .live())
         #endif
         _model = State(initialValue: model)
+        #if os(iOS)
+            ShareInbox.onArrival { [weak model] in model?.shareArrived() }
+        #endif
         NotificationCenter.default.addObserver(
             forName: Self.willTerminate, object: nil, queue: nil
         ) { [weak model] _ in

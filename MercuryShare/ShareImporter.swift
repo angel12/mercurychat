@@ -11,14 +11,14 @@ import UniformTypeIdentifiers
 struct ShareImporter {
     enum Failure: LocalizedError, Equatable {
         case nothing
-        case tooLarge(String)
+        case tooLarge(String, megabytes: Int)
         case tooMany
         case unreadable
 
         var errorDescription: String? {
             switch self {
             case .nothing: "There's nothing here that Mercury Chat can use."
-            case .tooLarge(let name): "\(name) is too large to send (60 MB max)."
+            case .tooLarge(let name, let megabytes): "\(name) is too large to send (\(megabytes) MB max)."
             case .tooMany: "Up to \(ShareInbox.maxFiles) attachments per message."
             case .unreadable: "Couldn't read one of the items."
             }
@@ -101,8 +101,9 @@ struct ShareImporter {
             return .text(try await url(from: provider).absoluteString)
         }
         if let text = first(.plainText) {
-            // Shared text has no name; a text file does.
-            if provider.suggestedName.map({ !($0 as NSString).pathExtension.isEmpty }) == true {
+            // A text file is named like one. Shared text may have a title.
+            let name = (provider.suggestedName ?? "") as NSString
+            if UTType(filenameExtension: name.pathExtension)?.isDynamic == false {
                 return try await file(from: provider, type: text, into: unfinished)
             }
             return .text(try await string(from: provider))
@@ -146,7 +147,7 @@ struct ShareImporter {
             #if canImport(UIKit)
                 // A screenshot being edited comes as a picture, not a file.
                 if type.conforms(to: .image), let data = await picture(from: provider, type: type) {
-                    guard data.count <= maxBytes else { throw Failure.tooLarge("The image") }
+                    guard data.count <= maxBytes else { throw Self.tooLarge("The image", maxBytes) }
                     let destination = try unfinished.destination(for: "image.png")
                     try data.write(to: destination)
                     return .file(destination)
@@ -166,6 +167,10 @@ struct ShareImporter {
         }
     #endif
 
+    private nonisolated static func tooLarge(_ name: String, _ maxBytes: Int) -> Failure {
+        .tooLarge(name, megabytes: maxBytes / (1024 * 1024))
+    }
+
     private nonisolated static func copy(
         _ url: URL, into unfinished: ShareInbox.Unfinished, maxBytes: Int
     ) throws -> URL {
@@ -174,7 +179,9 @@ struct ShareImporter {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
             values.isRegularFile == true
         else { throw Failure.unreadable }
-        guard (values.fileSize ?? 0) <= maxBytes else { throw Failure.tooLarge(url.lastPathComponent) }
+        let isPDF = UTType(filenameExtension: url.pathExtension)?.conforms(to: .pdf) == true
+        let maxBytes = isPDF ? min(maxBytes, ShareInbox.maxPDFBytes) : maxBytes
+        guard (values.fileSize ?? 0) <= maxBytes else { throw tooLarge(url.lastPathComponent, maxBytes) }
         let destination = try unfinished.destination(for: url.lastPathComponent)
         do { try FileManager.default.copyItem(at: url, to: destination) } catch { throw Failure.unreadable }
         return destination

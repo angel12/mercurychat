@@ -38,7 +38,7 @@ struct ShareTests {
         #expect(inbox.pending() == [older, newer])
         #expect(inbox.urls(of: older).map(\.lastPathComponent) == ["a.txt", "a.txt"])
         #expect(Set(inbox.urls(of: older)).count == 2)
-        inbox.remove(older)
+        inbox.remove(older.id)
         #expect(inbox.pending() == [newer])
     }
 
@@ -116,6 +116,19 @@ struct ShareTests {
         #expect(outcome.share.files.first == "0/report.csv")
         #expect(outcome.problems.count == 1)
         guard case .tooLarge = outcome.problems.first else { Issue.record("not too large"); return }
+    }
+
+    @Test func aPDFTheComposerWouldRefuseIsRefusedHere() async throws {
+        defer { cleanUp() }
+        let url = try file("big.pdf", Data())
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(ComposerAttachments.maxPDFBytes + 1))
+        try handle.close()
+        let provider = NSItemProvider()
+        provider.registerObject(url as NSURL, visibility: .all)
+        await #expect(throws: ShareImporter.Failure.tooLarge("big.pdf", megabytes: 50)) {
+            try await ShareImporter(inbox: inbox).save([provider], captions: [])
+        }
     }
 
     @Test func aSixthFileIsLeftOut() async throws {
@@ -272,5 +285,42 @@ struct ShareTests {
         // It's in the composer, so this run doesn't ask about it again.
         model.offerShare(in: navigation)
         #expect(navigation.shareOffer == nil)
+        // A later save that works lets it go.
+        try FileManager.default.removeItem(at: root.appending(path: "drafts"))
+        model.appLeavingForeground()
+        #expect(await eventually { inbox.pending().isEmpty })
+    }
+
+    @Test func aChatClosedBeforeTheFilesAreReadyTakesNothing() async throws {
+        let (server, model, navigation) = try await launch()
+        defer { model.disconnect(); server.stop(); cleanUp() }
+        let share = try add("words", files: ["1.csv"])
+        model.offerShare(in: navigation)
+        model.sendShare(to: .session(try session("a")), in: navigation)
+        let open = try await chat(model, "a")
+        // Reading a pipe waits until its other end has been opened and closed.
+        let file = inbox.urls(of: share)[0]
+        try FileManager.default.removeItem(at: file)
+        try #require(mkfifo(file.path, 0o600) == 0)
+        let delivery = Task { await model.deliverShare(to: open, in: navigation) }
+        try #require(await eventually { open.attachments.isBusyPreparing })
+        model.disconnect()
+        try await Task.detached { try FileHandle(forWritingTo: file).close() }.value
+        await delivery.value
+        #expect(open.composerText.isEmpty && open.attachments.items.isEmpty)
+        #expect(inbox.pending() == [share] && model.placedShares.isEmpty)
+    }
+
+    @Test func aShareWhoseFilesCannotBeReadStays() async throws {
+        let (server, model, navigation) = try await launch()
+        defer { model.disconnect(); server.stop(); cleanUp() }
+        let share = try add(files: ["gone.csv"])
+        try FileManager.default.removeItem(at: inbox.urls(of: share)[0])
+        model.offerShare(in: navigation)
+        model.sendShare(to: .session(try session("a")), in: navigation)
+        let open = try await chat(model, "a")
+        await model.deliverShare(to: open, in: navigation)
+        #expect(open.attachments.error != nil && !open.attachments.isBusyPreparing)
+        #expect(inbox.pending() == [share])
     }
 }
