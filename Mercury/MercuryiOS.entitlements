@@ -8,5 +8,12 @@
 	<!-- Voice prompt notifications break through Focus (sub-project 3). -->
 	<key>com.apple.developer.usernotifications.time-sensitive</key>
 	<true/>
+	<!-- The app's own group stays first: it is where new Keychain items go, as before. The second is
+	     shared with the notification service extension (push preview keys). -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.spencermcguire.mercurychat</string>
+		<string>$(AppIdentifierPrefix)com.spencermcguire.mercurychat.push</string>
+	</array>
 </dict>
 </plist>

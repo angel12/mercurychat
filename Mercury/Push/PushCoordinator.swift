@@ -53,6 +53,8 @@ final class PushCoordinator {
     private let system: any PushSystem
     private let settingsStore: PushSettingsStore
     private let tokenTimeout: Duration
+    /// Nil where notifications have no previews (macOS and visionOS).
+    private let previewKeys: PushPreviewKeyStore?
 
     private(set) var settings: [String: ServerPushSettings]
     private(set) var authorization: PushAuthorization = .notDetermined
@@ -66,6 +68,8 @@ final class PushCoordinator {
     /// The connected server's paired profiles whose plugin supports session scopes
     /// (mercury-push 0.2.0+), learned from the device the server reports.
     private(set) var scopeSupportedProfiles: Set<String> = []
+    /// The connected server's paired profiles whose plugin can encrypt previews (mercury-push 0.3.0+).
+    private(set) var previewSupportedProfiles: Set<String> = []
     /// Whether the connected server can limit notifications to this device's sessions.
     var supportsSessionScope: Bool { !scopeSupportedProfiles.isEmpty }
     /// Bumped by `resetConnection()`; work started under an older value must not write status.
@@ -77,8 +81,9 @@ final class PushCoordinator {
     var onReregistered: (@MainActor () -> Void)?
 
     init(pairing: PushPairing, system: any PushSystem, settingsStore: PushSettingsStore,
-         tokenTimeout: Duration = .seconds(15)) {
+         previewKeys: PushPreviewKeyStore? = nil, tokenTimeout: Duration = .seconds(15)) {
         self.pairing = pairing
+        self.previewKeys = previewKeys
         self.system = system
         self.settingsStore = settingsStore
         self.tokenTimeout = tokenTimeout
@@ -91,7 +96,16 @@ final class PushCoordinator {
                 store: PushPairingStore(service: keychainService),
                 bundleID: Bundle.main.bundleIdentifier ?? "com.spencermcguire.mercurychat",
                 environment: currentEnvironment),
-            system: system, settingsStore: PushSettingsStore(defaults: .standard))
+            system: system, settingsStore: PushSettingsStore(defaults: .standard),
+            previewKeys: livePreviewKeys)
+    }
+
+    private static var livePreviewKeys: PushPreviewKeyStore? {
+        #if os(iOS)
+            PushPreviewKeys.store()
+        #else
+            nil
+        #endif
     }
 
     func settings(for serverKey: String) -> ServerPushSettings {
@@ -233,6 +247,7 @@ final class PushCoordinator {
             if gen == generation {
                 confirmedThisConnection.remove(profile)
                 scopeSupportedProfiles.remove(profile)
+                previewSupportedProfiles.remove(profile)
             }
             do {
                 if records.contains(where: { $0.profile == profile && $0.deviceID == deviceID }) {
@@ -274,6 +289,23 @@ final class PushCoordinator {
     func setSessionScope(_ scope: PushSessionScope, server: HermesRESTClient) async {
         await patchPairings(server: server, updateSettings: { $0.sessionScope = scope }) { profile, deviceID in
             _ = try await server.updatePushSessionScope(profile: profile, deviceID: deviceID, scope)
+        }
+    }
+
+    /// Previews on or off for every paired profile on this server.
+    func setShowsPreviews(_ on: Bool, server: HermesRESTClient, profiles: [String]) async {
+        let gen = generation
+        await serialized {
+            self.update(server.endpoint.key) { $0.showsPreviews = on }
+            if !on {
+                // Now, not once the server agrees: without its key this device shows no preview.
+                for record in await self.pairing.pairings() where record.server == server.endpoint.key {
+                    try? self.previewKeys?.set(nil, forDeviceID: record.deviceID)
+                }
+            }
+            // Each device is read again, so its key follows the new choice.
+            if gen == self.generation { self.confirmedThisConnection.removeAll() }
+            await self.performSync(server: server, profiles: profiles, gen: gen)
         }
     }
 
@@ -368,6 +400,7 @@ final class PushCoordinator {
                             _ = try await server.updatePushPreferences(
                                 profile: profile, deviceID: device.deviceID, choice.preferences)
                         }
+                        try await reconcilePreviews(device, profile: profile, server: server, on: choice.showsPreviews, gen: gen)
                         if let scopeError { throw scopeError }
                         setStatus(profile, .paired, gen)
                         confirm(profile, gen)
@@ -381,6 +414,9 @@ final class PushCoordinator {
                 setStatus(profile, .error(Self.message(for: error)), gen)
             }
         }
+        // Keys of devices that were unpaired or replaced. Best effort: a leftover key opens nothing new.
+        let paired = await pairing.pairings().map(\.deviceID)
+        try? previewKeys?.removeAll(except: paired)
     }
 
     private func setStatus(_ profile: String, _ status: ProfilePushStatus, _ gen: Int) {
@@ -406,6 +442,7 @@ final class PushCoordinator {
         guard case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile)
         else { throw PushDevicesError.deviceNotFound }
         try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
+        try await reconcilePreviews(device, profile: profile, server: server, on: choice.showsPreviews, gen: gen)
         setStatus(profile, .paired, gen)
         confirm(profile, gen)
     }
@@ -427,12 +464,44 @@ final class PushCoordinator {
         }
     }
 
+    /// Gives the plugin this device's preview key, or takes it back, when that differs from the user's
+    /// choice. Without a usable Keychain, notifications stay generic; that isn't a pairing error.
+    private func reconcilePreviews(
+        _ device: PushDevice, profile: String, server: HermesRESTClient, on: Bool, gen: Int
+    ) async throws {
+        guard let previewKeys, device.previews != .unsupported else {
+            if gen == generation { previewSupportedProfiles.remove(profile) }
+            return
+        }
+        if gen == generation { previewSupportedProfiles.insert(profile) }
+        guard on else {
+            if device.previews != .off {
+                _ = try await server.updatePushPreviewKey(profile: profile, deviceID: device.deviceID, nil)
+            }
+            try? previewKeys.set(nil, forDeviceID: device.deviceID)
+            return
+        }
+        let key: PushPreviewKey
+        do {
+            let saved = try previewKeys.key(forDeviceID: device.deviceID)
+            if let saved, device.previews == .on(keyID: saved.id) { return }
+            key = saved ?? PushPreviewKey()
+            // Saved first: a notification can arrive as soon as the plugin has the key.
+            if saved == nil { try previewKeys.set(key, forDeviceID: device.deviceID) }
+        } catch {
+            Self.logger.error("Push preview key unavailable: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        _ = try await server.updatePushPreviewKey(profile: profile, deviceID: device.deviceID, key)
+    }
+
     /// A new connection (or server): statuses and per-connection confirmations start over.
     func resetConnection() {
         generation += 1
         profileStatus = [:]
         confirmedThisConnection = []
         scopeSupportedProfiles = []
+        previewSupportedProfiles = []
         enableError = nil
     }
 
@@ -446,6 +515,25 @@ final class PushCoordinator {
         var sessionID: String?
         if case .session(let id, _) = payload.route { sessionID = id }
         return PushTapRoute(serverKey: serverKey, profile: payload.profile, sessionID: sessionID)
+    }
+
+    /// The decrypted preview of a notification and the pairing it came through; nil when this device
+    /// can no longer read it.
+    func preview(for payload: PushPayload) async -> (PushPreview, PushPairingRecord)? {
+        guard let deviceID = payload.deviceID, let record = await pairing.pairing(forDeviceID: deviceID),
+            let key = try? previewKeys?.key(forDeviceID: deviceID), let preview = try? payload.preview(using: key)
+        else { return nil }
+        return (preview, record)
+    }
+
+    /// A reply from a notification makes this device the session's owner, as a message in the app does.
+    func claimAnswered(server: HermesRESTClient, record: PushPairingRecord, sessionID: String) async {
+        do {
+            try await server.claimPushSession(
+                profile: record.profile, deviceID: record.deviceID, sessionID: sessionID)
+        } catch {
+            Self.logger.info("Push session claim failed: \(Self.message(for: error), privacy: .public)")
+        }
     }
 
     // MARK: Copy

@@ -48,17 +48,16 @@
 
         /// Approve once / Deny on a voice approval. Both need the device
         /// unlocked; neither brings the app forward.
-        static func registerCategories() {
+        static var category: UNNotificationCategory {
             let approve = UNNotificationAction(
                 identifier: VoicePromptNotifier.approveActionID, title: "Approve once",
                 options: [.authenticationRequired])
             let deny = UNNotificationAction(
                 identifier: VoicePromptNotifier.denyActionID, title: "Deny",
                 options: [.authenticationRequired, .destructive])
-            let category = UNNotificationCategory(
+            return UNNotificationCategory(
                 identifier: VoicePromptNotifier.categoryID, actions: [approve, deny],
                 intentIdentifiers: [])
-            UNUserNotificationCenter.current().setNotificationCategories([category])
         }
     }
 #endif

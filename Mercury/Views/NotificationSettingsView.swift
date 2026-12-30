@@ -46,7 +46,7 @@
                         } header: {
                             Text(model.endpoint?.displayName ?? "")
                         } footer: {
-                            Text("Notifications are delivered through the Mercury Push relay. They carry short generic text, never your conversations.")
+                            Text("Notifications are delivered through the Mercury Push relay. Neither the relay nor Apple can read your conversations: commands and replies are encrypted for this device, and the rest is short generic text.")
                         }
                         .disabled(inFlight > 0)
 
@@ -90,6 +90,28 @@
                                 } footer: {
                                     if model.push.supportsSessionScope {
                                         Text("Only this device's: sessions you start or send a message in from this device. Away means no computer with Hermes Desktop, its web app or Mercury Chat open has been used in the last 5 minutes. Mercury Chat on a Mac counts only while it's the active app. This choice doesn't affect cron and test notifications.")
+                                    }
+                                }
+                                .disabled(inFlight > 0)
+                            }
+                            if !model.push.previewSupportedProfiles.isEmpty
+                                || model.push.profileStatus.values.contains(.paired)
+                            {
+                                Section {
+                                    if model.push.previewSupportedProfiles.isEmpty {
+                                        Text("Update Mercury Push on the server to v0.3.0 or later to see commands and replies in notifications and answer from there.")
+                                            .font(.callout).foregroundStyle(.secondary)
+                                    } else {
+                                        Toggle("Show commands and replies", isOn: Binding(
+                                            get: { choice.showsPreviews },
+                                            set: { on in run { await model.push.setShowsPreviews(
+                                                on, server: rest, profiles: profileNames) } }))
+                                    }
+                                } header: {
+                                    Text("Previews")
+                                } footer: {
+                                    if !model.push.previewSupportedProfiles.isEmpty {
+                                        Text("Touch and hold a notification to approve or deny a command, or to answer a reply. Your device must be unlocked. To hide the text on the Lock Screen, use Show Previews in the Settings app.")
                                     }
                                 }
                                 .disabled(inFlight > 0)

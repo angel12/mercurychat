@@ -12,6 +12,8 @@ struct PushCoordinatorTests {
         let system: FakePushSystem
         let coordinator: PushCoordinator
         let rest: HermesRESTClient
+        let previewKeychain: InMemoryPushKeychain
+        let previewKeys: PushPreviewKeyStore
 
         func pairedDevice(_ profile: String) throws -> String {
             try #require(coordinator.profileStatus[profile] == .paired)
@@ -47,17 +49,21 @@ struct PushCoordinatorTests {
             relay: PushRelayClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!),
             store: PushPairingStore(service: "com.mercury.push.tests", calls: keychain.calls, read: keychain.read),
             bundleID: "com.spencermcguire.mercurychat", environment: .sandbox)
+        let previewKeychain = InMemoryPushKeychain()
+        let previewKeys = PushPreviewKeyStore(
+            service: "previews.tests", accessGroup: nil, calls: previewKeychain.calls, read: previewKeychain.read)
         let system = FakePushSystem()
         let coordinator = PushCoordinator(
             pairing: pairing, system: system,
-            settingsStore: PushSettingsStore(defaults: defaults),
+            settingsStore: PushSettingsStore(defaults: defaults), previewKeys: previewKeys,
             tokenTimeout: tokenTimeout)
         system.onRegister = { [weak coordinator] in
             Task { await coordinator?.didRegister(deviceToken: Data(repeating: 0xab, count: 32)) }
         }
         let rest = HermesRESTClient(
             endpoint: try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint, token: "tok")
-        return Harness(server: server, backend: backend, system: system, coordinator: coordinator, rest: rest)
+        return Harness(server: server, backend: backend, system: system, coordinator: coordinator, rest: rest,
+            previewKeychain: previewKeychain, previewKeys: previewKeys)
     }
 
     @Test func enablePairsEveryProfile() async throws {
@@ -216,6 +222,7 @@ struct PushCoordinatorTests {
 
     @Test func syncRepairsOnlyFailedPreferenceUpdates() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.supportsPreviews = false  // a preview key is a PATCH too
         let profiles = ["default", "coder"]
         await h.coordinator.enable(server: h.rest, profiles: profiles)
         await h.coordinator.setSessionScope(.owned, server: h.rest)
@@ -255,6 +262,7 @@ struct PushCoordinatorTests {
 
     @Test func preferencesArePatchedForEveryPairedProfile() async throws {
         let h = try await Self.harness(); defer { h.server.stop() }
+        h.backend.supportsPreviews = false  // a preview key is a PATCH too
         await h.coordinator.enable(server: h.rest, profiles: ["default", "coder"])
         await h.coordinator.setPreferences(PushPreferences(cron: false), server: h.rest)
         #expect(h.backend.log.filter { $0.hasPrefix("PATCH") }.count == 2)

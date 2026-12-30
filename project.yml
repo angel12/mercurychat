@@ -18,7 +18,7 @@ packages:
   # Packages/MercuryCore/Package.swift so both references resolve to one copy.
   MercuryKit:
     url: https://github.com/angel12/mercurykit
-    exactVersion: 0.23.0
+    exactVersion: 0.24.0
   MercuryCore:
     path: Packages/MercuryCore
 targets:
@@ -47,6 +47,8 @@ targets:
       - path: Mercury/Push/PushSystem.swift
       - path: Mercury/Push/PushSettings.swift
       - path: Mercury/Push/PushCoordinator.swift
+      - path: Mercury/Push/PushPreviewPresentation.swift
+      - path: Mercury/Push/AppModel+PushAnswer.swift
       - path: Mercury/Push/SessionActivityTracker.swift
       - path: Mercury/Voice/ConversationController.swift
       - path: Mercury/Voice/SessionServicing.swift
@@ -115,6 +117,36 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  MercuryNotifications:
+    # Decrypts Mercury Push previews before a notification is shown.
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - MercuryNotifications
+      - path: Mercury/Push/PushPreviewPresentation.swift
+    dependencies:
+      - package: MercuryKit
+        product: MercuryKit
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: com.spencermcguire.mercurychat.MercuryNotifications
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: Z4JCFHY88D
+        CODE_SIGN_ENTITLEMENTS: MercuryNotifications/MercuryNotifications.entitlements
+    info:
+      path: MercuryNotifications/Info.plist
+      properties:
+        CFBundleDisplayName: Mercury Chat
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        MercuryPushKeychainGroup: "$(AppIdentifierPrefix)com.spencermcguire.mercurychat.push"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
   Mercury:
     type: application
     supportedDestinations: [iOS, macOS, visionOS]
@@ -133,6 +165,9 @@ targets:
       # Widgets and the voice Live Activity: iOS only (no ActivityKit on
       # visionOS or macOS).
       - target: MercuryWidgets
+        destinationFilters: [iOS]
+      # Push previews: iOS only, like Mercury Push.
+      - target: MercuryNotifications
         destinationFilters: [iOS]
     settings:
       base:
@@ -174,6 +209,8 @@ targets:
           - bluetooth-central
         # The voice conversation's Live Activity (sub-project 4).
         NSSupportsLiveActivities: true
+        # Where the push preview keys are, for the notification service extension.
+        MercuryPushKeychainGroup: "$(AppIdentifierPrefix)com.spencermcguire.mercurychat.push"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

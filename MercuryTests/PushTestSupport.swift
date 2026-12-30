@@ -36,9 +36,17 @@ final class InMemoryPushKeychain: @unchecked Sendable {
             })
     }
 
+    /// Every read and write fails with this, as without the shared Keychain group.
+    var failure: OSStatus? {
+        get { lock.withLock { _failure } }
+        set { lock.withLock { _failure = newValue } }
+    }
+    private var _failure: OSStatus?
+
     var read: PushPairingStore.Read {
         { [self] query in
             lock.withLock {
+                if let _failure { return (_failure, nil) }
                 let data = items[Self.key(query as? [String: Any] ?? [:])]
                 return (data == nil ? errSecItemNotFound : errSecSuccess, data)
             }
@@ -112,6 +120,15 @@ final class FakePushBackend: @unchecked Sendable {
         get { lock.withLock { _failReads } }
         set { lock.withLock { _failReads = newValue } }
     }
+    /// False: a plugin from before encrypted previews (mercury-push < 0.3.0).
+    private var _supportsPreviews = true
+    var supportsPreviews: Bool {
+        get { lock.withLock { _supportsPreviews } }
+        set { lock.withLock { _supportsPreviews = newValue } }
+    }
+    private var previewKeys: [String: String] = [:]  // device id → encoded key
+    func previewKey(of id: String) -> String? { lock.withLock { previewKeys[id] } }
+    func setPreviewKey(_ key: String?, of id: String) { lock.withLock { previewKeys[id] = key } }
     func scope(of id: String) -> String? { lock.withLock { devices[id]?.scope } }
     func setScope(_ scope: String, of id: String) { lock.withLock { devices[id]?.scope = scope } }
     func deviceIDs(profile: String) -> [String] {
@@ -204,6 +221,10 @@ final class FakePushBackend: @unchecked Sendable {
                     guard _supportsSessionScope else { return TestHTTPResponse(422, #"{"detail":[{"type":"missing"}]}"#) }
                     devices[id]?.scope = scope
                 }
+                if let key = body["encryption_key"] {
+                    guard _supportsPreviews else { return TestHTTPResponse(422, #"{"detail":[{"type":"value_error"}]}"#) }
+                    previewKeys[id] = key.stringValue
+                }
                 return TestHTTPResponse(200, row(id: id, true, devices[id]?.scope ?? "all"))
             case "PUT" where rest.hasPrefix(id + "/sessions/") && _supportsSessionScope:
                 guard devices[id]?.active == true else { return TestHTTPResponse(404, #"{"error":"device_not_found"}"#) }
@@ -222,6 +243,9 @@ final class FakePushBackend: @unchecked Sendable {
         let data = try! JSONEncoder().encode(devices[id]!.preferences)
         let preferences = String(decoding: data, as: UTF8.self)
         let scopeField = _supportsSessionScope ? #","session_scope":"\#(scope)""# : ""
-        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)}"#
+        let encryption = !_supportsPreviews ? "" : previewKeys[id].flatMap(PushPreviewKey.init(encoded:)).map {
+            #","encryption":{"cipher":"A256GCM","key_id":"\#($0.id)"}"#
+        } ?? #","encryption":null"#
+        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)\#(encryption)}"#
     }
 }

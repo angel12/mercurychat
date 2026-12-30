@@ -764,6 +764,7 @@ final class AppModel {
             // forgetting the server.
             try? tokenStore.deleteToken(for: parsed.endpoint)
             insecureAllowedServers.removeAll { $0 == parsed.endpoint.key }
+            lentAuthenticators[parsed.endpoint.key] = nil
             if endpoint?.key == parsed.endpoint.key { disconnect() }
             // After disconnect, which saves the open drafts.
             draftStore?.removeAll(server: parsed.endpoint.key)
@@ -893,18 +894,15 @@ final class AppModel {
         // One authenticator shared by the probe and the connection, so a
         // token refresh done during validation carries into the gateway.
         // Rotations land back in the keychain.
-        let store = tokenStore
-        let authenticator = HermesAuthenticator(
-            endpoint: endpoint, credentials: credentials
-        ) { [weak self] rotated in
-            do {
-                try store.setCredentials(rotated, for: endpoint)
-            } catch {
-                Task { @MainActor [weak self] in
-                    self?.keychainNotice = Self.keychainWriteFailureNotice
-                }
-            }
+        let authenticator: HermesAuthenticator
+        if let lent = lentAuthenticators[endpoint.key]?.authenticator, await lent.credentials == credentials {
+            authenticator = lent  // two of them could each spend the one refresh token
+        } else {
+            authenticator = makeAuthenticator(endpoint: endpoint, credentials: credentials)
         }
+        guard generation == connectGeneration else { return }
+        connecting = (endpoint.key, authenticator)
+        defer { if connecting?.authenticator === authenticator { connecting = nil } }
         let probe = HermesRESTClient(endpoint: endpoint, authenticator: authenticator)
         do {
             let status = try await probe.status()
@@ -952,15 +950,74 @@ final class AppModel {
         let connection = HermesConnection(
             endpoint: endpoint, authenticator: authenticator, serverRequestPolicy: .chat,
             adoptsSessionAuthority: true,
-            clientIdentity: ClientIdentity(
-                name: "mercury-chat",
-                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
-                    as? String,
-                kind: Self.clientKind))
+            clientIdentity: Self.clientIdentity)
         self.connection = connection
         startUpdatePump(connection, credentialsToSave: credentials)
         startPathMonitor()
         await connection.start()
+    }
+
+    private func makeAuthenticator(
+        endpoint: ServerEndpoint, credentials: ServerCredentials?
+    ) -> HermesAuthenticator {
+        let store = tokenStore
+        return HermesAuthenticator(endpoint: endpoint, credentials: credentials) { [weak self] rotated in
+            do {
+                try store.setCredentials(rotated, for: endpoint)
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.keychainNotice = Self.keychainWriteFailureNotice
+                }
+            }
+        }
+    }
+
+    /// Sign-ins in use to answer a notification, by `ServerEndpoint.key`.
+    private struct LentAuthenticator {
+        let authenticator: HermesAuthenticator
+        var borrowers = 1
+    }
+    @ObservationIgnored private var lentAuthenticators: [String: LentAuthenticator] = [:]
+    /// The sign-in of a connect that is still checking the server, before `connection` is set.
+    @ObservationIgnored private var connecting: (key: String, authenticator: HermesAuthenticator)?
+
+    /// The sign-in for answering a notification from `endpoint`'s server: the connected one's when it
+    /// is that server, so a token refresh is shared. Nil when there is no saved sign-in, or the user
+    /// hasn't agreed to use this server without encryption. Pair with `returnAuthenticator(_:for:)`.
+    func borrowAuthenticator(for endpoint: ServerEndpoint) -> HermesAuthenticator? {
+        guard !endpoint.isPlaintextNonLoopback || insecureAllowedServers.contains(endpoint.key) else { return nil }
+        if let lent = lentAuthenticators[endpoint.key] {
+            lentAuthenticators[endpoint.key]?.borrowers += 1
+            return lent.authenticator
+        }
+        let authenticator: HermesAuthenticator
+        if let connection, connection.endpoint.key == endpoint.key {
+            authenticator = connection.authenticator
+        } else if let connecting, connecting.key == endpoint.key {
+            authenticator = connecting.authenticator
+        } else if let credentials = tokenStore.credentials(for: endpoint) {
+            authenticator = makeAuthenticator(endpoint: endpoint, credentials: credentials)
+        } else {
+            return nil
+        }
+        lentAuthenticators[endpoint.key] = LentAuthenticator(authenticator: authenticator)
+        return authenticator
+    }
+
+    func returnAuthenticator(_ authenticator: HermesAuthenticator, for endpoint: ServerEndpoint) {
+        guard let lent = lentAuthenticators[endpoint.key], lent.authenticator === authenticator else { return }
+        if lent.borrowers == 1 {
+            lentAuthenticators[endpoint.key] = nil
+        } else {
+            lentAuthenticators[endpoint.key]?.borrowers -= 1
+        }
+    }
+
+    static var clientIdentity: ClientIdentity {
+        ClientIdentity(
+            name: "mercury-chat",
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            kind: clientKind)
     }
 
     /// On a Mac, input here counts as being at the computer, which keeps a phone set to notify
