@@ -193,8 +193,6 @@ final class ChatController: Identifiable {
     private var removedMessageNotices: [String] = []
     /// From the moment `/retry` takes a message back until it's sent again.
     private var isRetrying = false
-    /// An `/undo` got no reply, so the next rewind may return what it removed.
-    private var undoUnanswered = false
     /// The commands this chat refuses (`refusedSlashCommands`); nil until known.
     private var refusedCommands: Set<String>?
     private static let pageSize = 100
@@ -1625,8 +1623,6 @@ final class ChatController: Identifiable {
                     sessionID: runtimeID, text: text, submissionID: submissionID,
                     attachments: uploads, replyTo: replyTo)
             }
-            // The next rewind is a new one (`rewindTurns`).
-            undoUnanswered = false
             let status = receipt.status
             hasSharedQueue = await connection.isSessionAuthority
             if hasSharedQueue, let admission = receipt.admissionID {
@@ -2008,13 +2004,16 @@ final class ChatController: Identifiable {
             store.appendNotice("Usage: /retry (sends your last message again)")
             return
         }
-        // Refused here, before anything is removed. The server may know of a
-        // newer message, so what comes back is checked too.
+        // Refused here, before anything is removed.
         let last = store.items.reversed().lazy.compactMap { item -> UserMessage? in
             if case .user(let message) = item { return message }
             return nil
         }.first
         if let last {
+            if failedCommands.contains(last.id) {
+                store.appendNotice("Your last command didn't run. Use Retry on it to run it.")
+                return
+            }
             if last.sendState == .failed {
                 await retrySend(messageID: last.id)
                 return
@@ -2033,8 +2032,6 @@ final class ChatController: Identifiable {
                 return
             }
         }
-        // It may return what that /undo removed, which isn't wanted back.
-        let mayBeUndone = undoUnanswered
         guard let undone = try await rewind(1, for: command, runtimeID: runtimeID) else {
             store.appendNotice("Nothing to retry.")
             return
@@ -2043,11 +2040,15 @@ final class ChatController: Identifiable {
         // A skill's row holds the prompt the command became, and shows the
         // command with its line breaks gone: send the prompt.
         let prompt = AuthorityCommands.expandedPrompt(of: undone.message)
-        let reworded = undone.message.raw["display_content"] != nil && undone.message.displayKind != "steer"
-        guard !mayBeUndone, undone.turns == 1, storedAttachments(of: undone.message).isEmpty,
-            !message.text.isEmpty,
-            // A command whose prompt isn't known: the user can run it.
-            prompt != nil || !reworded || !message.text.hasPrefix("/")
+        // Not the message shown last: another device's, or what an unanswered
+        // /undo removed (`rewindTurns`), which isn't wanted back.
+        func words(_ text: String) -> [Substring] { text.split(whereSeparator: \.isWhitespace) }
+        let isShown =
+            last.map { $0.rowID == undone.message.rowID || ($0.rowID == nil && words($0.text) == words(message.text)) }
+            ?? false
+        guard isShown, undone.turns == 1, storedAttachments(of: undone.message).isEmpty, !message.text.isEmpty,
+            // The server would run it. Steering text can read like this too.
+            prompt != nil || SlashCommand(message.text) == nil
         else {
             await handBack(undone)
             return
@@ -2069,14 +2070,11 @@ final class ChatController: Identifiable {
     private func rewind(_ turns: Int, for command: SlashCommand, runtimeID: String) async throws -> RewoundTurns? {
         guard let storedID else { throw HermesError.notConnected }
         do {
-            let undone = try await connection.rewindTurns(
+            return try await connection.rewindTurns(
                 sessionID: runtimeID, storedID: storedID, turns: turns, profile: effectiveProfile ?? profile)
-            undoUnanswered = false
-            return undone
         } catch let error as HermesError {
             switch error {
             case .timeout, .connectionClosed:
-                if command.name == "undo" { undoUnanswered = true }
                 // The next /undo asks after this one first (`rewindTurns`).
                 store.appendNotice(
                     "The connection dropped during /\(command.name), so it may have gone through. If the message is gone, run /undo \(command.name == "undo" ? "again " : "")before sending anything to get its text back.")
@@ -2089,7 +2087,11 @@ final class ChatController: Identifiable {
     /// Reload without the messages a rewind removed, and put the oldest of
     /// them in the composer.
     private func handBack(_ undone: RewoundTurns) async {
-        let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
+        // Another client may have sent its text in parts, which no chat here
+        // shows.
+        let parts = undone.message.raw["content"]?.arrayValue?.compactMap { $0["text"]?.stringValue }
+        let text = undone.message.text.isEmpty ? parts?.joined(separator: "\n") ?? "" : undone.message.text
+        let message = AttachmentMarkers.parse(text: text, rawContent: undone.message.raw["content"])
         var notice =
             undone.turns == 1
             ? "Took back your last message and what followed it."

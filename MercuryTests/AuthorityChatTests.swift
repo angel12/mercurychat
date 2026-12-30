@@ -958,6 +958,7 @@ struct AuthorityChatTests {
         script.set("prompt.submit", Self.accepted)
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
+        await chat.retryHistory()
 
         await chat.submit("/retry")
         #expect(requests(server, "slash.exec").isEmpty)
@@ -972,21 +973,40 @@ struct AuthorityChatTests {
         #expect(notices(chat).last??.contains("Attach the message's files again") == true)
     }
 
-    /// Steering text is sent as it is, never run.
-    @Test func retrySendsSteeringThatLooksLikeACommand() async throws {
+    /// Hermes would run it: `/steer /help` sent it to the model.
+    @Test func retryHandsBackTextThatWouldRunAsACommand() async throws {
         let script = Script()
         script.setHistory(
             Array(Self.twoTurns.prefix(2)) + [
                 ["id": 3, "role": "user", "content": "[steer] /help", "display_content": "/help", "display_kind": "steer"]
             ])
         script.set("session.mutate", Self.undone)
-        script.set("prompt.submit", Self.accepted)
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
+        await chat.retryHistory()
 
         await chat.submit("/retry")
-        #expect(requests(server, "slash.exec").isEmpty)
-        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["/help"])
+        #expect(requests(server, "prompt.submit").isEmpty)
+        #expect(chat.composerText == "/help")
+    }
+
+    /// The next rewind returns what an unanswered /undo removed.
+    @Test func retryDoesNotSendWhatALostUndoRemoved() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", Self.undone)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        // Shown without the message the server hands back.
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        await chat.submit("/compress")
+        try #require(await eventually { users(chat).map(\.text) == ["first ask"] })
+        script.setHistory(Self.twoTurns)
+
+        await chat.submit("/retry")
+        #expect(requests(server, "prompt.submit").isEmpty)
+        #expect(chat.composerText == "second ask")
     }
 
     /// The message before it would go too.
@@ -998,6 +1018,7 @@ struct AuthorityChatTests {
         script.set("prompt.submit", .held(Self.accepted, gate))
         let (chat, server, cleanup) = try await openChat(script)
         defer { gate.open(); cleanup() }
+        await chat.retryHistory()
 
         let first = Task { await chat.submit("/retry") }
         try #require(await gate.reached.wait())
@@ -1038,6 +1059,12 @@ struct AuthorityChatTests {
 
         await chat.submit("/retry")
         #expect(chat.composerText == "look")
+
+        // One whose text came in parts isn't shown here at all.
+        script.setHistory([["id": 3, "role": "user", "content": [["type": "text", "text": "in parts"]]]])
+        chat.composerText = ""
+        await chat.submit("/undo")
+        #expect(chat.composerText == "in parts")
         #expect(requests(server, "prompt.submit").isEmpty)
     }
 
