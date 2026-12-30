@@ -191,6 +191,10 @@ final class ChatController: Identifiable {
     /// Notices holding the only copy of a message `/undo` removed: shown again
     /// after every reload.
     private var removedMessageNotices: [String] = []
+    /// From the moment `/retry` takes a message back until it's sent again.
+    private var isRetrying = false
+    /// An `/undo` got no reply, so the next rewind may return what it removed.
+    private var undoUnanswered = false
     /// The commands this chat refuses (`refusedSlashCommands`); nil until known.
     private var refusedCommands: Set<String>?
     private static let pageSize = 100
@@ -1621,6 +1625,8 @@ final class ChatController: Identifiable {
                     sessionID: runtimeID, text: text, submissionID: submissionID,
                     attachments: uploads, replyTo: replyTo)
             }
+            // The next rewind is a new one (`rewindTurns`).
+            undoUnanswered = false
             let status = receipt.status
             hasSharedQueue = await connection.isSessionAuthority
             if hasSharedQueue, let admission = receipt.admissionID {
@@ -1920,10 +1926,19 @@ final class ChatController: Identifiable {
     /// False for any other.
     private func runRefusedCommand(_ command: SlashCommand, runtimeID: String) async throws -> Bool {
         switch command.name {
-        case "undo":
-            try await undo(command, runtimeID: runtimeID)
-        case "retry":
-            try await retryLast(command, runtimeID: runtimeID)
+        case "undo", "retry":
+            // Until a retried message is back, the newest one is an older one.
+            guard !isRetrying else {
+                store.appendNotice("Still sending your last message again. Run /\(command.name) after that.")
+                break
+            }
+            if command.name == "undo" {
+                try await undo(command, runtimeID: runtimeID)
+            } else {
+                isRetrying = true
+                defer { isRetrying = false }
+                try await retryLast(command, runtimeID: runtimeID)
+            }
         case "stop":
             let wasRunning = store.running
             var failure: Error?
@@ -2018,40 +2033,50 @@ final class ChatController: Identifiable {
                 return
             }
         }
+        // It may return what that /undo removed, which isn't wanted back.
+        let mayBeUndone = undoUnanswered
         guard let undone = try await rewind(1, for: command, runtimeID: runtimeID) else {
             store.appendNotice("Nothing to retry.")
             return
         }
         let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
-        // More than one: an unanswered /undo's, not the last message.
-        guard undone.turns == 1, message.attachments.isEmpty, !message.text.isEmpty else {
+        // A skill's row holds the prompt the command became, and shows the
+        // command with its line breaks gone: send the prompt.
+        let prompt = AuthorityCommands.expandedPrompt(of: undone.message)
+        let reworded = undone.message.raw["display_content"] != nil && undone.message.displayKind != "steer"
+        guard !mayBeUndone, undone.turns == 1, storedAttachments(of: undone.message).isEmpty,
+            !message.text.isEmpty,
+            // A command whose prompt isn't known: the user can run it.
+            prompt != nil || !reworded || !message.text.hasPrefix("/")
+        else {
             await handBack(undone)
             return
         }
         await reloadHistory(notice: "Sending your last message again. Files the agent changed stay as they are.")
-        let replyTo = undone.message.replyTo
-        // A skill's row shows the command that was typed: run that again.
-        if undone.message.raw["display_content"] != nil, let typed = SlashCommand(message.text),
-            !AuthorityCommands.handled.contains(typed.name)
-        {
-            // If it fails, it's a failed message: nothing else holds its text.
-            await Self.$isCommandRetry.withValue(true) {
-                await runSlash(typed, attachments: [], replyTo: replyTo)
-            }
-            return
-        }
-        let echoID = store.appendUserMessage(message.text, state: .sending, replyTo: replyTo)
-        await dispatch(text: message.text, echoID: echoID)
+        let echoID = store.appendUserMessage(message.text, state: .sending, replyTo: undone.message.replyTo)
+        if let prompt { promptTextForEcho[echoID] = prompt }
+        await dispatch(text: prompt ?? message.text, echoID: echoID)
+    }
+
+    /// The files a stored message went with. A skill's row shows none, but its
+    /// prompt names them.
+    private func storedAttachments(of message: TranscriptMessage) -> [MessageAttachment] {
+        let shown = AttachmentMarkers.parse(text: message.text, rawContent: message.raw["content"]).attachments
+        guard shown.isEmpty, let prompt = AuthorityCommands.expandedPrompt(of: message) else { return shown }
+        return AttachmentMarkers.parse(text: prompt, rawContent: nil).attachments
     }
 
     private func rewind(_ turns: Int, for command: SlashCommand, runtimeID: String) async throws -> RewoundTurns? {
         guard let storedID else { throw HermesError.notConnected }
         do {
-            return try await connection.rewindTurns(
+            let undone = try await connection.rewindTurns(
                 sessionID: runtimeID, storedID: storedID, turns: turns, profile: effectiveProfile ?? profile)
+            undoUnanswered = false
+            return undone
         } catch let error as HermesError {
             switch error {
             case .timeout, .connectionClosed:
+                if command.name == "undo" { undoUnanswered = true }
                 // The next /undo asks after this one first (`rewindTurns`).
                 store.appendNotice(
                     "The connection dropped during /\(command.name), so it may have gone through. If the message is gone, run /undo \(command.name == "undo" ? "again " : "")before sending anything to get its text back.")
@@ -2070,7 +2095,7 @@ final class ChatController: Identifiable {
             ? "Took back your last message and what followed it."
             : "Took back your last \(undone.turns) messages and what followed them."
         notice += " Files the agent changed stay as they are."
-        if !message.attachments.isEmpty { notice += " Attach the message's files again to resend them." }
+        if !storedAttachments(of: undone.message).isEmpty { notice += " Attach the message's files again to resend them." }
         if isInvalidated || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if !message.text.isEmpty { returnToComposer(message.text) }
         } else {

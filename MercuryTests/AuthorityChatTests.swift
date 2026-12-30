@@ -946,22 +946,67 @@ struct AuthorityChatTests {
         #expect(users(chat).last?.sendState != .failed)
     }
 
-    /// A skill's row holds its expanded body and shows the command.
-    @Test func retryRunsASkillAgain() async throws {
+    /// A skill's row shows the command with its line breaks gone.
+    @Test func retrySendsASkillsPromptAgain() async throws {
+        let body = "[IMPORTANT: The user has invoked the \"Fix Bugs\" skill.]\n\nfix:\n    - b"
+        func row(_ content: String) -> JSONValue {
+            ["id": 3, "role": "user", "content": .string(content), "display_content": "/Fix Bugs fix: - b"]
+        }
         let script = Script()
-        script.setHistory(
-            Array(Self.twoTurns.prefix(2)) + [
-                ["id": 3, "role": "user", "content": "expanded body", "display_content": "/work fix it"]
-            ])
+        script.setHistory(Array(Self.twoTurns.prefix(2)) + [row(body)])
         script.set("session.mutate", Self.undone)
         script.set("prompt.submit", Self.accepted)
-        script.set("slash.exec", .result(["type": "send", "message": "fresh body"]))
         let (chat, server, cleanup) = try await openChat(script)
         defer { cleanup() }
 
         await chat.submit("/retry")
-        #expect(requests(server, "slash.exec").map { $0.params["command"] } == ["work fix it"])
-        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["fresh body"])
+        #expect(requests(server, "slash.exec").isEmpty)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == [.string(body)])
+        #expect(users(chat).last?.text == "/Fix Bugs fix: - b")
+
+        // Its file shows only in the prompt.
+        script.setHistory(Array(Self.twoTurns.prefix(2)) + [row(body + "\n@file:/s/a.csv")])
+        await chat.submit("/retry")
+        #expect(requests(server, "prompt.submit").count == 1)
+        #expect(chat.composerText == "/Fix Bugs fix: - b")
+        #expect(notices(chat).last??.contains("Attach the message's files again") == true)
+    }
+
+    /// Steering text is sent as it is, never run.
+    @Test func retrySendsSteeringThatLooksLikeACommand() async throws {
+        let script = Script()
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [
+                ["id": 3, "role": "user", "content": "[steer] /help", "display_content": "/help", "display_kind": "steer"]
+            ])
+        script.set("session.mutate", Self.undone)
+        script.set("prompt.submit", Self.accepted)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/retry")
+        #expect(requests(server, "slash.exec").isEmpty)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["/help"])
+    }
+
+    /// The message before it would go too.
+    @Test func aSecondRetryWaitsForTheFirst() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", Self.undone)
+        let gate = TestReplyGate()
+        script.set("prompt.submit", .held(Self.accepted, gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { gate.open(); cleanup() }
+
+        let first = Task { await chat.submit("/retry") }
+        try #require(await gate.reached.wait())
+        await chat.submit("/undo")
+        await chat.submit("/retry")
+        #expect(requests(server, "session.mutate").count == 1)
+        gate.open()
+        await first.value
+        #expect(requests(server, "prompt.submit").count == 1)
     }
 
     @Test func retryRemovesNothingItCannotSendAgain() async throws {
