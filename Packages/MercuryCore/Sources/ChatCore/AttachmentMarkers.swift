@@ -227,6 +227,10 @@ public enum AttachmentMarkers {
         return (body, attachments)
     }
 
+    /// True when the server added what the text's references (`@file:a.py`)
+    /// name below it. Sent again, it would be added twice.
+    public static func hasExpansion(_ text: String) -> Bool { truncatedAtFirstExpansionMarker(text) != nil }
+
     /// The text above the FIRST expansion-block marker line, with the blank
     /// separator line above it dropped — or nil when the text holds no marker
     /// at all. Callers decide whether the truncation is warranted.

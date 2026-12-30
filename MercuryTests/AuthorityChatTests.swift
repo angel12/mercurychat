@@ -883,6 +883,227 @@ struct AuthorityChatTests {
         #expect(notices(chat).last == "/undo failed: This chat is busy. Stop the current turn, then try again.")
     }
 
+    private static let accepted: TestRPCReply = .result(["status": "accepted", "admission_id": "a1", "sequence": 1])
+
+    @Test func retrySendsTheLastMessageAgain() async throws {
+        let script = Script()
+        var turns = Self.twoTurns
+        turns[2] = [
+            "id": 3, "role": "user", "content": "second ask",
+            "display_metadata": ["reply_to": ["author": "assistant", "excerpt": "first reply", "row_id": 2]],
+        ]
+        script.setHistory(turns)
+        script.set("prompt.submit", Self.accepted)
+        let gate = TestReplyGate()
+        script.set("session.mutate", .held(Self.undone, gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        chat.composerText = "new thought"
+        let retry = Task { await chat.submit("/retry") }
+        try #require(await gate.reached.wait())
+        script.setHistory(Array(turns.prefix(2)))
+        gate.open()
+        await retry.value
+
+        #expect(requests(server, "session.mutate").map { $0.params["payload"] } == [["target_message_id": 3]])
+        let sent = requests(server, "prompt.submit")
+        #expect(sent.map { $0.params["text"] } == ["second ask"])
+        #expect(sent.last?.params["reply_to"]?["row_id"] == 2)
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+        #expect(users(chat).last?.replyTo?.excerpt == "first reply")
+        #expect(assistantTexts(chat) == ["first reply"])
+        #expect(chat.composerText == "new thought")
+        #expect(notices(chat).last??.hasPrefix("Sending your last message again.") == true)
+    }
+
+    /// The removed message is only in the failed bubble then.
+    @Test func aRetryThatCannotBeSentKeepsTheMessage() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        let gate = TestReplyGate()
+        script.set("session.mutate", .held(Self.undone, gate))
+        script.set("prompt.submit", .error(code: 5000, message: "no"))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        let retry = Task { await chat.submit("/retry") }
+        try #require(await gate.reached.wait())
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        gate.open()
+        await retry.value
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+        #expect(users(chat).last?.sendState == .failed)
+
+        // Another /retry sends that one, and removes nothing more.
+        script.set("prompt.submit", Self.accepted)
+        await chat.submit("/retry")
+        #expect(requests(server, "session.mutate").count == 1)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == ["second ask", "second ask"])
+        #expect(users(chat).map(\.text) == ["first ask", "second ask"])
+        #expect(users(chat).last?.sendState != .failed)
+    }
+
+    /// A skill's row shows the command with its line breaks gone.
+    @Test func retrySendsASkillsPromptAgain() async throws {
+        let body = "[IMPORTANT: The user has invoked the \"Fix Bugs\" skill.]\n\nfix:\n    - b"
+        func row(_ content: String) -> JSONValue {
+            ["id": 3, "role": "user", "content": .string(content), "display_content": "/Fix Bugs fix: - b"]
+        }
+        let script = Script()
+        script.setHistory(Array(Self.twoTurns.prefix(2)) + [row(body)])
+        script.set("session.mutate", Self.undone)
+        script.set("prompt.submit", Self.accepted)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        await chat.submit("/retry")
+        #expect(requests(server, "slash.exec").isEmpty)
+        #expect(requests(server, "prompt.submit").map { $0.params["text"] } == [.string(body)])
+        #expect(users(chat).last?.text == "/Fix Bugs fix: - b")
+
+        // Its file shows only in the prompt.
+        script.setHistory(Array(Self.twoTurns.prefix(2)) + [row(body + "\n@file:/s/a.csv")])
+        await chat.submit("/retry")
+        #expect(requests(server, "prompt.submit").count == 1)
+        #expect(chat.composerText == "/Fix Bugs fix: - b")
+        #expect(notices(chat).last??.contains("Attach the message's files again") == true)
+    }
+
+    /// Hermes would run it: `/steer /help` sent it to the model.
+    @Test func retryHandsBackTextThatWouldRunAsACommand() async throws {
+        let script = Script()
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [
+                ["id": 3, "role": "user", "content": "[steer] /help", "display_content": "/help", "display_kind": "steer"]
+            ])
+        script.set("session.mutate", Self.undone)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        await chat.submit("/retry")
+        #expect(requests(server, "prompt.submit").isEmpty)
+        #expect(chat.composerText == "/help")
+    }
+
+    /// The next rewind returns what an unanswered /undo removed.
+    @Test func retryHandsBackAMessageNotShownLast() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", Self.undone)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        // Shown without the message the server hands back.
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        await chat.submit("/compress")
+        try #require(await eventually { users(chat).map(\.text) == ["first ask"] })
+        script.setHistory(Self.twoTurns)
+
+        await chat.submit("/retry")
+        #expect(requests(server, "prompt.submit").isEmpty)
+        #expect(chat.composerText == "second ask")
+    }
+
+    /// The message before it would go too.
+    @Test func aSecondRetryWaitsForTheFirst() async throws {
+        let script = Script()
+        script.setHistory(Self.twoTurns)
+        script.set("session.mutate", Self.undone)
+        let gate = TestReplyGate()
+        script.set("prompt.submit", .held(Self.accepted, gate))
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { gate.open(); cleanup() }
+        await chat.retryHistory()
+
+        let first = Task { await chat.submit("/retry") }
+        try #require(await gate.reached.wait())
+        await chat.submit("/undo")
+        await chat.submit("/retry")
+        #expect(requests(server, "session.mutate").count == 1)
+        gate.open()
+        await first.value
+        #expect(requests(server, "prompt.submit").count == 1)
+    }
+
+    @Test func retryRemovesNothingItCannotSendAgain() async throws {
+        let script = Script()
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [["id": 3, "role": "user", "content": "look\n@image:/s/a.png"]])
+        script.set("session.mutate", Self.undone)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+
+        await chat.submit("/retry now")
+        #expect(notices(chat).last??.hasPrefix("Usage: /retry") == true)
+        await chat.submit("/retry")
+        #expect(notices(chat).last??.hasPrefix("/retry can't send files again.") == true)
+        #expect(requests(server, "session.mutate").isEmpty)
+    }
+
+    /// Another device's newer message, not on screen here yet, has a file.
+    @Test func retryHandsBackAFileMessageItHadNotSeen() async throws {
+        let script = Script()
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        script.set("session.mutate", Self.undone)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [["id": 3, "role": "user", "content": "look\n@image:/s/a.png"]])
+
+        await chat.submit("/retry")
+        #expect(chat.composerText == "look")
+        #expect(requests(server, "prompt.submit").isEmpty)
+    }
+
+    /// Another client's message, which isn't shown here at all.
+    @Test func undoHandsBackTextStoredInParts() async throws {
+        let script = Script()
+        script.setHistory([["id": 3, "role": "user", "content": ["Please ", ["type": "text", "text": "continue"]]]])
+        script.set("session.mutate", Self.undone)
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/undo")
+        #expect(chat.composerText == "Please continue")
+    }
+
+    /// The stored text holds what the server read for its reference.
+    @Test func retrySendsAReferenceAsItWasTyped() async throws {
+        let script = Script()
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        script.set("session.mutate", Self.undone)
+        script.set("prompt.submit", Self.accepted)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        await chat.submit("explain @file:a.py please")
+        let echo = try #require(users(chat).last?.id)
+        chat.store.setUserMessageState(id: echo, .sent)
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc",
+            payload: ["text": "ok", "status": "complete", "persisted_turn": ["row_ids": [3, 4], "complete": true, "user_row_id": 3, "final_assistant_row_id": 4]])
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [
+                [
+                    "id": 3, "role": "user",
+                    "content": "explain @file:a.py please\n\n--- Attached Context ---\n\nprint(1)",
+                ]
+            ])
+        try #require(await eventually { users(chat).last?.rowID == 3 })
+
+        await chat.submit("/retry")
+        #expect(
+            requests(server, "prompt.submit").map { $0.params["text"] }
+                == ["explain @file:a.py please", "explain @file:a.py please"])
+    }
+
     @Test func stopSteerQueueAndCompressRunHere() async throws {
         let script = Script()
         script.set("process.stop", .result(["killed": 2, "delegations": 0]))

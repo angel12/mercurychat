@@ -8,7 +8,8 @@ import MercuryKit
 public enum AuthorityCommands {
     /// Refused commands Chat runs itself, aliases included.
     public static let handled: Set<String> = [
-        "new", "reset", "model", "btw", "undo", "stop", "steer", "s", "queue", "q", "compress", "compact",
+        "new", "reset", "model", "btw", "undo", "retry", "stop", "steer", "s", "queue", "q", "compress",
+        "compact",
     ]
 
     /// `completions` for `typed`, without the commands in `refused` that Chat
@@ -36,6 +37,17 @@ public enum AuthorityCommands {
         if arg.isEmpty { return 1 }
         guard arg.wholeMatch(of: /[1-9][0-9]*/) != nil else { return nil }
         return Int(arg)
+    }
+
+    /// The prompt a command (a skill, `/plan`, `/learn`, `/init`,
+    /// `/blueprint`) became, for a stored message that shows the command
+    /// instead. Nil for any other, whose stored text may hold a compression
+    /// summary or a placeholder (`describe_skill_invocation`).
+    public static func expandedPrompt(of message: TranscriptMessage) -> String? {
+        guard message.raw["display_content"] != nil, let prompt = message.raw["content"]?.stringValue,
+            ["[IMPORTANT: The ", "[/plan ", "[/learn] ", "[/init] ", "Set up the '"].contains(where: prompt.hasPrefix)
+        else { return nil }
+        return prompt
     }
 
     /// True for Hermes's `/queue` subcommands (and a bare `/queue`), which
