@@ -111,7 +111,7 @@ struct PushPreviewTests {
         #expect(category(approval("ls", answerable: false)) == nil)
         #expect(category(approval("", detail: "Do it?")) == nil)
         #expect(category(approval("ls" + String(repeating: " \t\u{a0}", count: 60) + "; rm -rf /")) == .approvalDenyOnly)
-        for hidden in ["date +%s", "ls " + String(repeating: "#\r\n", count: 20) + "rm x", "ls \u{202e}x", "ls\u{2800}x"] {
+        for hidden in ["date +%s", "ls " + String(repeating: "#\r\n", count: 20) + "rm x", "ls \u{202e}x", "ls\u{2800}x", "a\u{200d}b"] {
             #expect(category(approval(hidden)) == .approvalDenyOnly)
         }
     }
@@ -266,13 +266,18 @@ struct PushAnswerTests {
         #expect(h.sent("request.answer").first?["result"]?["choice"] == "deny")
     }
 
-    @Test func aDifferentWaitingCommandIsNeverAnswered() async throws {
+    @Test func anotherRequestIsNeverAnswered() async throws {
         let h = try await harness(); defer { h.stop() }
-        h.calls.resume(with: Self.waiting("rm -rf /"))
+        // The same command, asked again.
+        h.calls.resume(with: Self.waiting("rm -rf build"))
         for answer in [PushAnswer.approve, .deny] {
-            let failure = await h.answer(answer, payload: try h.notification(Self.approval()))
+            let failure = await h.answer(answer, payload: try h.notification(Self.approval(id: "r0")))
             #expect(failure?.message == "This approval isn't waiting any more.")
         }
+        // The same request, but not the command that was shown.
+        h.calls.resume(with: Self.waiting("rm -rf /"))
+        let failure = await h.answer(.approve, payload: try h.notification(Self.approval()))
+        #expect(failure?.message.contains("more to check") == true)
         #expect(h.sent("request.answer").isEmpty)
     }
 

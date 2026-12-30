@@ -113,7 +113,7 @@ extension AppModel {
         guard let request = shown.match(in: handle.openApprovals) else {
             throw failure(answer, "This approval isn't waiting any more.")
         }
-        guard !approve || PushApprovalPreview.showsEverything(about: request) else {
+        guard !approve || shown.showsEverything(about: request) else {
             throw failure(answer, "There is more to check than the notification showed. Open Mercury to answer.")
         }
         let choice = approve ? "once" : "deny"

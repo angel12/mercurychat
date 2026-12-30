@@ -764,6 +764,7 @@ final class AppModel {
             // forgetting the server.
             try? tokenStore.deleteToken(for: parsed.endpoint)
             insecureAllowedServers.removeAll { $0 == parsed.endpoint.key }
+            lentAuthenticators[parsed.endpoint.key] = nil
             if endpoint?.key == parsed.endpoint.key { disconnect() }
             // After disconnect, which saves the open drafts.
             draftStore?.removeAll(server: parsed.endpoint.key)

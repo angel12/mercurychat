@@ -53,7 +53,10 @@ struct PushPreviewPresentation: Equatable {
     /// iOS may drop from a notification's text.
     static func isEasyToRead(_ command: String) -> Bool {
         command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count <= 12
-            && command.range(of: #"%|\s{24,}|\t{4,}|\p{Cf}|[\u2800\u3164\u115F\u1160\uFFA0]"#, options: .regularExpression) == nil
+            // NSString: String skips a match inside a combined character.
+            && (command as NSString).range(
+                of: #"%|\s{24,}|\t{4,}|\p{Cf}|[\u2800\u3164\u115F\u1160\uFFA0]"#, options: .regularExpression
+            ).location == NSNotFound
     }
 }
 
