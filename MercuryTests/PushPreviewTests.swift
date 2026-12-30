@@ -89,8 +89,8 @@ struct PushPreviewTests {
         _ command: String, detail: String = "", complete: Bool = true, answerable: Bool = true
     ) -> PushPreview {
         .approval(PushApprovalPreview(
-            sessionTitle: "Release", sessionID: "s1", command: command, detail: detail, isComplete: complete,
-            isAnswerable: answerable))
+            sessionTitle: "Release", sessionID: "s1", requestID: "r1", command: command, detail: detail,
+            isComplete: complete, isAnswerable: answerable))
     }
 
     @Test func anApprovalShowsItsCommandAndButtons() {
@@ -111,7 +111,9 @@ struct PushPreviewTests {
         #expect(category(approval("ls", answerable: false)) == nil)
         #expect(category(approval("", detail: "Do it?")) == nil)
         #expect(category(approval("ls" + String(repeating: " \t\u{a0}", count: 60) + "; rm -rf /")) == .approvalDenyOnly)
-        #expect(category(approval("date +%s")) == .approvalDenyOnly)
+        for hidden in ["date +%s", "ls " + String(repeating: "#\r\n", count: 20) + "rm x", "ls \u{202e}x", "ls\u{2800}x"] {
+            #expect(category(approval(hidden)) == .approvalDenyOnly)
+        }
     }
 
     @Test func onlyAFinishedReplyCanBeAnswered() {
@@ -229,8 +231,10 @@ struct PushAnswerTests {
             rest: rest, key: try #require(try keys.key(forDeviceID: device)), device: device)
     }
 
-    private static func approval(_ command: String = "rm -rf build", complete: Bool = true) -> JSONValue {
-        ["session_id": "s1", "command": .string(command), "complete": .bool(complete), "answerable": true]
+    private static func approval(
+        _ command: String = "rm -rf build", id: String = "r1", complete: Bool = true
+    ) -> JSONValue {
+        ["session_id": "s1", "request_id": .string(id), "command": .string(command), "complete": .bool(complete), "answerable": true]
     }
 
     private static func waiting(_ command: String, _ extra: [String: JSONValue] = [:]) -> [String: JSONValue] {
@@ -297,11 +301,11 @@ struct PushAnswerTests {
             "prompts": [["kind": "approval", "prompt_id": "p1", "command": "rm -rf build", "execution_generation": 2]],
         ])
         h.calls.reply(.result(["status": "resolved"]))
-        #expect(await h.answer(.approve, payload: try h.notification(Self.approval())) == nil)
+        #expect(await h.answer(.approve, payload: try h.notification(Self.approval(id: "p1"))) == nil)
         let answer = try #require(h.sent("approval.respond").first)
         #expect(answer["prompt_id"] == "p1" && answer["choice"] == "once" && answer["execution_generation"] == 2)
         h.calls.reply(.result(["status": "already_resolved"]))
-        let late = await h.answer(.approve, payload: try h.notification(Self.approval()))
+        let late = await h.answer(.approve, payload: try h.notification(Self.approval(id: "p1")))
         #expect(late?.message == "This approval isn't waiting any more.")
     }
 
@@ -345,6 +349,10 @@ struct PushAnswerTests {
         let payload = try h.notification(["session_id": "s1", "text": "Done."], kind: "response_ready")
         let failure = await h.answer(.reply("ship it"), payload: payload)
         #expect(failure?.title == "Reply not sent" && failure?.message.contains("“ship it”") == true)
+        // Hermes may have queued it: sending it again could run it twice.
+        h.calls.reply(.error(code: 5000, message: "no", data: ["reason": "SESSION_OWNER_UNCONFIRMED"]))
+        let unsure = await h.answer(.reply("ship it"), payload: payload)
+        #expect(unsure?.message.contains("Check the chat") == true)
     }
 
     @Test func withoutASavedSignInNothingIsSent() async throws {

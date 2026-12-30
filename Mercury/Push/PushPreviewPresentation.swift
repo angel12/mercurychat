@@ -49,11 +49,11 @@ struct PushPreviewPresentation: Equatable {
     }
 
     /// False for a command iOS might not show whole or as it is: many lines, text pushed out of view
-    /// by a run of spaces, or a percent sign, which iOS may drop from a notification's text.
+    /// by a run of spaces, characters that draw nothing or reorder others, or a percent sign, which
+    /// iOS may drop from a notification's text.
     static func isEasyToRead(_ command: String) -> Bool {
-        command.split(separator: "\n", omittingEmptySubsequences: false).count <= 12
-            && !command.contains("%")
-            && command.range(of: #"[^\S\n]{24,}|\t{4,}"#, options: .regularExpression) == nil
+        command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count <= 12
+            && command.range(of: #"%|\s{24,}|\t{4,}|\p{Cf}|[\u2800\u3164\u115F\u1160\uFFA0]"#, options: .regularExpression) == nil
     }
 }
 

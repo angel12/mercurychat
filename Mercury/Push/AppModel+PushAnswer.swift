@@ -90,7 +90,9 @@ extension AppModel {
                 }
                 do {
                     _ = try await connection.submit(sessionID: handle.runtimeID, text: text)
-                } catch HermesError.rpcError {
+                } catch let error as HermesError
+                    where error.isRefusal && error.rpcReason != HermesError.RefusalReason.sessionOwnerUnconfirmed
+                {
                     throw Self.failure(answer, "Hermes didn't take it. Open Mercury to try again.")
                 } catch {
                     throw Self.failure(
@@ -168,5 +170,11 @@ extension AppModel {
         }
         // The stream ended: out of time.
         throw failure(answer, "Couldn't reach Hermes. Open Mercury to try again.")
+    }
+}
+
+extension HermesError {
+    fileprivate var isRefusal: Bool {
+        if case .rpcError = self { true } else { false }
     }
 }
