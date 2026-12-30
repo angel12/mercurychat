@@ -16,6 +16,10 @@
             }
         }
 
+        /// Set as the app starts. Unlike `model`, there even when iOS launches the app in the
+        /// background, without a window, for a notification action.
+        static weak var launchedModel: AppModel?
+
         /// A tap that arrived before `model` was set (cold launch); latest wins.
         private var pendingPayload: PushPayload?
 
@@ -24,7 +28,9 @@
             didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
         ) -> Bool {
             UNUserNotificationCenter.current().delegate = self
-            SystemVoiceNotificationCenter.registerCategories()
+            // One call: it replaces every category registered before.
+            UNUserNotificationCenter.current().setNotificationCategories(
+                PushNotificationActions.categories.union([SystemVoiceNotificationCenter.category]))
             return true
         }
 
@@ -74,6 +80,17 @@
             }
             let payload = PushPayload(userInfo: info)
             nonisolated(unsafe) let done = completionHandler
+            if let payload, let answer = PushNotificationActions.answer(to: response) {
+                // The buttons and the reply come in here; iOS keeps the app running until `done`.
+                nonisolated(unsafe) let userInfo = info
+                Task { @MainActor in
+                    if let failure = await Self.launchedModel?.answerPush(answer, payload: payload) {
+                        await PushNotificationActions.post(failure, userInfo: userInfo)
+                    }
+                    done()
+                }
+                return
+            }
             Task { @MainActor in
                 // Acknowledge right away; routing may wait for a connection or a server switch.
                 if let payload { Task { await self.open(payload) } }

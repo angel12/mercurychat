@@ -32,6 +32,9 @@ struct MercuryApp: App {
         }
         // Shortcuts and Siri reach the voice conversation through this.
         VoiceIntentBridge.shared = model
+        #if os(iOS) || os(visionOS)
+            AppDelegate.launchedModel = model
+        #endif
         #if os(macOS)
             let hotKeys = VoiceHotKeyController(
                 store: VoiceHotKeyStore(defaults: .standard), registrar: CarbonHotKeyRegistrar())

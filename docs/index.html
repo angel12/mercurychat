@@ -238,7 +238,7 @@ It connects to the Hermes Agent server you choose. You do not need a Mercury Cha
 
 <div class="summary">
 <ul>
-  <li>If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.</li>
+  <li>If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notifications in transit, whose commands and replies it can't read (see below); nothing else is transmitted to the developer.</li>
   <li>Mercury Chat contains <strong>no</strong> analytics, advertising, tracking, or crash-reporting services, and no third-party SDKs of any kind.</li>
   <li>Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.</li>
   <li>Mercury Chat saves credentials in the device Keychain and server addresses in app preferences. Messages you haven't sent yet are saved on your device.</li>
@@ -286,9 +286,9 @@ It connects to the Hermes Agent server you choose. You do not need a Mercury Cha
       <td>So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server</td>
     </tr>
     <tr>
-      <td>The push installation ID and secret, and a pairing record for each paired profile</td>
+      <td>The push installation ID and secret, a pairing record for each paired profile, and the key that decrypts its notifications</td>
       <td>Device Keychain</td>
-      <td>To authenticate to the Mercury Push relay and manage pairings with your server</td>
+      <td>To authenticate to the Mercury Push relay, manage pairings with your server and show commands and replies in notifications</td>
     </tr>
   </tbody>
 </table>
@@ -343,7 +343,7 @@ this one.</p>
 <ul>
   <li>Your device's Apple push token is sent to the Mercury Push relay at <code>mpns.angelsolutionsnm.com</code>, which is operated by the developer; the relay gives the app an installation ID and secret. For each profile you turn on, your Hermes server pairs with the relay under a label made of the profile's name and the server's hostname (for example <code>coder@my-mac</code>). Your Hermes server keeps a matching record and sends notifications through the relay.</li>
   <li>The relay sees the IP addresses of your device and of your Hermes server when they connect to it, and uses them for rate limiting.</li>
-  <li>Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. Your conversations never go to the relay or to Apple.</li>
+  <li>Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. If <strong>Show commands and replies</strong> is on (it is by default), an approval also carries its command and session title, and a finished reply carries its first few hundred characters. Your Hermes server encrypts these with a key that only it and your device hold, so neither the relay nor Apple can read them. Your device decrypts them to show the notification. Turn the switch off in <strong>Notifications</strong> and your server stops adding them.</li>
   <li>The installation ID, its secret, and the pairing records are stored in the device Keychain (<code>kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly</code>, never synchronized).</li>
   <li>Turning notifications off requests removal of each pairing. If the server cannot confirm removal, notifications may still arrive. Mercury shows pending removals in notification settings and retries when it reconnects. You can also retry there manually. The relay deletes installations that have no pairings, and ones idle for 90 days.</li>
 </ul>

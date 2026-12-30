@@ -13,6 +13,8 @@ struct ServerPushSettings: Codable, Equatable, Sendable {
     /// Which sessions notify this device: every session, only ones it started or messaged, or those
     /// plus the others while the user is away from their computer.
     var sessionScope = PushSessionScope.all
+    /// Commands and replies in notifications, encrypted for this device, with buttons to answer.
+    var showsPreviews = true
 }
 
 // In an extension so the memberwise initializer survives.
@@ -27,7 +29,8 @@ extension ServerPushSettings {
             pendingRevocations: try container.decodeIfPresent([String: String].self, forKey: .pendingRevocations) ?? [:],
             preferences: try container.decodeIfPresent(PushPreferences.self, forKey: .preferences)
                 ?? PushPreferences(),
-            sessionScope: try container.decodeIfPresent(PushSessionScope.self, forKey: .sessionScope) ?? .all)
+            sessionScope: try container.decodeIfPresent(PushSessionScope.self, forKey: .sessionScope) ?? .all,
+            showsPreviews: try container.decodeIfPresent(Bool.self, forKey: .showsPreviews) ?? true)
     }
 }
 

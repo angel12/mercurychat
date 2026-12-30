@@ -8,7 +8,7 @@ This policy explains what Mercury Chat stores, what it sends, and where it sends
 
 ## The short version
 
-- If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notification text in transit (see below); nothing else is transmitted to the developer.
+- If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notifications in transit, whose commands and replies it can't read (see below); nothing else is transmitted to the developer.
 - Mercury Chat contains **no** analytics, advertising, tracking, or crash-reporting services, and no
   third-party SDKs of any kind.
 - Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.
@@ -26,7 +26,7 @@ Mercury Chat stores the following information on your device.
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
 | Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
 | Messages you haven't sent yet, with their attached files and quoted reply | The app's own storage, not included in device backups | So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server |
-| The push installation ID and secret, and a pairing record for each paired profile | Device Keychain | To authenticate to the Mercury Push relay and manage pairings with your server |
+| The push installation ID and secret, a pairing record for each paired profile, and the key that decrypts its notifications | Device Keychain | To authenticate to the Mercury Push relay, manage pairings with your server and show commands and replies in notifications |
 
 Keychain items are written with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: they are
 available only after the device has been unlocked once, and they are **not** synchronized to iCloud
@@ -81,7 +81,7 @@ Push notifications are off until you turn them on in **Notifications**. When the
 
 - Your device's Apple push token is sent to the Mercury Push relay at `mpns.angelsolutionsnm.com`, which is operated by the developer; the relay gives the app an installation ID and secret. For each profile you turn on, your Hermes server pairs with the relay under a label made of the profile's name and the server's hostname (for example `coder@my-mac`). Your Hermes server keeps a matching record and sends notifications through the relay.
 - The relay sees the IP addresses of your device and of your Hermes server when they connect to it, and uses them for rate limiting.
-- Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. Your conversations never go to the relay or to Apple.
+- Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. If **Show commands and replies** is on (it is by default), an approval also carries its command and session title, and a finished reply carries its first few hundred characters. Your Hermes server encrypts these with a key that only it and your device hold, so neither the relay nor Apple can read them. Your device decrypts them to show the notification. Turn the switch off in **Notifications** and your server stops adding them.
 - The installation ID, its secret, and the pairing records are stored in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synchronized).
 - Turning notifications off requests removal of each pairing. If the server cannot confirm removal, notifications may still arrive. Mercury shows pending removals in notification settings and retries when it reconnects. You can also retry there manually. The relay deletes installations that have no pairings, and ones idle for 90 days.
 
