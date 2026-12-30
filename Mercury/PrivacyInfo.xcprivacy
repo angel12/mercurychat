@@ -28,7 +28,8 @@
 		<dict>
 			<!-- UserDefaults: the app's own settings (saved servers, last
 			     server, servers allowed over plaintext HTTP). Read and written
-			     only by this app; there is no app group. MercuryKit declares
+			     only by this app: its app group holds shared files, not
+			     defaults. MercuryKit declares
 			     its own API use in its package's manifest. -->
 			<key>NSPrivacyAccessedAPIType</key>
 			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>

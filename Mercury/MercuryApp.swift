@@ -22,7 +22,11 @@ struct MercuryApp: App {
 
     init() {
         MediaClipCache.removeLocalCopies()
-        let model = AppModel(draftStore: .live())
+        #if os(iOS)
+            let model = AppModel(draftStore: .live(), shareInbox: .live())
+        #else
+            let model = AppModel(draftStore: .live())
+        #endif
         _model = State(initialValue: model)
         NotificationCenter.default.addObserver(
             forName: Self.willTerminate, object: nil, queue: nil

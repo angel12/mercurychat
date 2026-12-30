@@ -215,7 +215,7 @@ final class AppModel {
         windows.append(WeakWindowNavigation(navigation: navigation))
     }
 
-    private var liveWindows: [WindowNavigation] {
+    var liveWindows: [WindowNavigation] {
         windows.compactMap(\.navigation)
     }
 
@@ -465,9 +465,15 @@ final class AppModel {
         }
     }
 
-    private func saveDrafts() {
-        guard let draftStore, let draftServer else { return }
+    /// `completion` gets true once every draft is on disk, or when drafts
+    /// aren't saved at all.
+    func saveDrafts(completion: (@MainActor (Bool) -> Void)? = nil) {
+        guard let draftStore, let draftServer else {
+            completion?(draftStore == nil)
+            return
+        }
         draftStore.save(draftsToSave, server: draftServer) { [weak self] saved in
+            completion?(saved)
             guard let self, self.draftServer == draftServer else { return }
             if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }
         }
@@ -487,6 +493,14 @@ final class AppModel {
     private func wouldLose(_ draft: ChatController.Draft) -> Bool {
         !draft.isEmpty && (draftStore == nil || draftSaveFailed || draft.attachments.isBusyPreparing)
     }
+
+    // MARK: Shared from other apps (AppModel+Share)
+
+    @ObservationIgnored let shareInbox: ShareInbox?
+    /// Already in a composer, though perhaps not yet out of the inbox.
+    @ObservationIgnored var placedShares: Set<UUID> = []
+    /// "Not Now", until the app is next opened.
+    @ObservationIgnored var sharesDeferred = false
 
     // MARK: Voice conversation (spec §1)
 
@@ -716,10 +730,13 @@ final class AppModel {
         tokenStore: KeychainTokenStore = KeychainTokenStore(service: AppModel.keychainService),
         push: PushCoordinator? = nil,
         defaults: UserDefaults = .standard,
-        draftStore: DraftStore? = nil
+        draftStore: DraftStore? = nil,
+        shareInbox: ShareInbox? = nil
     ) {
         self.tokenStore = tokenStore
         self.draftStore = draftStore
+        self.shareInbox = shareInbox
+        shareInbox?.removeAbandoned()
         self.defaults = defaults
         self.savedServers = (try? JSONDecoder().decode(
             [SavedServer].self, from: defaults.data(forKey: "savedServers") ?? Data())) ?? []
@@ -1298,6 +1315,7 @@ final class AppModel {
 
     func appEnteredBackground() {
         wasInBackground = true
+        sharesDeferred = false
         beginBackgroundRunTime()
         voicePromptNotifier.appEnteredBackground()
     }
@@ -2423,6 +2441,10 @@ struct BranchFailure: Identifiable {
 @Observable
 final class WindowNavigation {
     var route: AppModel.Route?
+    /// Something another app shared, while this window asks where it goes.
+    var shareOffer: ShareInbox.Share?
+    /// The one going to the chat this window is opening.
+    var incomingShare: IncomingShare?
 
     init(route: AppModel.Route? = nil) {
         self.route = route

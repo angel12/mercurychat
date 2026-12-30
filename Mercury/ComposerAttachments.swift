@@ -46,10 +46,10 @@ final class ComposerAttachments {
     /// One cap for every input path (picker, paste, drop, file importer). The
     /// photo picker's `maxSelectionCount` is derived from it and the current
     /// tray count, so the two can't drift.
-    static let maxAttachments = 5
+    static let maxAttachments = ShareInbox.maxFiles
 
     /// Local memory budget for reading a source file before preparation.
-    static let maxSourceFileBytes = 60 * 1024 * 1024
+    static let maxSourceFileBytes = ShareInbox.maxFileBytes
 
     /// Apply the stricter local PDF limit before and during the read.
     static let maxPDFBytes = 50 * 1024 * 1024

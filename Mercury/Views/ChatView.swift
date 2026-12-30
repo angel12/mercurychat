@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// The heart of the app: one session's streaming transcript + composer.
 struct ChatView: View {
     @Environment(AppModel.self) private var model
+    @Environment(WindowNavigation.self) private var navigation
     let mode: ChatController.Mode
     /// Set when this chat is a bot's canonical Bot Chat: pins the profile
     /// (create mode would otherwise fall back to the sidebar's selected
@@ -22,6 +23,8 @@ struct ChatView: View {
     }
 
     @State private var controller: ChatController?
+    /// The first open is over, so the composer has its draft back.
+    @State private var hasOpened = false
     /// One shared sheet slot — stacked SwiftUI sheets fault.
     @State private var activeSheet: ChatSheet?
 
@@ -51,12 +54,17 @@ struct ChatView: View {
             chat.isCanonicalBotChat = botContext != nil
             controller = chat
             await chat.begin(mode)
+            hasOpened = true
             if botContext?.kickoff == true {
                 await chat.sendKickoffIfFresh()
             }
         }
         .onDisappear {
             if let controller { model.closeChat(controller) }
+        }
+        .onChange(of: hasOpened ? navigation.incomingShare?.share.id : nil) { _, incoming in
+            guard incoming != nil, let controller else { return }
+            Task { await model.deliverShare(to: controller, in: navigation) }
         }
         .onChange(of: pendingSheets, initial: true) { _, pending in
             activeSheet = ChatSheet.next(current: activeSheet, pending: pending)

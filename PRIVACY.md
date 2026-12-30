@@ -1,6 +1,6 @@
 # Privacy Policy for Mercury Chat
 
-**Last updated:** December 29, 2026
+**Last updated:** December 30, 2026
 
 Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.
 
@@ -26,6 +26,7 @@ Mercury Chat stores the following information on your device.
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
 | Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
 | Messages you haven't sent yet, with their attached files and quoted reply | The app's own storage, not included in device backups | So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server |
+| Text, links and files you share to Mercury Chat from another app | A folder shared by Mercury Chat and its share extension, not included in device backups | So you can choose a chat for them when you open the app. Moved into the message you're writing once you choose, or deleted when you choose Delete |
 | The push installation ID and secret, a pairing record for each paired profile, and the key that decrypts its notifications | Device Keychain | To authenticate to the Mercury Push relay, manage pairings with your server and show commands and replies in notifications |
 
 Keychain items are written with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: they are
@@ -45,8 +46,8 @@ its address from app preferences, along with the drafts you left there. Deleting
 When you use Mercury Chat, your Hermes Agent server receives the following information.
 
 - The prompts and messages you type.
-- Images you attach to a message (chosen from your photo library or files, pasted, or dragged
-  in). Mercury Chat resizes large images before sending; attached images are held in memory only
+- Images you attach to a message (chosen from your photo library or files, pasted, dragged
+  in, or shared from another app). Mercury Chat resizes large images before sending; attached images are held in memory only
   and are not archived on your device.
 - Authentication credentials (a token, a username and password, or an OAuth authorization result).
 - Session, profile, and project selections, and control actions such as interrupting, renaming,

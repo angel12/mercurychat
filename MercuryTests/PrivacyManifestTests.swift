@@ -5,7 +5,7 @@ import Testing
 /// API without declaring it in the app's own PrivacyInfo.xcprivacy. The app's
 /// only such use is UserDefaults for its own settings (saved servers, last
 /// server, the allowed-plaintext list) — reason CA92.1, data read and written
-/// only by this app (there is no app group). MercuryKit ships its own manifest
+/// only by this app (its app group holds shared files, not defaults). MercuryKit ships its own manifest
 /// for its systemUptime use, so that is deliberately not declared here.
 @Suite("Privacy manifest")
 struct PrivacyManifestTests {
@@ -71,7 +71,7 @@ struct PrivacyManifestTests {
             "NSPrivacyAccessedAPICategoryActiveKeyboards": ["activeInputModes"],
         ]
         // ChatCore links statically into the app, so its code counts too.
-        let roots = ["Mercury", "Shared", "MercuryWidgets", "Packages/MercuryCore/Sources"]
+        let roots = ["Mercury", "Shared", "MercuryWidgets", "MercuryShare", "Packages/MercuryCore/Sources"]
         let sources = try roots.flatMap { root in
             let paths = try FileManager.default
                 .subpathsOfDirectory(atPath: Self.repoRoot.appending(path: root).path)
