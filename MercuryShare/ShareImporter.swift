@@ -71,7 +71,10 @@ struct ShareImporter {
         let texts = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         var kept: [String] = []
         for text in texts where !text.isEmpty && !kept.contains(text) {
-            if isLink(text), texts.contains(where: { !isLink($0) && $0.contains(text) }) { continue }
+            // Whole words: one link can be the start of another.
+            if isLink(text), texts.contains(where: {
+                !isLink($0) && $0.split(whereSeparator: \.isWhitespace).contains { $0 == text }
+            }) { continue }
             kept.append(text)
         }
         return kept.joined(separator: "\n")

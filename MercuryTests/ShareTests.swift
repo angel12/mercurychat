@@ -90,6 +90,7 @@ struct ShareTests {
         #expect(outcome.share.files.isEmpty && outcome.problems.isEmpty)
         #expect(ShareImporter.joined(["https://a.b", " See https://a.b \n", ""]) == "See https://a.b")
         #expect(ShareImporter.joined(["Meeting notes", "Meeting", "Meeting"]) == "Meeting notes\nMeeting")
+        #expect(ShareImporter.joined(["Not https://a.b/12", "https://a.b/1"]) == "Not https://a.b/12\nhttps://a.b/1")
     }
 
     @Test func sharedTextIsTextAndATextFileIsAFile() async throws {
@@ -283,15 +284,20 @@ struct ShareTests {
         let open = try await chat(model, "a")
         await model.deliverShare(to: open, in: navigation)
         #expect(open.composerText == "words")
-        try? await Task.sleep(for: .milliseconds(200))
+        model.appWillTerminate()
         #expect(inbox.pending() == [share])
+        // Sent or cleared before it was ever saved: still not on disk.
+        open.composerText = ""
+        model.appWillTerminate()
+        #expect(inbox.pending() == [share])
+        open.composerText = "words"
         // It's in the composer, so this run doesn't ask about it again.
         model.offerShare(in: navigation)
         #expect(navigation.shareOffer == nil)
         // A later save that works lets it go.
         try FileManager.default.removeItem(at: root.appending(path: "drafts"))
-        model.appLeavingForeground()
-        #expect(await eventually { inbox.pending().isEmpty })
+        model.appWillTerminate()
+        #expect(inbox.pending().isEmpty)
     }
 
     @Test func aChatClosedBeforeTheFilesAreReadyTakesNothing() async throws {

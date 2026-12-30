@@ -468,9 +468,9 @@ final class AppModel {
     func saveDrafts() {
         guard let draftStore, let draftServer else { return }
         let placed = placedShares
-        draftStore.save(draftsToSave, server: draftServer) { [shareInbox] failed in
+        draftStore.save(draftsToSave, server: draftServer) { [shareInbox] onDisk in
             // The inbox has the only other copy of what these drafts got.
-            for (share, draft) in placed where !failed.contains(draft) { shareInbox?.remove(share) }
+            for (share, draft) in placed where onDisk.contains(draft) { shareInbox?.remove(share) }
         } completion: { [weak self] saved in
             guard let self, self.draftServer == draftServer else { return }
             if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }

@@ -54,11 +54,11 @@ final class DraftStore: @unchecked Sendable {
     }
 
     /// Make the server's saved drafts these. `written` runs right after, on
-    /// the store's queue, with the drafts that couldn't be written;
+    /// the store's queue, with the drafts now on disk;
     /// `completion` gets false when there were some.
     func save(
         _ drafts: [(record: Record, attachments: [PendingAttachment])], server: String,
-        written: @escaping @Sendable (_ failed: Set<UUID>) -> Void = { _ in },
+        written: @escaping @Sendable (_ onDisk: Set<UUID>) -> Void = { _ in },
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         queue.async {
@@ -81,7 +81,7 @@ final class DraftStore: @unchecked Sendable {
                 if !FileManager.default.fileExists(atPath: folder.path) { known.removeValue(forKey: id) }
             }
             self.known[server] = known
-            written(failed)
+            written(Set(drafts.map(\.record.id)).subtracting(failed))
             let saved = failed.isEmpty
             Task { @MainActor in completion(saved) }
         }
