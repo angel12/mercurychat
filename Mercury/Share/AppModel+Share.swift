@@ -11,13 +11,16 @@ extension AppModel {
     /// Ask in this window which chat gets the oldest waiting share.
     func offerShare(in navigation: WindowNavigation) {
         guard let shareInbox, isConnected, !sharesDeferred, navigation.shareOffer == nil,
-            !liveWindows.contains(where: { $0.shareOffer != nil })
+            !liveWindows.contains(where: { $0.shareOffer != nil }),
+            // One still going to its chat comes first: another choice here
+            // would take the user away from it.
+            arrivingShares.isEmpty, navigation.incomingShare == nil || navigation.incomingShare?.route != navigation.route
         else { return }
         let onItsWay = liveWindows.compactMap { window in
             window.route == window.incomingShare?.route ? window.incomingShare?.share.id : nil
         }
         guard let offer = shareInbox.pending().first(where: {
-            placedShares[$0.id] == nil && !arrivingShares.contains($0.id) && !onItsWay.contains($0.id)
+            placedShares[$0.id] == nil && !onItsWay.contains($0.id)
         }) else { return }
         // The chat it was meant for was left before it opened.
         for window in liveWindows where window.incomingShare?.share.id == offer.id { window.incomingShare = nil }

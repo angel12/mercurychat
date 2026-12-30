@@ -202,7 +202,8 @@ struct ShareTests {
         let route = AppModel.Route.session(try session("a"))
         model.sendShare(to: route, in: navigation)
         #expect(navigation.route == route && navigation.shareOffer == nil)
-        // On its way, so it isn't offered again.
+        // Until it's there, neither it nor a newer one is offered.
+        let newer = try add("newer")
         model.offerShare(in: navigation)
         #expect(navigation.shareOffer == nil)
 
@@ -214,7 +215,7 @@ struct ShareTests {
         #expect(opened.store.items.isEmpty)
         // Gone with the save itself, so quitting now can't repeat it.
         model.appWillTerminate()
-        #expect(inbox.pending().isEmpty)
+        #expect(inbox.pending() == [newer] && navigation.shareOffer == newer)
     }
 
     @Test func aShareTheUserWalkedAwayFromIsOfferedAgain() async throws {
