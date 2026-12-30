@@ -1922,6 +1922,8 @@ final class ChatController: Identifiable {
         switch command.name {
         case "undo":
             try await undo(command, runtimeID: runtimeID)
+        case "retry":
+            try await retryLast(command, runtimeID: runtimeID)
         case "stop":
             let wasRunning = store.running
             var failure: Error?
@@ -1977,25 +1979,91 @@ final class ChatController: Identifiable {
             store.appendNotice("Usage: /undo [number of messages]")
             return
         }
+        guard let undone = try await rewind(turns, for: command, runtimeID: runtimeID) else {
+            store.appendNotice(turns == 1 ? "Nothing to undo." : "This chat has fewer than \(turns) messages to undo.")
+            return
+        }
+        await handBack(undone)
+    }
+
+    /// `/retry`: take back the newest message and what followed it, and send
+    /// it again. One that never went through is just sent.
+    private func retryLast(_ command: SlashCommand, runtimeID: String) async throws {
+        guard command.arg.isEmpty else {
+            store.appendNotice("Usage: /retry (sends your last message again)")
+            return
+        }
+        // Refused here, before anything is removed. The server may know of a
+        // newer message, so what comes back is checked too.
+        let last = store.items.reversed().lazy.compactMap { item -> UserMessage? in
+            if case .user(let message) = item { return message }
+            return nil
+        }.first
+        if let last {
+            if last.sendState == .failed {
+                await retrySend(messageID: last.id)
+                return
+            }
+            if last.sendState == .unconfirmed {
+                store.appendNotice("Your last message may still be on its way, so it wasn't sent again.")
+                return
+            }
+            if last.sendState == .sending || store.waitingRow(forEcho: last.id) != nil {
+                store.appendNotice("Your last message hasn't run yet, so there's nothing to retry.")
+                return
+            }
+            if !last.attachments.isEmpty {
+                store.appendNotice(
+                    "/retry can't send files again. To resend this message, run /undo and attach them again.")
+                return
+            }
+        }
+        guard let undone = try await rewind(1, for: command, runtimeID: runtimeID) else {
+            store.appendNotice("Nothing to retry.")
+            return
+        }
+        let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
+        // More than one: an unanswered /undo's, not the last message.
+        guard undone.turns == 1, message.attachments.isEmpty, !message.text.isEmpty else {
+            await handBack(undone)
+            return
+        }
+        await reloadHistory(notice: "Sending your last message again. Files the agent changed stay as they are.")
+        let replyTo = undone.message.replyTo
+        // A skill's row shows the command that was typed: run that again.
+        if undone.message.raw["display_content"] != nil, let typed = SlashCommand(message.text),
+            !AuthorityCommands.handled.contains(typed.name)
+        {
+            // If it fails, it's a failed message: nothing else holds its text.
+            await Self.$isCommandRetry.withValue(true) {
+                await runSlash(typed, attachments: [], replyTo: replyTo)
+            }
+            return
+        }
+        let echoID = store.appendUserMessage(message.text, state: .sending, replyTo: replyTo)
+        await dispatch(text: message.text, echoID: echoID)
+    }
+
+    private func rewind(_ turns: Int, for command: SlashCommand, runtimeID: String) async throws -> RewoundTurns? {
         guard let storedID else { throw HermesError.notConnected }
-        let undone: RewoundTurns?
         do {
-            undone = try await connection.rewindTurns(
+            return try await connection.rewindTurns(
                 sessionID: runtimeID, storedID: storedID, turns: turns, profile: effectiveProfile ?? profile)
         } catch let error as HermesError {
             switch error {
             case .timeout, .connectionClosed:
                 // The next /undo asks after this one first (`rewindTurns`).
                 store.appendNotice(
-                    "The connection dropped during /undo, so it may have gone through. If the message is gone, run /undo again before sending anything to get its text back.")
+                    "The connection dropped during /\(command.name), so it may have gone through. If the message is gone, run /undo \(command.name == "undo" ? "again " : "")before sending anything to get its text back.")
             default: break
             }
             throw error
         }
-        guard let undone else {
-            store.appendNotice(turns == 1 ? "Nothing to undo." : "This chat has fewer than \(turns) messages to undo.")
-            return
-        }
+    }
+
+    /// Reload without the messages a rewind removed, and put the oldest of
+    /// them in the composer.
+    private func handBack(_ undone: RewoundTurns) async {
         let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
         var notice =
             undone.turns == 1

@@ -8,7 +8,8 @@ import MercuryKit
 public enum AuthorityCommands {
     /// Refused commands Chat runs itself, aliases included.
     public static let handled: Set<String> = [
-        "new", "reset", "model", "btw", "undo", "stop", "steer", "s", "queue", "q", "compress", "compact",
+        "new", "reset", "model", "btw", "undo", "retry", "stop", "steer", "s", "queue", "q", "compress",
+        "compact",
     ]
 
     /// `completions` for `typed`, without the commands in `refused` that Chat
