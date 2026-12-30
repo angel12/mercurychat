@@ -140,7 +140,7 @@ extension AppModel {
         guard let authenticator = borrowAuthenticator(for: endpoint) else {
             throw Self.failure(answer, "Open Mercury and sign in to the server first.")
         }
-        defer { returnAuthenticator(for: endpoint) }
+        defer { returnAuthenticator(authenticator, for: endpoint) }
         let connection = HermesConnection(
             endpoint: endpoint, authenticator: authenticator, serverRequestPolicy: .chat,
             adoptsSessionAuthority: true, clientIdentity: Self.clientIdentity)

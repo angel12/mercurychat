@@ -983,7 +983,7 @@ final class AppModel {
 
     /// The sign-in for answering a notification from `endpoint`'s server: the connected one's when it
     /// is that server, so a token refresh is shared. Nil when there is no saved sign-in, or the user
-    /// hasn't agreed to use this server without encryption. Pair with `returnAuthenticator(for:)`.
+    /// hasn't agreed to use this server without encryption. Pair with `returnAuthenticator(_:for:)`.
     func borrowAuthenticator(for endpoint: ServerEndpoint) -> HermesAuthenticator? {
         guard !endpoint.isPlaintextNonLoopback || insecureAllowedServers.contains(endpoint.key) else { return nil }
         if let lent = lentAuthenticators[endpoint.key] {
@@ -1004,8 +1004,8 @@ final class AppModel {
         return authenticator
     }
 
-    func returnAuthenticator(for endpoint: ServerEndpoint) {
-        guard let lent = lentAuthenticators[endpoint.key] else { return }
+    func returnAuthenticator(_ authenticator: HermesAuthenticator, for endpoint: ServerEndpoint) {
+        guard let lent = lentAuthenticators[endpoint.key], lent.authenticator === authenticator else { return }
         if lent.borrowers == 1 {
             lentAuthenticators[endpoint.key] = nil
         } else {
