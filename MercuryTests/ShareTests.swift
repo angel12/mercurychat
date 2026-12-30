@@ -89,6 +89,7 @@ struct ShareTests {
         #expect(outcome.share.text == "An article\nhttps://example.com/a")
         #expect(outcome.share.files.isEmpty && outcome.problems.isEmpty)
         #expect(ShareImporter.joined(["https://a.b", " See https://a.b \n", ""]) == "See https://a.b")
+        #expect(ShareImporter.joined(["Meeting notes", "Meeting", "Meeting"]) == "Meeting notes\nMeeting")
     }
 
     @Test func sharedTextIsTextAndATextFileIsAFile() async throws {
@@ -210,7 +211,9 @@ struct ShareTests {
         #expect(opened.attachments.items.map(\.filename) == ["data.csv", "data.csv"])
         #expect(opened.attachments.items.first?.data == Data("data.csv".utf8))
         #expect(opened.store.items.isEmpty)
-        #expect(await eventually { inbox.pending().isEmpty })
+        // Gone with the save itself, so quitting now can't repeat it.
+        model.appWillTerminate()
+        #expect(inbox.pending().isEmpty)
     }
 
     @Test func aShareTheUserWalkedAwayFromIsOfferedAgain() async throws {
@@ -220,13 +223,13 @@ struct ShareTests {
         model.offerShare(in: navigation)
         model.sendShare(to: .session(try session("a")), in: navigation)
         navigation.route = .session(try session("b"))
+        model.routeChanged(in: navigation)
+        #expect(navigation.shareOffer == share && navigation.incomingShare == nil)
 
         let other = try await chat(model, "b")
         await model.deliverShare(to: other, in: navigation)
         #expect(other.composerText.isEmpty)
         #expect(inbox.pending() == [share])
-        model.offerShare(in: navigation)
-        #expect(navigation.shareOffer == share)
     }
 
     @Test func filesThatDoNotFitStayInTheInbox() async throws {

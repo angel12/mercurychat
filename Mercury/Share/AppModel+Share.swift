@@ -52,6 +52,13 @@ extension AppModel {
         navigation.route = route
     }
 
+    /// The user left the chosen chat before it had opened: ask again.
+    func routeChanged(in navigation: WindowNavigation) {
+        guard let incoming = navigation.incomingShare, incoming.route != navigation.route else { return }
+        navigation.incomingShare = nil
+        offerShare(in: navigation)
+    }
+
     /// Put the window's share in its chat's composer, for the user to send.
     /// Called once the chat has opened and brought back its own draft.
     func deliverShare(to chat: ChatController, in navigation: WindowNavigation) async {
@@ -67,8 +74,7 @@ extension AppModel {
             if chat.isInvalidated { offerShare(in: navigation) } else { sharesDeferred = true }
             return
         }
-        // Still connected, or the chat would have been closed.
-        placedShares[share.id] = draftServer ?? ""
+        placedShares[share.id] = chat.draftID
         saveDrafts()
         offerShare(in: navigation)
     }

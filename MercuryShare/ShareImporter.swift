@@ -62,13 +62,16 @@ struct ShareImporter {
         }
     }
 
-    /// One per line, without what another already says: apps often send a link
-    /// twice, alone and inside the caption.
+    /// One per line, each once. Apps often send a link twice, alone and in the
+    /// caption, so one a caption already has is left out too.
     static func joined(_ texts: [String]) -> String {
+        func isLink(_ text: String) -> Bool {
+            text.contains("://") && !text.contains(where: \.isWhitespace)
+        }
+        let texts = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         var kept: [String] = []
-        for text in texts.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !text.isEmpty {
-            if kept.contains(where: { $0.contains(text) }) { continue }
-            kept.removeAll { text.contains($0) }
+        for text in texts where !text.isEmpty && !kept.contains(text) {
+            if isLink(text), texts.contains(where: { !isLink($0) && $0.contains(text) }) { continue }
             kept.append(text)
         }
         return kept.joined(separator: "\n")

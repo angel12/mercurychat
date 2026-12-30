@@ -407,7 +407,7 @@ final class AppModel {
     private let draftStore: DraftStore?
     /// The server whose saved drafts `drafts` started from. Nil until they've
     /// loaded, so nothing saves over them before.
-    @ObservationIgnored private(set) var draftServer: String?
+    @ObservationIgnored private var draftServer: String?
     /// The last save failed, so a draft may exist only here.
     private var draftSaveFailed = false
     /// How long a draft's changes gather before they're saved.
@@ -467,14 +467,12 @@ final class AppModel {
 
     func saveDrafts() {
         guard let draftStore, let draftServer else { return }
-        let placed = placedShares.filter { $0.value == draftServer }.keys
-        draftStore.save(draftsToSave, server: draftServer) { [weak self] saved in
-            guard let self else { return }
-            // The inbox has the only other copy of what these drafts got. If
-            // they were lost with their server, it's offered again.
-            if saved { placed.forEach { self.shareInbox?.remove($0) } }
-            if saved || self.draftServer != draftServer { placed.forEach { self.placedShares[$0] = nil } }
-            guard self.draftServer == draftServer else { return }
+        let placed = placedShares
+        draftStore.save(draftsToSave, server: draftServer) { [shareInbox] failed in
+            // The inbox has the only other copy of what these drafts got.
+            for (share, draft) in placed where !failed.contains(draft) { shareInbox?.remove(share) }
+        } completion: { [weak self] saved in
+            guard let self, self.draftServer == draftServer else { return }
             if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }
         }
     }
@@ -499,8 +497,8 @@ final class AppModel {
     @ObservationIgnored let shareInbox: ShareInbox?
     /// Their files are being prepared for a composer.
     @ObservationIgnored var arrivingShares: Set<UUID> = []
-    /// In a composer but not in a saved draft yet, with the chat's server.
-    @ObservationIgnored var placedShares: [UUID: String] = [:]
+    /// Put in a composer on this connection, with the draft that has it.
+    @ObservationIgnored var placedShares: [UUID: UUID] = [:]
     /// Goes up when another app shares something while this one runs.
     var shareArrivals = 0
     /// "Not Now", until the app is next opened.
@@ -1192,6 +1190,7 @@ final class AppModel {
 
     func disconnect() {
         saveDrafts()
+        placedShares = [:]  // one whose draft couldn't be saved is offered again
         draftServer = nil
         draftSaveFailed = false
         connectGeneration += 1  // invalidate any in-flight connect()
