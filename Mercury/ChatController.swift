@@ -299,7 +299,7 @@ final class ChatController: Identifiable {
 
     /// What a closed chat's composer held, for the next chat on its session.
     struct Draft: Identifiable {
-        let id = UUID()
+        var id = UUID()
         var key: UnsentKey
         var text: String
         /// The tray itself, so a file still being prepared lands in it.
@@ -307,7 +307,9 @@ final class ChatController: Identifiable {
         var replyTo: ReplyTarget?
 
         /// Its file may have failed to prepare after the chat closed.
-        @MainActor var isEmpty: Bool {
+        @MainActor var isEmpty: Bool { Self.isEmpty(text, attachments) }
+
+        @MainActor static func isEmpty(_ text: String, _ attachments: ComposerAttachments) -> Bool {
             text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && attachments.items.isEmpty && !attachments.isBusyPreparing
         }
@@ -316,12 +318,15 @@ final class ChatController: Identifiable {
     /// Set by AppModel: takes the draft an earlier chat on this session left.
     @ObservationIgnored var claimDraft: ((ChatController) -> Draft?)?
 
+    /// The composer's draft keeps one id, so saving it again replaces it.
+    private(set) var draftID = UUID()
+
     /// The composer's unsent text and files; nil when it has neither.
     var draft: Draft? {
-        let draft = Draft(
-            key: unsentKey, text: composerText == textJustSent ? "" : composerText, attachments: attachments,
-            replyTo: replyTarget)
-        return draft.isEmpty ? nil : draft
+        let text = composerText == textJustSent ? "" : composerText
+        // Checked before the key, which reads the transcript.
+        guard !Draft.isEmpty(text, attachments) else { return nil }
+        return Draft(id: draftID, key: unsentKey, text: text, attachments: attachments, replyTo: replyTarget)
     }
 
     /// What was sent, until the composer is known to be rid of it.
@@ -361,17 +366,19 @@ final class ChatController: Identifiable {
     /// another window left since.
     private func restoreDraft() {
         guard runtimeID == nil, draft == nil, textJustSent == nil, let draft = claimDraft?(self) else { return }
+        draftID = draft.id
         composerText = draft.text
         attachments = draft.attachments
+        attachments.makeClipsPlayable()
         replyTarget = draft.replyTo
     }
 
     // MARK: Unsent work
 
-    struct NewChat: Equatable { var cwd: String? }
+    struct NewChat: Codable, Equatable { var cwd: String? }
 
     /// Which chats may take a closed chat's unsent work.
-    struct UnsentKey {
+    struct UnsentKey: Codable, Equatable {
         var profile: String?
         var storedIDs: Set<String> = []
         var bot: String?
@@ -452,6 +459,17 @@ final class ChatController: Identifiable {
         return UnsentKey(
             profile: branchProfile, storedIDs: Set([storedID, requestedStoredID].compactMap { $0 }),
             bot: botProfile, newChat: wentThrough ? nil : newChat)
+    }
+
+    /// The key if the app stopped now: a first message still going out may
+    /// never arrive, and then no list shows the chat.
+    var unsentKeyIfStopped: UnsentKey {
+        var key = unsentKey
+        let arrived = store.items.contains {
+            if case .user(let message) = $0 { ![.failed, .sending].contains(message.sendState) } else { false }
+        }
+        if !arrived { key.newChat = newChat }
+        return key
     }
 
     /// What this chat failed to send. Nil when everything went out.

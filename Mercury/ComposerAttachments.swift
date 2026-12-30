@@ -93,6 +93,21 @@ final class ComposerAttachments {
         error = nil
     }
 
+    /// Clips from a saved draft have no copy to play yet. One sent before
+    /// its copy is ready can't be played until the chat is opened again.
+    func makeClipsPlayable() {
+        for item in items where item.kind.isClip && item.localURL == nil {
+            Task {
+                let copy = await Task.detached {
+                    MediaClipCache.DraftCopy(item.data, filename: item.filename)
+                }.value
+                guard let copy, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+                items[index].localURL = copy.url
+                draftClips[copy.url] = copy
+            }
+        }
+    }
+
     /// Attachments a command didn't send go back in front of anything added
     /// since, even past the cap: dropping one would lose the user's file.
     func putBack(_ unsent: [PendingAttachment]) {

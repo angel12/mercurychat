@@ -4,7 +4,7 @@ import Foundation
 /// reach the model: inline vision pages, or a staged workspace file the
 /// prompt points at.
 public struct MessageAttachment: Sendable, Equatable, Identifiable {
-    public enum Kind: Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable, Equatable {
         case image
         /// Rendered to vision pages server-side (`pdf.attach`); falls back to
         /// `.file` semantics when the gateway lacks poppler.

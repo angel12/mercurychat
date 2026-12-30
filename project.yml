@@ -33,6 +33,7 @@ targets:
       - path: Mercury/BackgroundTasks.swift
       - path: Mercury/ChatController.swift
       - path: Mercury/ComposerAttachments.swift
+      - path: Mercury/DraftStore.swift
       - path: Mercury/FileAttachmentWire.swift
       - path: Mercury/ImageAttachmentPreparer.swift
       - path: Mercury/ImagePasteboardReader.swift

@@ -243,7 +243,7 @@ final class AppModel {
     /// What closed chats failed to send, until their session is opened again.
     private var unsentWork: [ChatController.UnsentWork] = []
     /// Drafts left in closed chats, oldest first, until their session is
-    /// opened again.
+    /// opened again. Those saved before the app quit load with the connection.
     private var drafts: [ChatController.Draft] = []
     /// Deleted on this connection: a chat still closing keeps nothing for them.
     private var deletedSessions: [ChatController.UnsentKey] = []
@@ -400,6 +400,92 @@ final class AppModel {
             profile ?? profiles.first(where: \.isDefault)?.name ?? "default"
         }
         return named(kept.profile) == named(key.profile) && kept.matches(key)
+    }
+
+    // MARK: Saved drafts
+
+    private let draftStore: DraftStore?
+    /// The server whose saved drafts `drafts` started from. Nil until they've
+    /// loaded, so nothing saves over them before.
+    @ObservationIgnored private var draftServer: String?
+    /// The last save failed, so a draft may exist only here.
+    private var draftSaveFailed = false
+    /// How long a draft's changes gather before they're saved.
+    @ObservationIgnored var draftSaveDelay: Duration = .milliseconds(500)
+
+    /// False when a newer connect or a disconnect took over meanwhile.
+    private func loadDrafts(for endpoint: ServerEndpoint, generation: Int) async -> Bool {
+        guard let draftStore else { return true }
+        let saved = await draftStore.load(server: endpoint.key)
+        guard generation == connectGeneration else { return false }
+        drafts = saved.map {
+            let attachments = ComposerAttachments()
+            attachments.items = $0.files
+            return ChatController.Draft(
+                id: $0.record.id, key: $0.record.key, text: $0.record.text,
+                attachments: attachments, replyTo: $0.record.reply?.target)
+        }
+        draftServer = endpoint.key
+        watchDrafts()
+        return true
+    }
+
+    /// Every draft, in closed and open chats. A file still being prepared is
+    /// saved once it's ready.
+    private var draftsToSave: [(record: DraftStore.Record, attachments: [PendingAttachment])] {
+        (drafts + openChats.compactMap(\.draft)).enumerated().compactMap { order, draft in
+            let items = draft.attachments.items
+            guard !items.isEmpty || !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !deletedSessions.contains(where: { matches(draft.key, $0) })
+            else { return nil }
+            let chat = (openChats + leavingChats).first { $0.draftID == draft.id }
+            return (
+                DraftStore.Record(
+                    id: draft.id, order: order, key: chat?.unsentKeyIfStopped ?? draft.key, text: draft.text,
+                    reply: draft.replyTo.map(DraftStore.Record.Reply.init),
+                    files: items.map { .init(id: $0.id, filename: $0.filename, kind: $0.kind) }),
+                items
+            )
+        }
+    }
+
+    /// Save after the next change to any draft, and keep watching.
+    private func watchDrafts() {
+        let generation = connectGeneration
+        withObservationTracking {
+            _ = draftsToSave
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let delay = self?.draftSaveDelay else { return }
+                try? await Task.sleep(for: delay)
+                guard let self, generation == self.connectGeneration else { return }
+                self.saveDrafts()
+                self.watchDrafts()
+            }
+        }
+    }
+
+    private func saveDrafts() {
+        guard let draftStore, let draftServer else { return }
+        draftStore.save(draftsToSave, server: draftServer) { [weak self] saved in
+            guard let self, self.draftServer == draftServer else { return }
+            if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }
+        }
+    }
+
+    /// The app is leaving the screen and may not come back.
+    func appLeavingForeground() { saveDrafts() }
+
+    /// The app is quitting: returns once the drafts are on disk.
+    func appWillTerminate() {
+        saveDrafts()
+        draftStore?.waitUntilSaved()
+    }
+
+    /// Whether disconnecting would lose a draft, or a file still on its way
+    /// into one.
+    private func wouldLose(_ draft: ChatController.Draft) -> Bool {
+        !draft.isEmpty && (draftStore == nil || draftSaveFailed || draft.attachments.isBusyPreparing)
     }
 
     // MARK: Voice conversation (spec §1)
@@ -625,12 +711,15 @@ final class AppModel {
 
     /// Tests inject an isolated keychain service so fixtures never touch
     /// the real `com.mercury.tokens` items, and an isolated push coordinator.
+    /// Without a `draftStore`, drafts last until the disconnect.
     init(
         tokenStore: KeychainTokenStore = KeychainTokenStore(service: AppModel.keychainService),
         push: PushCoordinator? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        draftStore: DraftStore? = nil
     ) {
         self.tokenStore = tokenStore
+        self.draftStore = draftStore
         self.defaults = defaults
         self.savedServers = (try? JSONDecoder().decode(
             [SavedServer].self, from: defaults.data(forKey: "savedServers") ?? Data())) ?? []
@@ -676,6 +765,8 @@ final class AppModel {
             try? tokenStore.deleteToken(for: parsed.endpoint)
             insecureAllowedServers.removeAll { $0 == parsed.endpoint.key }
             if endpoint?.key == parsed.endpoint.key { disconnect() }
+            // After disconnect, which saves the open drafts.
+            draftStore?.removeAll(server: parsed.endpoint.key)
             // End the sign-in on the server too, so its tokens stop working.
             // Best effort: an unreachable server is still forgotten here.
             if case .password(let session)? = credentials {
@@ -845,6 +936,8 @@ final class AppModel {
             connectError = "Could not reach \(endpoint.displayName): \(error.localizedDescription)"
             return
         }
+
+        guard await loadDrafts(for: endpoint, generation: generation) else { return }
 
         // The authed HTTP probe passed, but don't persist yet: a server can
         // pass REST and still refuse the socket (Host/Origin guards, ticket
@@ -1020,6 +1113,9 @@ final class AppModel {
     }
 
     func disconnect() {
+        saveDrafts()
+        draftServer = nil
+        draftSaveFailed = false
         connectGeneration += 1  // invalidate any in-flight connect()
         passwordLoginGeneration += 1  // and any in-flight password login
         cancelOAuthFlow()
@@ -2137,10 +2233,10 @@ final class AppModel {
 
     /// A running turn, a send, a draft or a failed message in any open chat,
     /// or a draft a closed one left, or a message it's still sending or
-    /// couldn't send.
+    /// couldn't send. A saved draft isn't at risk.
     var hasWorkAtRisk: Bool {
-        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || !drafts.allSatisfy(\.isEmpty) || openChats.contains {
-            $0.store.running || $0.draft != nil
+        voiceConversation != nil || !leavingChats.isEmpty || !unsentWork.isEmpty || drafts.contains(where: wouldLose) || openChats.contains {
+            $0.store.running || $0.draft.map(wouldLose) == true
                 || $0.submissionsInFlight > 0 || $0.unsentWork() != nil
         }
     }
