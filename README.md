@@ -135,6 +135,6 @@ Push delivery follows the embedded provisioning profile. A development `aps-envi
 - [ ] A question from the agent pushes, and doesn't with "Questions and password prompts" switched off.
 - [ ] Against mercury-push 0.3.0+, an approval's notification shows its command, and a finished reply's shows its start. This needs a real iPhone: `simctl push` doesn't run the extension.
 - [ ] On the lock screen, Approve once, Deny and Reply ask for Face ID first, and work with Mercury closed. Approving twice says the approval isn't waiting any more.
-- [ ] A command too long to show offers Deny but not Approve.
+- [ ] A command too long to show offers Deny but not Approve. A 600-character command that does offer Approve can be read to its end in the expanded notification.
 - [ ] With "Show commands and replies" off, or iOS "Show Previews" set to Never, no command or reply appears and there are no buttons.
 - [ ] Sending a message from another device that is set to "All sessions" moves that session's notifications to that device.

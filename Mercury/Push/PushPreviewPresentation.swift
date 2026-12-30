@@ -1,5 +1,6 @@
 import Foundation
 import MercuryKit
+import UserNotifications
 
 /// The notification categories and actions of Mercury Push. Only the notification service extension
 /// picks one, after it decrypts the preview, so a generic notification never has buttons.
@@ -22,8 +23,7 @@ struct PushPreviewPresentation: Equatable {
     var body: String
     var category: PushNotificationCategory?
 
-    /// `showsPreviews` false: the user hides notification content, so nothing may be approved from it.
-    init(_ preview: PushPreview, kind: PushPayload.Kind, showsPreviews: Bool) {
+    init(_ preview: PushPreview, kind: PushPayload.Kind) {
         switch preview {
         case .approval(let approval):
             title = approval.sessionTitle ?? "Hermes"
@@ -31,7 +31,7 @@ struct PushPreviewPresentation: Equatable {
             let readable = approval.canApprove && Self.isEasyToRead(approval.command)
             subtitle = readable || !approval.canDeny
                 ? "Needs your approval" : "Needs your approval. Open Mercury to read all of it."
-            if showsPreviews, approval.canDeny { category = readable ? .approval : .approvalDenyOnly }
+            if approval.canDeny { category = readable ? .approval : .approvalDenyOnly }
         case .message(let message):
             title = message.sessionTitle ?? "Hermes"
             body = message.text
@@ -39,11 +39,21 @@ struct PushPreviewPresentation: Equatable {
         }
     }
 
-    /// False for a command laid out so that part of it is easy to miss: many lines, or text pushed
-    /// out of view by a run of spaces.
+    /// What the user had in front of them. The relay writes the whole alert and can keep the
+    /// extension from running, so an answer counts only when this equals the decrypted preview's.
+    init(shownIn content: UNNotificationContent) {
+        title = content.title
+        subtitle = content.subtitle.isEmpty ? nil : content.subtitle
+        body = content.body
+        category = PushNotificationCategory(rawValue: content.categoryIdentifier)
+    }
+
+    /// False for a command iOS might not show whole or as it is: many lines, text pushed out of view
+    /// by a run of spaces, or a percent sign, which iOS may drop from a notification's text.
     static func isEasyToRead(_ command: String) -> Bool {
         command.split(separator: "\n", omittingEmptySubsequences: false).count <= 12
-            && !command.contains(String(repeating: " ", count: 24)) && !command.contains("\t\t\t\t")
+            && !command.contains("%")
+            && command.range(of: #"[^\S\n]{24,}|\t{4,}"#, options: .regularExpression) == nil
     }
 }
 

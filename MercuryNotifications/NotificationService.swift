@@ -23,8 +23,9 @@ final class NotificationService: UNNotificationServiceExtension {
 
         nonisolated(unsafe) let updated = content
         UNUserNotificationCenter.current().getNotificationSettings { [self] settings in
-            let shown = PushPreviewPresentation(
-                preview, kind: payload.kind, showsPreviews: settings.showPreviewsSetting != .never)
+            // The user hides notification content everywhere, so it stays generic and has no buttons.
+            guard settings.showPreviewsSetting != .never else { return finish() }
+            let shown = PushPreviewPresentation(preview, kind: payload.kind)
             updated.title = shown.title
             if let subtitle = shown.subtitle { updated.subtitle = subtitle }
             updated.body = shown.body

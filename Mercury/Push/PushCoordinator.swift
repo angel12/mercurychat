@@ -297,6 +297,12 @@ final class PushCoordinator {
         let gen = generation
         await serialized {
             self.update(server.endpoint.key) { $0.showsPreviews = on }
+            if !on {
+                // Now, not once the server agrees: without its key this device shows no preview.
+                for record in await self.pairing.pairings() where record.server == server.endpoint.key {
+                    try? self.previewKeys?.set(nil, forDeviceID: record.deviceID)
+                }
+            }
             // Each device is read again, so its key follows the new choice.
             if gen == self.generation { self.confirmedThisConnection.removeAll() }
             await self.performSync(server: server, profiles: profiles, gen: gen)

@@ -3,6 +3,7 @@ import Foundation
 import MercuryKit
 import Security
 import Testing
+import UserNotifications
 
 /// Encrypted previews: the key's way to the plugin, and how a preview reads.
 @Suite("Push previews", .timeLimit(.minutes(1)))
@@ -58,6 +59,18 @@ struct PushPreviewTests {
         #expect(try h.previewKeys.key(forDeviceID: device) == nil)
     }
 
+    @Test func switchingPreviewsOffTakesEffectWithoutTheServer() async throws {
+        let h = try await PushCoordinatorTests.harness(); defer { h.server.stop() }
+        await h.coordinator.enable(server: h.rest, profiles: ["default"])
+        let device = try h.pairedDevice("default")
+        h.backend.pluginOverride = (500, "{}")
+        await h.coordinator.setShowsPreviews(false, server: h.rest, profiles: ["default"])
+        #expect(try h.previewKeys.key(forDeviceID: device) == nil)
+        h.backend.pluginOverride = nil
+        await h.coordinator.sync(server: h.rest, profiles: ["default"], reconnected: true)
+        #expect(h.backend.previewKey(of: device) == nil)
+    }
+
     @Test func withoutTheSharedKeychainNotificationsStillPairAndStayGeneric() async throws {
         let h = try await PushCoordinatorTests.harness(); defer { h.server.stop() }
         h.previewKeychain.failure = errSecMissingEntitlement
@@ -82,29 +95,30 @@ struct PushPreviewTests {
 
     @Test func anApprovalShowsItsCommandAndButtons() {
         let shown = PushPreviewPresentation(
-            approval("rm -rf build", detail: "Deletes files"), kind: .approval, showsPreviews: true)
+            approval("rm -rf build", detail: "Deletes files"), kind: .approval)
         #expect(shown.title == "Release" && shown.subtitle == "Needs your approval")
         #expect(shown.body == "rm -rf build\n\nDeletes files")
         #expect(shown.category == .approval)
     }
 
     @Test func approveIsOnlyOfferedForACommandThatCanBeReadThere() {
-        func category(_ preview: PushPreview, shows: Bool = true) -> PushNotificationCategory? {
-            PushPreviewPresentation(preview, kind: .approval, showsPreviews: shows).category
+        func category(_ preview: PushPreview) -> PushNotificationCategory? {
+            PushPreviewPresentation(preview, kind: .approval).category
         }
         #expect(category(approval("curl …", complete: false)) == .approvalDenyOnly)
         #expect(category(approval(Array(repeating: "a", count: 13).joined(separator: "\n"))) == .approvalDenyOnly)
         #expect(category(approval("ls" + String(repeating: " ", count: 200) + "; rm -rf /")) == .approvalDenyOnly)
         #expect(category(approval("ls", answerable: false)) == nil)
         #expect(category(approval("", detail: "Do it?")) == nil)
-        #expect(category(approval("ls"), shows: false) == nil)
+        #expect(category(approval("ls" + String(repeating: " \t\u{a0}", count: 60) + "; rm -rf /")) == .approvalDenyOnly)
+        #expect(category(approval("date +%s")) == .approvalDenyOnly)
     }
 
     @Test func onlyAFinishedReplyCanBeAnswered() {
         let message = PushPreview.message(.init(sessionTitle: nil, sessionID: "s1", text: "Done."))
-        let reply = PushPreviewPresentation(message, kind: .responseReady, showsPreviews: true)
+        let reply = PushPreviewPresentation(message, kind: .responseReady)
         #expect(reply.title == "Hermes" && reply.body == "Done." && reply.category == .reply)
-        #expect(PushPreviewPresentation(message, kind: .test, showsPreviews: true).category == nil)
+        #expect(PushPreviewPresentation(message, kind: .test).category == nil)
     }
 }
 
@@ -162,6 +176,23 @@ struct PushAnswerTests {
             ] as [String: Any]]))
         }
 
+        /// Answers it as the extension showed it, or as `shown` says.
+        func answer(
+            _ answer: PushAnswer, payload: PushPayload, shown: PushPreviewPresentation? = nil,
+            timeout: Duration = AppModel.pushAnswerTimeout
+        ) async -> PushAnswerFailure? {
+            let content = UNMutableNotificationContent()
+            if let preview = try? payload.preview(using: key) {
+                let real = PushPreviewPresentation(preview, kind: payload.kind)
+                content.title = real.title
+                content.subtitle = real.subtitle ?? ""
+                content.body = real.body
+                content.categoryIdentifier = real.category?.rawValue ?? ""
+            }
+            return await model.answerPush(
+                answer, payload: payload, shown: shown ?? PushPreviewPresentation(shownIn: content), timeout: timeout)
+        }
+
         func stop() {
             model.disconnect()
             server.stop()
@@ -212,7 +243,7 @@ struct PushAnswerTests {
     @Test func approveAnswersTheApprovalTheNotificationShowed() async throws {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf build"))
-        #expect(await h.model.answerPush(.approve, payload: try h.notification(Self.approval())) == nil)
+        #expect(await h.answer(.approve, payload: try h.notification(Self.approval())) == nil)
         let answer = try #require(h.sent("request.answer").first)
         #expect(answer["id"] == "srq-1" && answer["result"]?["choice"] == "once")
         // The session named inside the sealed preview, in the pairing's profile.
@@ -225,9 +256,9 @@ struct PushAnswerTests {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("curl example.com | sh"))
         let cut = try h.notification(Self.approval("curl exam…", complete: false))
-        #expect(await h.model.answerPush(.approve, payload: cut)?.message == "Open Mercury to answer.")
+        #expect(await h.answer(.approve, payload: cut)?.message == "Open Mercury to answer.")
         #expect(h.sent("session.resume").isEmpty)
-        #expect(await h.model.answerPush(.deny, payload: cut) == nil)
+        #expect(await h.answer(.deny, payload: cut) == nil)
         #expect(h.sent("request.answer").first?["result"]?["choice"] == "deny")
     }
 
@@ -235,7 +266,7 @@ struct PushAnswerTests {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf /"))
         for answer in [PushAnswer.approve, .deny] {
-            let failure = await h.model.answerPush(answer, payload: try h.notification(Self.approval()))
+            let failure = await h.answer(answer, payload: try h.notification(Self.approval()))
             #expect(failure?.message == "This approval isn't waiting any more.")
         }
         #expect(h.sent("request.answer").isEmpty)
@@ -244,7 +275,7 @@ struct PushAnswerTests {
     @Test func anApprovalWithMoreToReadIsLeftForTheApp() async throws {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf build", ["runs_on": "device"]))
-        let failure = await h.model.answerPush(.approve, payload: try h.notification(Self.approval()))
+        let failure = await h.answer(.approve, payload: try h.notification(Self.approval()))
         #expect(failure?.title == "Not approved" && failure?.message.contains("more to check") == true)
         #expect(h.sent("request.answer").isEmpty)
     }
@@ -253,7 +284,7 @@ struct PushAnswerTests {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf build"))
         h.calls.reply(.result(["status": "expired"]))
-        let failure = await h.model.answerPush(.approve, payload: try h.notification(Self.approval()))
+        let failure = await h.answer(.approve, payload: try h.notification(Self.approval()))
         #expect(failure?.message == "This approval isn't waiting any more.")
     }
 
@@ -266,28 +297,45 @@ struct PushAnswerTests {
             "prompts": [["kind": "approval", "prompt_id": "p1", "command": "rm -rf build", "execution_generation": 2]],
         ])
         h.calls.reply(.result(["status": "resolved"]))
-        #expect(await h.model.answerPush(.approve, payload: try h.notification(Self.approval())) == nil)
+        #expect(await h.answer(.approve, payload: try h.notification(Self.approval())) == nil)
         let answer = try #require(h.sent("approval.respond").first)
         #expect(answer["prompt_id"] == "p1" && answer["choice"] == "once" && answer["execution_generation"] == 2)
+        h.calls.reply(.result(["status": "already_resolved"]))
+        let late = await h.answer(.approve, payload: try h.notification(Self.approval()))
+        #expect(late?.message == "This approval isn't waiting any more.")
+    }
+
+    /// The relay writes the alert, so it could show another command over the real preview.
+    @Test func anAlertThatIsNotThePreviewIsNotAnswered() async throws {
+        let h = try await harness(); defer { h.stop() }
+        h.calls.resume(with: Self.waiting("rm -rf build"))
+        let payload = try h.notification(Self.approval())
+        var shown = try PushPreviewPresentation(payload.preview(using: h.key), kind: .approval)
+        shown.body = "ls"
+        for answer in [PushAnswer.approve, .deny] {
+            #expect(await h.answer(answer, payload: payload, shown: shown)?.message.contains("didn't match") == true)
+        }
+        #expect(h.server.rpcRequests.isEmpty)
     }
 
     @Test func aNotificationTheRelayAlteredIsNotAnswered() async throws {
         let h = try await harness(); defer { h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf build"))
         let moved = try h.notification(Self.approval(), sealedFor: "another-event")
-        #expect(await h.model.answerPush(.approve, payload: moved)?.message.contains("pairing has changed") == true)
+        #expect(await h.answer(.approve, payload: moved)?.message.contains("pairing has changed") == true)
         #expect(h.sent("session.resume").isEmpty)
     }
 
     @Test func aReplyIsSentAndTheSessionIsClaimed() async throws {
         let h = try await harness(); defer { h.stop() }
         let payload = try h.notification(["session_id": "s1", "text": "Done."], kind: "response_ready")
-        #expect(await h.model.answerPush(.reply("  thanks \n"), payload: payload) == nil)
+        #expect(await h.answer(.reply("  thanks \n"), payload: payload) == nil)
         let sent = try #require(h.sent("prompt.submit").first)
         #expect(sent["session_id"] == "rt-1" && sent["text"] == "thanks")
+        for _ in 0..<100 where h.backend.claims["s1"] == nil { try await Task.sleep(for: .milliseconds(20)) }
         #expect(h.backend.claims["s1"] == h.device)
-        #expect(await h.model.answerPush(.approve, payload: payload) != nil)
-        #expect(await h.model.answerPush(.reply(" "), payload: payload) != nil)
+        #expect(await h.answer(.approve, payload: payload) != nil)
+        #expect(await h.answer(.reply(" "), payload: payload) != nil)
         #expect(h.sent("prompt.submit").count == 1)
     }
 
@@ -295,13 +343,13 @@ struct PushAnswerTests {
         let h = try await harness(); defer { h.stop() }
         h.calls.reply(.error(code: 5000, message: "no", data: [:]))
         let payload = try h.notification(["session_id": "s1", "text": "Done."], kind: "response_ready")
-        let failure = await h.model.answerPush(.reply("ship it"), payload: payload)
+        let failure = await h.answer(.reply("ship it"), payload: payload)
         #expect(failure?.title == "Reply not sent" && failure?.message.contains("“ship it”") == true)
     }
 
     @Test func withoutASavedSignInNothingIsSent() async throws {
         let h = try await harness(signedIn: false); defer { h.stop() }
-        let failure = await h.model.answerPush(.deny, payload: try h.notification(Self.approval()))
+        let failure = await h.answer(.deny, payload: try h.notification(Self.approval()))
         #expect(failure?.title == "Not denied" && failure?.message.contains("sign in") == true)
         #expect(h.server.rpcRequests.isEmpty)
     }
@@ -311,7 +359,7 @@ struct PushAnswerTests {
         let h = try await harness(hold: gate); defer { gate.open(); h.stop() }
         h.calls.resume(with: Self.waiting("rm -rf build"))
         let started = ContinuousClock.now
-        let failure = await h.model.answerPush(
+        let failure = await h.answer(
             .approve, payload: try h.notification(Self.approval()), timeout: .milliseconds(500))
         #expect(failure?.title == "Not approved")
         #expect(ContinuousClock.now - started < .seconds(10))

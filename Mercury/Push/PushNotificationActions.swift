@@ -5,6 +5,8 @@
     /// The buttons and text field on Mercury Push notifications. Each needs the device unlocked, and
     /// none brings the app forward.
     enum PushNotificationActions {
+        static let failurePrefix = "push-answer."
+
         static var categories: Set<UNNotificationCategory> {
             let approve = UNNotificationAction(
                 identifier: PushNotificationCategory.approveActionID, title: "Approve once",
@@ -49,7 +51,7 @@
             content.interruptionLevel = .timeSensitive
             content.userInfo = userInfo
             try? await UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: "push-answer.\(UUID().uuidString)", content: content, trigger: nil))
+                UNNotificationRequest(identifier: "\(failurePrefix)\(UUID().uuidString)", content: content, trigger: nil))
         }
     }
 #endif

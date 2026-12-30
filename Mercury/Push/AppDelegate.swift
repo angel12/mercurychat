@@ -55,6 +55,11 @@
                 completionHandler([])  // the sheet is on screen in the foreground
                 return
             }
+            if notification.request.identifier.hasPrefix(PushNotificationActions.failurePrefix) {
+                // Always shown: it may hold the only copy of a reply that wasn't sent.
+                completionHandler([.banner, .sound, .list])
+                return
+            }
             let payload = PushPayload(userInfo: notification.request.content.userInfo)
             nonisolated(unsafe) let done = completionHandler
             Task { @MainActor in
@@ -82,9 +87,10 @@
             nonisolated(unsafe) let done = completionHandler
             if let payload, let answer = PushNotificationActions.answer(to: response) {
                 // The buttons and the reply come in here; iOS keeps the app running until `done`.
+                let shown = PushPreviewPresentation(shownIn: response.notification.request.content)
                 nonisolated(unsafe) let userInfo = info
                 Task { @MainActor in
-                    if let failure = await Self.launchedModel?.answerPush(answer, payload: payload) {
+                    if let failure = await Self.launchedModel?.answerPush(answer, payload: payload, shown: shown) {
                         await PushNotificationActions.post(failure, userInfo: userInfo)
                     }
                     done()

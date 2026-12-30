@@ -20,13 +20,14 @@ extension AppModel {
     /// iOS allows about 30 seconds for a notification action.
     static let pushAnswerTimeout: Duration = .seconds(22)
 
-    /// Nil once Hermes has the answer.
+    /// Nil once Hermes has the answer. `shown` is what the notification said.
     func answerPush(
-        _ answer: PushAnswer, payload: PushPayload, timeout: Duration = AppModel.pushAnswerTimeout
+        _ answer: PushAnswer, payload: PushPayload, shown: PushPreviewPresentation,
+        timeout: Duration = AppModel.pushAnswerTimeout
     ) async -> PushAnswerFailure? {
         let work = Task { () -> PushAnswerFailure? in
             do {
-                try await self.deliver(answer, payload: payload)
+                try await self.deliver(answer, payload: payload, shown: shown)
                 return nil
             } catch let failure as PushAnswerFailure {
                 return failure
@@ -53,12 +54,17 @@ extension AppModel {
         }
     }
 
-    private func deliver(_ answer: PushAnswer, payload: PushPayload) async throws {
+    private func deliver(
+        _ answer: PushAnswer, payload: PushPayload, shown: PushPreviewPresentation
+    ) async throws {
         // Decrypted again rather than read from the notification: the relay could have changed its
         // plain fields, but not what was sealed for this device.
         guard let (preview, record) = await push.preview(for: payload),
             let endpoint = try? ServerEndpoint.parse(record.server).endpoint
         else { throw Self.failure(answer, "This device's pairing has changed. Open Mercury to answer.") }
+        guard shown == PushPreviewPresentation(preview, kind: payload.kind) else {
+            throw Self.failure(answer, "The notification didn't match what Hermes sent. Open Mercury to answer.")
+        }
         let profile = record.profile.isEmpty ? nil : record.profile
 
         switch (answer, preview) {
@@ -77,6 +83,11 @@ extension AppModel {
             }
             try await withPushConnection(to: endpoint, for: answer) { connection in
                 let handle = try await connection.resumeSession(storedID: sessionID, profile: profile)
+                // Best effort and not waited for: iOS gives the answer itself little time.
+                Task {
+                    await self.push.claimAnswered(
+                        server: connection.rest, record: record, sessionID: handle.storedID ?? sessionID)
+                }
                 do {
                     _ = try await connection.submit(sessionID: handle.runtimeID, text: text)
                 } catch HermesError.rpcError {
@@ -85,8 +96,6 @@ extension AppModel {
                     throw Self.failure(
                         answer, "Mercury couldn't confirm that Hermes got it. Check the chat before sending it again.")
                 }
-                await self.push.claimAnswered(
-                    server: connection.rest, record: record, sessionID: handle.storedID ?? sessionID)
             }
         default:
             throw Self.failure(answer, "Open Mercury to answer.")
@@ -112,7 +121,7 @@ extension AppModel {
                 status = try await connection.answerServerRequest(
                     id: id, result: ServerRequestResult.approval(choice: choice))
             } else {
-                try await connection.respondApproval(
+                status = try await connection.respondApproval(
                     sessionID: request.sessionID, choice: choice, requestID: request.requestID,
                     executionGeneration: request.executionGeneration)
             }

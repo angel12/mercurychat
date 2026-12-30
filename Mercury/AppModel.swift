@@ -900,6 +900,8 @@ final class AppModel {
             authenticator = makeAuthenticator(endpoint: endpoint, credentials: credentials)
         }
         guard generation == connectGeneration else { return }
+        connecting = (endpoint.key, authenticator)
+        defer { if connecting?.authenticator === authenticator { connecting = nil } }
         let probe = HermesRESTClient(endpoint: endpoint, authenticator: authenticator)
         do {
             let status = try await probe.status()
@@ -975,6 +977,8 @@ final class AppModel {
         var borrowers = 1
     }
     @ObservationIgnored private var lentAuthenticators: [String: LentAuthenticator] = [:]
+    /// The sign-in of a connect that is still checking the server, before `connection` is set.
+    @ObservationIgnored private var connecting: (key: String, authenticator: HermesAuthenticator)?
 
     /// The sign-in for answering a notification from `endpoint`'s server: the connected one's when it
     /// is that server, so a token refresh is shared. Nil when there is no saved sign-in, or the user
@@ -988,6 +992,8 @@ final class AppModel {
         let authenticator: HermesAuthenticator
         if let connection, connection.endpoint.key == endpoint.key {
             authenticator = connection.authenticator
+        } else if let connecting, connecting.key == endpoint.key {
+            authenticator = connecting.authenticator
         } else if let credentials = tokenStore.credentials(for: endpoint) {
             authenticator = makeAuthenticator(endpoint: endpoint, credentials: credentials)
         } else {
