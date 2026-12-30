@@ -991,7 +991,7 @@ struct AuthorityChatTests {
     }
 
     /// The next rewind returns what an unanswered /undo removed.
-    @Test func retryDoesNotSendWhatALostUndoRemoved() async throws {
+    @Test func retryHandsBackAMessageNotShownLast() async throws {
         let script = Script()
         script.setHistory(Self.twoTurns)
         script.set("session.mutate", Self.undone)
@@ -1059,13 +1059,49 @@ struct AuthorityChatTests {
 
         await chat.submit("/retry")
         #expect(chat.composerText == "look")
-
-        // One whose text came in parts isn't shown here at all.
-        script.setHistory([["id": 3, "role": "user", "content": [["type": "text", "text": "in parts"]]]])
-        chat.composerText = ""
-        await chat.submit("/undo")
-        #expect(chat.composerText == "in parts")
         #expect(requests(server, "prompt.submit").isEmpty)
+    }
+
+    /// Another client's message, which isn't shown here at all.
+    @Test func undoHandsBackTextStoredInParts() async throws {
+        let script = Script()
+        script.setHistory([["id": 3, "role": "user", "content": ["Please ", ["type": "text", "text": "continue"]]]])
+        script.set("session.mutate", Self.undone)
+        let (chat, _, cleanup) = try await openChat(script)
+        defer { cleanup() }
+
+        await chat.submit("/undo")
+        #expect(chat.composerText == "Please continue")
+    }
+
+    /// The stored text holds what the server read for its reference.
+    @Test func retrySendsAReferenceAsItWasTyped() async throws {
+        let script = Script()
+        script.setHistory(Array(Self.twoTurns.prefix(2)))
+        script.set("session.mutate", Self.undone)
+        script.set("prompt.submit", Self.accepted)
+        let (chat, server, cleanup) = try await openChat(script)
+        defer { cleanup() }
+        await chat.retryHistory()
+        await chat.submit("explain @file:a.py please")
+        let echo = try #require(users(chat).last?.id)
+        chat.store.setUserMessageState(id: echo, .sent)
+        server.pushEvent(
+            "message.complete", sessionID: "local-abc",
+            payload: ["text": "ok", "status": "complete", "persisted_turn": ["row_ids": [3, 4], "complete": true, "user_row_id": 3, "final_assistant_row_id": 4]])
+        script.setHistory(
+            Array(Self.twoTurns.prefix(2)) + [
+                [
+                    "id": 3, "role": "user",
+                    "content": "explain @file:a.py please\n\n--- Attached Context ---\n\nprint(1)",
+                ]
+            ])
+        try #require(await eventually { users(chat).last?.rowID == 3 })
+
+        await chat.submit("/retry")
+        #expect(
+            requests(server, "prompt.submit").map { $0.params["text"] }
+                == ["explain @file:a.py please", "explain @file:a.py please"])
     }
 
     @Test func stopSteerQueueAndCompressRunHere() async throws {

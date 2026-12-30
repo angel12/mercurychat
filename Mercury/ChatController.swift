@@ -2036,7 +2036,7 @@ final class ChatController: Identifiable {
             store.appendNotice("Nothing to retry.")
             return
         }
-        let message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
+        var message = AttachmentMarkers.parse(text: undone.message.text, rawContent: undone.message.raw["content"])
         // A skill's row holds the prompt the command became, and shows the
         // command with its line breaks gone: send the prompt.
         let prompt = AuthorityCommands.expandedPrompt(of: undone.message)
@@ -2046,7 +2046,11 @@ final class ChatController: Identifiable {
         let isShown =
             last.map { $0.rowID == undone.message.rowID || ($0.rowID == nil && words($0.text) == words(message.text)) }
             ?? false
-        guard isShown, undone.turns == 1, storedAttachments(of: undone.message).isEmpty, !message.text.isEmpty,
+        // Its bubble still has the text as it was sent.
+        if AttachmentMarkers.hasExpansion(message.text), let last, message.text.hasPrefix(last.text) {
+            message.text = last.text
+        }
+        guard isShown, undone.turns == 1, !AttachmentMarkers.hasExpansion(prompt ?? message.text), storedAttachments(of: undone.message).isEmpty, !message.text.isEmpty,
             // The server would run it. Steering text can read like this too.
             prompt != nil || SlashCommand(message.text) == nil
         else {
@@ -2089,8 +2093,8 @@ final class ChatController: Identifiable {
     private func handBack(_ undone: RewoundTurns) async {
         // Another client may have sent its text in parts, which no chat here
         // shows.
-        let parts = undone.message.raw["content"]?.arrayValue?.compactMap { $0["text"]?.stringValue }
-        let text = undone.message.text.isEmpty ? parts?.joined(separator: "\n") ?? "" : undone.message.text
+        let parts = undone.message.raw["content"]?.arrayValue?.compactMap { $0.stringValue ?? $0["text"]?.stringValue }
+        let text = undone.message.text.isEmpty ? parts?.joined() ?? "" : undone.message.text
         let message = AttachmentMarkers.parse(text: text, rawContent: undone.message.raw["content"])
         var notice =
             undone.turns == 1
