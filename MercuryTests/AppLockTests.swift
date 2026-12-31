@@ -289,6 +289,20 @@ struct AppLockTests {
         #expect(!rig.lock.isLocked && !rig.lock.isEnabled)
     }
 
+    @Test func timeAwayCountsFromLeavingThePromptNotFromItsEnd() async {
+        let rig = await unlocked(delay: .oneMinute)
+        defer { rig.cleanUp() }
+        rig.authenticator.outcome = .cancelled
+        rig.authenticator.duringPrompt = { [unowned rig] in
+            rig.lock.left(inBackground: true)
+            rig.pass(59)
+        }
+        await rig.lock.setEnabled(false)
+        #expect(!rig.lock.isLocked)
+        rig.pass(1)
+        #expect(rig.lock.isLocked)
+    }
+
     @Test func leavingWhileTurningItOnStillLocks() async {
         let rig = Rig(enabled: false)
         defer { rig.cleanUp() }

@@ -134,7 +134,7 @@ final class AppLock {
         guard isEnabled, awaySince == nil else { return }
         inactiveFromPrompt = false
         promptsOnReturn = true
-        startAway(limit: delay.duration)
+        startAway(since: now(), limit: delay.duration)
     }
 
     /// The app is about to be on screen again.
@@ -177,8 +177,8 @@ final class AppLock {
         return now() - awaySince >= awayLimit
     }
 
-    private func startAway(limit: Duration) {
-        awaySince = now()
+    private func startAway(since: ContinuousClock.Instant, limit: Duration) {
+        awaySince = since
         awayLimit = limit
         checkTime()
         if !locked { onAway?(limit) }
@@ -231,20 +231,28 @@ final class AppLock {
         leftPromptAt = nil
         let outcome = await authenticator.authenticate(for: purpose)
         isAuthenticating = false
-        leftPromptAt = nil
         // The app switcher cancels the prompt, and would then show an open app.
-        if outcome != .success { inactiveFromPrompt = false } else { grace = Self.promptGrace }
+        if outcome != .success {
+            inactiveFromPrompt = false
+        } else {
+            grace = Self.promptGrace
+            leftPromptAt = nil
+        }
         return outcome
     }
 
     /// Still away: the prompt may be about to hand the app back, or the user
     /// really left while it was up.
     private func promptEnded() {
+        // iOS can suspend the app before the prompt's end is reported: the
+        // time away counts from when the user left.
+        let since = leftPromptAt ?? now()
+        leftPromptAt = nil
         guard leftDuringPrompt else { return }
         leftDuringPrompt = false
         waiting = nil
         guard isEnabled else { return }
-        startAway(limit: max(delay.duration, grace))
+        startAway(since: since, limit: max(delay.duration, grace))
     }
 
     // MARK: Settings
