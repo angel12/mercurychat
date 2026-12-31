@@ -109,6 +109,7 @@ private struct TimedNotice: View {
 
 #if os(macOS)
     struct SettingsView: View {
+        let lock: AppLock
         @Environment(AppModel.self) private var model
         @Environment(VoiceHotKeyController.self) private var hotKeys
         var devices = AudioDeviceCatalog.shared
@@ -169,6 +170,7 @@ private struct TimedNotice: View {
                     Button("Disconnect", role: .destructive) { model.disconnect() }
                         .disabled(!model.isConnected)
                 }
+                AppLockSection(lock: lock)
                 Section("Sessions") {
                     Toggle("Hide scheduled sessions", isOn: $hideScheduled)
                     Text("Keeps sessions started by cron jobs out of the sidebar's session lists.")

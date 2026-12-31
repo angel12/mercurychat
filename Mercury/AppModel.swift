@@ -498,6 +498,8 @@ final class AppModel {
     // MARK: Shared from other apps (AppModel+Share)
 
     @ObservationIgnored let shareInbox: ShareInbox?
+    /// App Lock; nil never locks. Set once, at launch (`Mercury/Lock`).
+    @ObservationIgnored var appLock: AppLock?
     /// Their files are being prepared for a composer.
     @ObservationIgnored var arrivingShares: Set<UUID> = []
     /// Put in a composer on this connection, with the draft that has it.
@@ -685,8 +687,10 @@ final class AppModel {
 
     /// Lock-screen notifications for the voice conversation's prompts. Settable for tests.
     @ObservationIgnored
-    var voicePromptNotifier = VoicePromptNotifier(
-        center: AppModel.makeVoiceNotificationCenter(), isAppActive: { AppModel.applicationIsActive })
+    lazy var voicePromptNotifier = VoicePromptNotifier(
+        center: AppModel.makeVoiceNotificationCenter(),
+        // Behind the lock the prompt's sheet isn't on screen.
+        isAppActive: { [weak self] in AppModel.applicationIsActive && self?.isLocked != true })
 
     private static func makeVoiceNotificationCenter() -> (any VoiceNotificationCenter)? {
         #if os(iOS) || os(visionOS)
@@ -1314,7 +1318,7 @@ final class AppModel {
         wasInBackground = false
         endBackgroundRunTime()
         voiceConversation?.controller.appBecameActive()
-        voicePromptNotifier.appBecameActive()
+        if !isLocked { voicePromptNotifier.appBecameActive() }
         agentActivities.appBecameActive()
         guard let connection else { return }
         if returning { holdReconnectBanner() }
@@ -1386,7 +1390,7 @@ final class AppModel {
             controller.respondApproval(choice: action == .approveOnce ? "once" : "deny")
             return
         }
-        liveWindows.first?.route = .voice
+        whenUnlocked { [weak self] in self?.liveWindows.first?.route = .voice }
     }
 
     /// The unreachable banner's retry button.

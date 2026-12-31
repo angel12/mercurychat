@@ -22,11 +22,14 @@ struct RootView: View {
         // navigation; nil (no key window) disables it.
         .focusedSceneValue(\.windowNavigation, navigation)
         .onAppear { model.register(navigation) }
-        // A Live Activity was tapped.
-        .onOpenURL { url in Task { await model.openAgentActivity(url) } }
-        // Something shared from another app: ask which chat gets it.
-        .onChange(of: scenePhase == .active && model.isConnected, initial: true) { _, ready in
+        // A Live Activity was tapped: its chat opens once the app is unlocked.
+        .onOpenURL { url in model.whenUnlocked { Task { await model.openAgentActivity(url) } } }
+        // Something shared from another app: ask which chat gets it, once unlocked.
+        .onChange(of: scenePhase == .active && model.isConnected && !model.isLocked, initial: true) { _, ready in
             if ready { model.offerShare(in: navigation) }
+        }
+        .onChange(of: model.isLocked) { _, locked in
+            if !locked { model.appUnlocked() }
         }
         .onChange(of: navigation.route) { model.routeChanged(in: navigation) }
         .onChange(of: model.shareArrivals) {

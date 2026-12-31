@@ -29,6 +29,8 @@
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Mercury Chat uses Bluetooth to set up and manage your Hermes Gadget.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Mercury Chat uses Face ID to unlock the app when App Lock is on.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Mercury Chat connects to Hermes Agent servers running on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>

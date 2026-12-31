@@ -286,6 +286,11 @@ It connects to the Hermes Agent server you choose. You do not need a Mercury Cha
       <td>To update it, and to open the right chat when you tap it. Deleted when you disconnect from the server or remove it</td>
     </tr>
     <tr>
+      <td>Whether App Lock is on, and how soon it locks</td>
+      <td>App preferences</td>
+      <td>So the lock is still on when you reopen the app</td>
+    </tr>
+    <tr>
       <td>Messages you haven't sent yet, with their attached files and quoted reply</td>
       <td>The app's own storage, not included in device backups</td>
       <td>So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server</td>
@@ -311,6 +316,8 @@ synchronized to iCloud Keychain or to your other devices.</p>
 <p>Conversation transcripts are held in memory while the app is running and are re-fetched from your
 server when you resume a session. Mercury Chat does not maintain its own separate on-device archive of your
 conversations.</p>
+
+<p>App Lock (optional, off until you turn it on) asks for Face ID, Touch ID, Optic ID, your device passcode or your Mac password before showing the app. Your device does the check: Mercury Chat learns only whether it succeeded, and never receives your biometric data, passcode or password. The lock covers the app's screen. Notifications, calls and Live Activities outside the app still show what they normally do.</p>
 
 <p>Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences, along with the drafts you left there. Deleting the app removes its app preferences, but Keychain items

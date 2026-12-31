@@ -128,6 +128,20 @@ The share extension (`MercuryShare`) saves what's shared into the app group `gro
 - [ ] Choose the chat already open, with something typed in it: what was typed stays above what was shared.
 - [ ] "Not Now" asks again the next time the app is opened.
 
+### App Lock
+App Lock (`Mercury/Lock`) covers the app's windows and nothing else: connections, drafts, push and calls keep going. `AppLock` decides when, and `LockCovers` covers each scene on iOS and visionOS, and each window, sheet and alert on a Mac. It's in the Server menu, on the connect screen, and in Settings › General on a Mac. Without a device passcode it can't be turned on. If the passcode is removed later, the lock screen says so and offers to turn the lock off and open.
+
+- [ ] Turning it on or off asks for Face ID, Touch ID or the passcode. Cancelling changes nothing.
+- [ ] A cold launch is locked from the first frame and asks once. After Cancel the Unlock button stays, and nothing asks again by itself.
+- [ ] The app switcher shows the cover with a chat, a sheet, an alert or the keyboard up. Coming back shows no chat before it's unlocked.
+- [ ] With "After 1 minute", returning sooner opens straight away and returning later asks. Changing the device's clock makes no difference.
+- [ ] A tapped notification, a Voice Shortcut or something shared opens after unlocking, not before. Approve once, Deny and Reply on a notification work while it's locked.
+- [ ] A voice conversation keeps going while the app locks and unlocks.
+- [ ] iPad: every window is covered, and ⌘N and typing do nothing while locked.
+- [ ] Mac: switching to another app locks every window, Settings and sheets included, after the time chosen. Window titles in the Window menu read "Mercury Chat", and ⌘N, ⌘V and Edit menu commands do nothing.
+- [ ] VoiceOver reads only the lock screen while it's locked.
+- [ ] Remove the device passcode while it's locked: the lock screen explains, and opening turns the lock off.
+
 ### Push notifications (iOS)
 Push delivery follows the embedded provisioning profile. A development `aps-environment` uses the APNs sandbox even for a Release build. Other values and missing or unreadable profiles use production.
 

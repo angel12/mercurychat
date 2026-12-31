@@ -19,6 +19,9 @@ struct MercuryApp: App {
         @State private var gadgets = MercuryApp.makeGadgets()
     #endif
     @Environment(\.scenePhase) private var scenePhase
+    /// App Lock, and what covers the windows while it's on.
+    private let lock: AppLock
+    private let lockCovers: LockCovers
 
     init() {
         MediaClipCache.removeLocalCopies()
@@ -28,6 +31,10 @@ struct MercuryApp: App {
             let model = AppModel(draftStore: .live())
         #endif
         _model = State(initialValue: model)
+        let lock = AppLock(authenticator: LocalAuthenticator())
+        model.appLock = lock
+        self.lock = lock
+        lockCovers = LockCovers(lock: lock)
         #if os(iOS)
             ShareInbox.onArrival { [weak model] in model?.shareArrived() }
         #endif
@@ -65,7 +72,8 @@ struct MercuryApp: App {
 
         #if os(macOS)
             Settings {
-                SettingsView()
+                SettingsView(lock: lock)
+                    .background(LockWindowHook(covers: lockCovers))
                     .environment(model)
                     .environment(hotKeys)
             }
@@ -94,6 +102,9 @@ struct MercuryApp: App {
         WindowGroup(id: Self.mainWindowID) {
             RootView()
                 .environment(model)
+                #if os(macOS)
+                    .background(LockWindowHook(covers: lockCovers))
+                #endif
                 #if os(iOS)
                     .environment(gadgets)
                 #endif
@@ -134,7 +145,7 @@ struct MercuryCommands: Commands {
                 if let navigation { model.requestNewSession(in: navigation) }
             }
             .keyboardShortcut("n")
-            .disabled(navigation == nil || !model.isConnected)
+            .disabled(navigation == nil || !model.isConnected || model.isLocked)
 
             if supportsMultipleWindows {
                 Button("New Window") {

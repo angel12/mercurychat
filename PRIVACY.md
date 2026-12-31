@@ -26,6 +26,7 @@ Mercury Chat stores the following information on your device.
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
 | Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
 | The server, profile and session ID of each chat with a Live Activity, and of the last ten that ended | App preferences (`agentActivities`) | To update it, and to open the right chat when you tap it. Deleted when you disconnect from the server or remove it |
+| Whether App Lock is on, and how soon it locks | App preferences | So the lock is still on when you reopen the app |
 | Messages you haven't sent yet, with their attached files and quoted reply | The app's own storage, not included in device backups | So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server |
 | Text, links and files you share to Mercury Chat from another app | A folder shared by Mercury Chat and its share extension, not included in device backups | So you can choose a chat for them when you open the app. Moved into the message you're writing once you choose, or deleted when you choose Delete |
 | The push installation ID and secret, a pairing record for each paired profile, and the key that decrypts its notifications | Device Keychain | To authenticate to the Mercury Push relay, manage pairings with your server and show commands and replies in notifications |
@@ -37,6 +38,8 @@ Keychain or to your other devices.
 Conversation transcripts are held in memory while the app is running and are re-fetched from your
 server when you resume a session. Mercury Chat does not maintain its own separate on-device archive of
 your conversations.
+
+App Lock (optional, off until you turn it on) asks for Face ID, Touch ID, Optic ID, your device passcode or your Mac password before showing the app. Your device does the check: Mercury Chat learns only whether it succeeded, and never receives your biometric data, passcode or password. The lock covers the app's screen. Notifications, calls and Live Activities outside the app still show what they normally do.
 
 Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences, along with the drafts you left there. Deleting the app removes its app preferences, but Keychain items

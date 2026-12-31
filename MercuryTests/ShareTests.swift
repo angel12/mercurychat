@@ -218,6 +218,20 @@ struct ShareTests {
         #expect(inbox.pending() == [newer] && navigation.shareOffer == newer)
     }
 
+    @Test func aShareIsOfferedOnlyOnceTheAppIsUnlocked() async throws {
+        let (server, model, navigation) = try await launch()
+        defer { model.disconnect(); server.stop(); cleanUp() }
+        let share = try add("words")
+        let lock = makeAppLock()
+        model.appLock = lock
+        model.shareArrived()
+        model.offerShare(in: navigation)
+        #expect(navigation.shareOffer == nil && inbox.pending() == [share])
+        await lock.unlock()
+        model.offerShare(in: navigation)
+        #expect(navigation.shareOffer == share)
+    }
+
     @Test func aShareTheUserWalkedAwayFromIsOfferedAgain() async throws {
         let (server, model, navigation) = try await launch()
         defer { model.disconnect(); server.stop(); cleanUp() }

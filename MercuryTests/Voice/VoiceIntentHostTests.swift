@@ -93,6 +93,49 @@ extension SharedMeterTests {
             }
         }
 
+        @Test func startIntentWaitsForTheUnlock() async throws {
+            try await withIntentHost { h, calls in
+                let lock = makeAppLock()
+                h.model.appLock = lock
+                try await h.model.intentStartVoice(.new(profile: nil))
+                #expect(h.model.voiceLaunch == nil && h.model.voiceConversation == nil)
+                await lock.unlock()
+                #expect(await eventually { h.model.voiceConversation != nil && calls.starts.count == 1 })
+                h.model.endVoice()
+            }
+        }
+
+        @Test func aRunningConversationOutlivesTheLock() async throws {
+            try await withIntentHost { h, calls in
+                try await startedVoice(h, calls: calls)
+                let host = h.model.voiceConversation
+                let window = WindowNavigation()
+                h.model.register(window)
+                let lock = makeAppLock()
+                h.model.appLock = lock
+                #expect(h.model.voiceConversation === host && calls.ends.isEmpty)
+                #expect(try await h.model.intentSetMute(true) == true)
+                // A tap on its notification shows it once unlocked.
+                let shown = h.model.liveWindows.first
+                shown?.route = nil
+                h.model.handleVoiceNotification(promptKey: "approval-1", action: .open)
+                #expect(shown?.route == nil)
+                await lock.unlock()
+                #expect(shown?.route == .voice)
+                #expect(h.model.voiceConversation === host)
+                try h.model.intentEndVoice()
+            }
+        }
+
+        @Test func sessionTitlesAreNotListedWhileLocked() async throws {
+            try await withIntentHost { h, _ in
+                await h.model.refreshProjects()
+                #expect(await eventually { !h.model.recentSessions.isEmpty })
+                h.model.appLock = makeAppLock()
+                #expect(h.model.voiceSessionChoices().isEmpty)
+            }
+        }
+
         @Test func targetsMapFromRequests() {
             #expect(
                 AppModel.voiceTarget(for: .session(storedID: "a", title: "T", profile: "p"))
