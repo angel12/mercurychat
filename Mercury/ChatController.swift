@@ -63,6 +63,7 @@ final class ChatController: Identifiable {
     /// What the composer holds. Leaving the chat keeps it as a `Draft`.
     var composerText = ""
     private(set) var attachments = ComposerAttachments()
+    @ObservationIgnored let voiceMessage = VoiceMessageRecorder()
 
     /// Runtime id — what RPCs take; recycled on backend restart.
     private(set) var runtimeID: String?
@@ -301,6 +302,7 @@ final class ChatController: Identifiable {
     /// suspended mid-RPC from publishing its results.
     func invalidate() {
         isInvalidated = true
+        voiceMessage.chatClosed()
         beginGeneration += 1
         processMonitor.detach()
         releaseOpenWaiters()
@@ -361,6 +363,22 @@ final class ChatController: Identifiable {
             if textJustSent == message { textJustSent = nil }
             await submit(message, attachments: outgoing)
         }
+    }
+
+    func recordVoiceMessage() async {
+        await voiceMessage.start(
+            for: .init(
+                attachments: attachments,
+                transcribe: { [connection, profile = branchProfile] audio in
+                    try await connection.rest.transcribe(
+                        audio: audio, mimeType: VoiceMessageRecorder.mimeType, profile: profile
+                    ).transcript
+                },
+                addText: { [weak self] words in
+                    guard let self else { return }
+                    let typed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    composerText = typed.isEmpty ? words : "\(typed)\n\(words)"
+                }))
     }
 
     /// Text a command hands back to the composer.

@@ -33,6 +33,7 @@ targets:
       - path: Mercury/BackgroundTasks.swift
       - path: Mercury/ChatController.swift
       - path: Mercury/ComposerAttachments.swift
+      - path: Mercury/VoiceMessageRecorder.swift
       - path: Mercury/DraftStore.swift
       - path: Mercury/FileAttachmentWire.swift
       - path: Mercury/ImageAttachmentPreparer.swift
@@ -246,7 +247,7 @@ targets:
           Mercury Chat uses Bluetooth to set up and manage your Hermes Gadget.
         NSMicrophoneUsageDescription: >-
           Mercury Chat listens in the Voice tab so you can talk with your
-          Hermes agent hands-free.
+          Hermes agent hands-free, and records the voice messages you send it.
         NSFaceIDUsageDescription: >-
           Mercury Chat uses Face ID to unlock the app when App Lock is on.
         NSAppTransportSecurity:
