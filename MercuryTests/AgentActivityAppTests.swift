@@ -17,13 +17,13 @@ struct AgentActivityAppTests {
         let tokens = KeychainTokenStore(service: "com.mercury.tokens.tests")
         var chat: ChatController!
 
-        init(liveActivities: Bool = true) async throws {
+        init(liveActivities: Bool = true, submitStatus: String = "streaming") async throws {
             let backend = backend
             backend.supportsLiveActivities = liveActivities
             server = try await HermesTestServer.start(rpc: { method, _ in
                 switch method {
                 case "session.create": ["session_id": "rt-1", "stored_session_id": "stored-1"]
-                case "prompt.submit": ["status": "streaming"]
+                case "prompt.submit": ["status": .string(submitStatus)]
                 default: .object([:])
                 }
             }) { request in
@@ -108,6 +108,21 @@ struct AgentActivityAppTests {
             return h.system.existing.isEmpty && h.backend.liveActivities.isEmpty
         }
         #expect(isGone)
+    }
+
+    @Test func aQueuedPromptWaitsForItsOwnTurn() async throws {
+        let h = try await Harness(submitStatus: "queued"); defer { h.stop() }
+        h.event(GatewayEvent.Kind.messageStart, ["user_text": "from the desk", "user_submission_id": "other"])
+        await h.chat.submit("count the invoices")
+        #expect(h.chat.acceptedSends == 0)
+        h.event(GatewayEvent.Kind.messageComplete, ["status": "complete", "text": "done"])
+        h.event(GatewayEvent.Kind.messageStart, ["user_text": "count the invoices"])
+        #expect(h.chat.acceptedSends == 1)
+        let started = await eventually {
+            h.clock.advance(1)
+            return !h.system.starts.isEmpty
+        }
+        #expect(started)
     }
 
     @Test func disconnectingEndsItAndTellsTheServer() async throws {

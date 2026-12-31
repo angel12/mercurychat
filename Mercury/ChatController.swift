@@ -111,8 +111,11 @@ final class ChatController: Identifiable {
     @ObservationIgnored var onSessionActivity: ((_ storedID: String, _ profile: String?) -> Void)?
     @ObservationIgnored private var activity = SessionActivityTracker()
     private(set) var handle: SessionHandle?
-    /// Prompts sent from this chat that Hermes accepted (Live Activities).
+    /// Prompts sent from this chat that Hermes accepted, once their turn can
+    /// be the running one (Live Activities).
     private(set) var acceptedSends = 0
+    /// Accepted, but waiting behind a turn that may be another device's.
+    @ObservationIgnored private var queuedSends: Set<String> = []
     private(set) var isLoading = false
     /// Keep progress visible after ChatView installs its controller: resume
     /// can finish well before REST hydration and the snapshot/event barrier.
@@ -1377,6 +1380,7 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
+            if event.type == GatewayEvent.Kind.messageStart { countStartedSends() }
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
@@ -1636,7 +1640,11 @@ final class ChatController: Identifiable {
             // The DB row exists after the first prompt; a created session
             // learns its stored id via session.info events.
             store.setUserMessageState(id: echoID, status == "queued" ? .queued : .sent)
-            acceptedSends += 1
+            if status == "queued", !store.hasStarted(echoID) {
+                queuedSends.insert(echoID)
+            } else {
+                acceptedSends += 1
+            }
             noteSessionActivity()
             if receipt.droppedReply {
                 store.setReply(of: echoID, to: nil)
@@ -1684,6 +1692,16 @@ final class ChatController: Identifiable {
             if !store.hasStarted(echoID) { store.setUserMessageState(id: echoID, .failed) }
             errorMessage = Self.describe(error)
         }
+    }
+
+    /// The turn that just started may be a queued prompt's.
+    private func countStartedSends() {
+        guard !queuedSends.isEmpty else { return }
+        let waiting = queuedSends.filter { id in
+            store.items.contains { if case .user(let m) = $0 { m.id == id && m.sendState == .queued } else { false } }
+        }
+        acceptedSends += queuedSends.count - waiting.count
+        queuedSends = waiting
     }
 
     /// Stage `attachments`, then run `submit` with the text naming the files
