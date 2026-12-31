@@ -478,7 +478,10 @@ final class AppModel {
     }
 
     /// The app is leaving the screen and may not come back.
-    func appLeavingForeground() { saveDrafts() }
+    func appLeavingForeground() {
+        saveDrafts()
+        agentActivities.appLeavingForeground()
+    }
 
     /// The app is quitting: returns once the drafts are on disk.
     func appWillTerminate() {
@@ -716,6 +719,11 @@ final class AppModel {
     var voiceLiveActivity = VoiceLiveActivityCoordinator(
         system: VoiceLiveActivityCoordinator.makeSystem())
 
+    /// Running turns as Live Activities (AppModel+AgentActivity). Settable for tests.
+    @ObservationIgnored var agentActivities: AgentLiveActivityCoordinator {
+        didSet { followAgentActivities() }
+    }
+
     private let tokenStore: KeychainTokenStore
     /// Mercury Push: pairing, per-server choices, and tap resolution.
     let push: PushCoordinator
@@ -747,10 +755,13 @@ final class AppModel {
         self.savedServers = (try? JSONDecoder().decode(
             [SavedServer].self, from: defaults.data(forKey: "savedServers") ?? Data())) ?? []
         self.push = push ?? PushCoordinator.live(system: PushSystemFactory.make())
+        agentActivities = AgentLiveActivityCoordinator(
+            system: AgentLiveActivityCoordinator.makeSystem(), defaults: defaults)
         self.push.onReregistered = { [weak self] in
             Task { await self?.syncPush() }
         }
         voiceCallCenter.delegate = self
+        followAgentActivities()
     }
 
     /// Monotonic guard for the connect flow: `connect()` suspends across the
@@ -789,6 +800,7 @@ final class AppModel {
             insecureAllowedServers.removeAll { $0 == parsed.endpoint.key }
             lentAuthenticators[parsed.endpoint.key] = nil
             if endpoint?.key == parsed.endpoint.key { disconnect() }
+            agentActivities.left(server: parsed.endpoint.key)
             // After disconnect, which saves the open drafts.
             draftStore?.removeAll(server: parsed.endpoint.key)
             // End the sign-in on the server too, so its tokens stop working.
@@ -859,6 +871,7 @@ final class AppModel {
         // prompt notifications are stale (spec §2).
         voicePromptNotifier.appLaunched()
         voiceLiveActivity.appLaunched()
+        agentActivities.appLaunched(server: lastServer.flatMap { try? ServerEndpoint.parse($0).endpoint.key })
         if connection == nil,
             let last = lastServer,
             let parsed = try? ServerEndpoint.parse(last),
@@ -1194,6 +1207,9 @@ final class AppModel {
 
     func disconnect() {
         saveDrafts()
+        // Not for a connect with nothing to leave: at launch, what an earlier
+        // process started may still be running.
+        if connection != nil, let endpoint { agentActivities.left(server: endpoint.key) }
         placedShares = [:]  // one whose draft couldn't be saved is offered again
         draftServer = nil
         draftSaveFailed = false
@@ -1303,6 +1319,7 @@ final class AppModel {
         endBackgroundRunTime()
         voiceConversation?.controller.appBecameActive()
         if !isLocked { voicePromptNotifier.appBecameActive() }
+        agentActivities.appBecameActive()
         guard let connection else { return }
         if returning { holdReconnectBanner() }
         let probeTimeout = foregroundProbeTimeout
@@ -1325,6 +1342,7 @@ final class AppModel {
         sharesDeferred = false
         beginBackgroundRunTime()
         voicePromptNotifier.appEnteredBackground()
+        agentActivities.appEnteredBackground()
     }
 
     /// Keep the process (and so the gateway socket) alive for the OS's

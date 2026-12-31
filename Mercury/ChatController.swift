@@ -111,6 +111,11 @@ final class ChatController: Identifiable {
     @ObservationIgnored var onSessionActivity: ((_ storedID: String, _ profile: String?) -> Void)?
     @ObservationIgnored private var activity = SessionActivityTracker()
     private(set) var handle: SessionHandle?
+    /// Prompts sent from this chat that Hermes accepted, once their turn can
+    /// be the running one (Live Activities).
+    private(set) var acceptedSends = 0
+    /// Accepted, but waiting behind a turn that may be another device's.
+    @ObservationIgnored private var queuedSends: Set<String> = []
     private(set) var isLoading = false
     /// Keep progress visible after ChatView installs its controller: resume
     /// can finish well before REST hydration and the snapshot/event barrier.
@@ -1381,6 +1386,10 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
+            // Before v1.1.1 only the queue in `session.info` says whose turn started.
+            if [GatewayEvent.Kind.messageStart, GatewayEvent.Kind.sessionInfo].contains(event.type) {
+                countStartedSends()
+            }
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
@@ -1640,6 +1649,12 @@ final class ChatController: Identifiable {
             // The DB row exists after the first prompt; a created session
             // learns its stored id via session.info events.
             store.setUserMessageState(id: echoID, status == "queued" ? .queued : .sent)
+            let isRunning = store.queue.contains { $0.admissionID == receipt.admissionID && $0.status == .started }
+            if status == "queued", !store.hasStarted(echoID), !isRunning {
+                queuedSends.insert(echoID)
+            } else {
+                acceptedSends += 1
+            }
             noteSessionActivity()
             if receipt.droppedReply {
                 store.setReply(of: echoID, to: nil)
@@ -1687,6 +1702,17 @@ final class ChatController: Identifiable {
             if !store.hasStarted(echoID) { store.setUserMessageState(id: echoID, .failed) }
             report(error)
         }
+    }
+
+    /// The turn that started may be a queued prompt's. One that is gone
+    /// from the chat was cancelled, or ran unseen: neither is this turn.
+    private func countStartedSends() {
+        guard !queuedSends.isEmpty else { return }
+        var waiting: Set<String> = []
+        for case .user(let message) in store.items where queuedSends.contains(message.id) {
+            if message.sendState == .queued { waiting.insert(message.id) } else { acceptedSends += 1 }
+        }
+        queuedSends = waiting
     }
 
     /// Stage `attachments`, then run `submit` with the text naming the files

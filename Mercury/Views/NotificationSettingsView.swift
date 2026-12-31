@@ -133,6 +133,7 @@
                             }
                             .disabled(inFlight > 0)
                         }
+                        liveActivitySection(choice, key)
                         Section {
                             Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)
                         }
@@ -146,6 +147,33 @@
                     await model.push.refreshAuthorization()
                     await model.syncPush()
                 }
+            }
+        }
+
+        /// Shown with notifications off too: the app updates its activities itself while it runs.
+        private func liveActivitySection(_ choice: ServerPushSettings, _ key: String) -> some View {
+            Section {
+                Toggle("Show running turns", isOn: Binding(
+                    get: { choice.showsLiveActivities },
+                    set: { model.push.setLiveActivities($0, serverKey: key) }))
+                if choice.showsLiveActivities {
+                    Toggle("Show chat titles", isOn: Binding(
+                        get: { choice.liveActivityTitles },
+                        set: { model.push.setLiveActivityTitles($0, serverKey: key) }))
+                    if !choice.enabled {
+                        Text("Turn on notifications to keep them up to date while Mercury Chat is closed.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if model.push.liveActivityProfiles.isEmpty,
+                        model.push.profileStatus.values.contains(.paired)
+                    {
+                        Text("Update Mercury Push on the server to v0.4.0 or later to keep them up to date while Mercury Chat is closed.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Live Activities")
+            } footer: {
+                Text("A turn you start here shows its progress on the Lock Screen and in the Dynamic Island. The push relay and Apple can read these updates: whether Hermes is working, waiting for you or done, and when the turn began. Titles stay on this device, but anyone who sees your Lock Screen can read them.")
             }
         }
 

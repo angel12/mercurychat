@@ -18,7 +18,7 @@ packages:
   # Packages/MercuryCore/Package.swift so both references resolve to one copy.
   MercuryKit:
     url: https://github.com/angel12/mercurykit
-    exactVersion: 0.24.0
+    exactVersion: 0.25.0
   MercuryCore:
     path: Packages/MercuryCore
 targets:
@@ -65,6 +65,10 @@ targets:
       - path: Mercury/Voice/AssistantMarkdown.swift
       - path: Shared/VoiceActivity/VoiceActivityContent.swift
       - path: Mercury/Voice/VoiceLiveActivityCoordinator.swift
+      - path: Shared/AgentActivity/AgentActivityContent.swift
+      - path: Mercury/AgentActivity/AgentLiveActivitySystem.swift
+      - path: Mercury/AgentActivity/AgentLiveActivityCoordinator.swift
+      - path: Mercury/AgentActivity/AppModel+AgentActivity.swift
       - path: Mercury/Voice/VoiceCallCenter.swift
       - path: Mercury/Voice/VoicePromptNotifier.swift
       - path: Mercury/Voice/Intents/VoiceIntentBridge.swift
@@ -93,7 +97,7 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         MACOSX_DEPLOYMENT_TARGET: "14.0"
   MercuryWidgets:
-    # The voice Live Activity, the quick-start widget, and the iOS 18
+    # The Live Activities, the quick-start widget, and the iOS 18
     # Control (sub-project 4). Shares the activity types in Shared/ and
     # sub-project 5's voice intents with the app.
     type: app-extension
@@ -252,7 +256,7 @@ targets:
           - audio
           - voip
           - bluetooth-central
-        # The voice conversation's Live Activity (sub-project 4).
+        # The voice conversation's Live Activity (sub-project 4) and running turns'.
         NSSupportsLiveActivities: true
         # Where the push preview keys are, for the notification service extension.
         MercuryPushKeychainGroup: "$(AppIdentifierPrefix)com.spencermcguire.mercurychat.push"
