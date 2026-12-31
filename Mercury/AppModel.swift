@@ -928,7 +928,10 @@ final class AppModel {
         await openConnection(endpoint: endpoint, credentials: credentials)
     }
 
-    private func openConnection(endpoint: ServerEndpoint, credentials: ServerCredentials?) async {
+    /// `saved`: the credentials are the ones just read from the Keychain.
+    private func openConnection(
+        endpoint: ServerEndpoint, credentials: ServerCredentials?, saved: Bool = false
+    ) async {
         disconnect()
         let generation = connectGeneration
         connectError = nil
@@ -952,8 +955,12 @@ final class AppModel {
         // token refresh done during validation carries into the gateway.
         // Rotations land back in the keychain.
         let authenticator: HermesAuthenticator
-        if let lent = lentAuthenticators[endpoint.key]?.authenticator, await lent.credentials == credentials {
-            authenticator = lent  // two of them could each spend the one refresh token
+        // Two of them could each spend the one refresh token. A saved sign-in
+        // that differs has just been renewed by the one in use.
+        if let lent = lentAuthenticators[endpoint.key]?.authenticator {
+            let isSame = await lent.credentials == credentials
+            authenticator =
+                saved || isSame ? lent : makeAuthenticator(endpoint: endpoint, credentials: credentials)
         } else {
             authenticator = makeAuthenticator(endpoint: endpoint, credentials: credentials)
         }
@@ -2460,7 +2467,7 @@ final class AppModel {
         }
         let navigation = pushNavigation
         pendingPushRoute = route
-        await openConnection(endpoint: target, credentials: credentials)
+        await openConnection(endpoint: target, credentials: credentials, saved: true)
         // Failed, or stopped at a sign-in / plaintext prompt: drop the tap so it
         // can't fire on some later, unrelated connection.
         if navigation == pushNavigation, connection == nil, pendingPushRoute == route { pendingPushRoute = nil }
