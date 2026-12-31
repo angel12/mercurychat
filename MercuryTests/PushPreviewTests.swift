@@ -116,6 +116,29 @@ struct PushPreviewTests {
         }
     }
 
+    /// Hermes explains every script it asks about in 170 characters, which alone would leave little room.
+    @Test func aLongExplanationIsShortenedSoTheWholeCommandShows() {
+        let script = "execute_code <<'PY'\n" + String(repeating: "x", count: 197) + "\nPY"
+        let shown = PushPreviewPresentation(
+            approval(script, detail: String(repeating: "why ", count: 42)), kind: .approval)
+        #expect(shown.category == .approval && shown.subtitle == "Needs your approval")
+        #expect(shown.body.hasPrefix(script + "\n\nwhy ") && shown.body.hasSuffix("…"))
+        #expect(shown.body.utf16.count <= 256)
+    }
+
+    @Test func approveIsNotOfferedForACommandIOSWouldCut() {
+        for command in [String(repeating: "x", count: 257), String(repeating: "😀", count: 129)] {
+            let shown = PushPreviewPresentation(approval(command), kind: .approval)
+            #expect(shown.category == .approvalDenyOnly && shown.subtitle?.contains("Open Mercury") == true)
+            #expect(shown.body.hasSuffix("…") && shown.body.utf16.count <= 256)
+        }
+        #expect(
+            PushPreviewPresentation(approval(String(repeating: "x", count: 256)), kind: .approval).category == .approval)
+        // No room to say why Hermes asks.
+        let full = approval(String(repeating: "x", count: 250), detail: "Deletes every file it can find")
+        #expect(PushPreviewPresentation(full, kind: .approval).category == .approvalDenyOnly)
+    }
+
     @Test func onlyAFinishedReplyCanBeAnswered() {
         let message = PushPreview.message(.init(sessionTitle: nil, sessionID: "s1", text: "Done."))
         let reply = PushPreviewPresentation(message, kind: .responseReady)
@@ -188,7 +211,8 @@ struct PushAnswerTests {
                 let real = PushPreviewPresentation(preview, kind: payload.kind)
                 content.title = real.title
                 content.subtitle = real.subtitle ?? ""
-                content.body = real.body
+                // iOS 27 shows and hands back only this much of a notification's text.
+                content.body = String(decoding: real.body.utf16.prefix(256), as: UTF16.self)
                 content.categoryIdentifier = real.category?.rawValue ?? ""
             }
             return await model.answerPush(
@@ -254,6 +278,28 @@ struct PushAnswerTests {
         let resume = try #require(h.sent("session.resume").first)
         #expect(resume["session_id"] == "s1" && resume["profile"] == "coder")
         #expect(h.model.connection == nil)
+    }
+
+    /// iOS cuts a notification's text, which must not read as one the relay changed.
+    @Test func longNotificationsAreAnsweredToo() async throws {
+        let h = try await harness(); defer { h.stop() }
+        let script = "execute_code <<'PY'\n" + String(repeating: "x", count: 190) + "\nPY"
+        h.calls.resume(with: Self.waiting(script))
+        var approval = try #require(Self.approval(script).objectValue)
+        approval["description"] = .string(String(repeating: "why ", count: 42))
+        #expect(await h.answer(.approve, payload: try h.notification(.object(approval))) == nil)
+        #expect(h.sent("request.answer").first?["result"]?["choice"] == "once")
+
+        let long = String(repeating: "y", count: 500)
+        h.calls.resume(with: Self.waiting(long))
+        #expect(await h.answer(.approve, payload: try h.notification(Self.approval(long))) != nil)
+        #expect(h.sent("request.answer").count == 1)
+        #expect(await h.answer(.deny, payload: try h.notification(Self.approval(long))) == nil)
+        #expect(h.sent("request.answer").last?["result"]?["choice"] == "deny")
+
+        let reply = try h.notification(["session_id": "s1", "text": .string(long)], kind: "response_ready")
+        #expect(await h.answer(.reply("thanks"), payload: reply) == nil)
+        #expect(h.sent("prompt.submit").first?["text"] == "thanks")
     }
 
     @Test func denyAnswersACutCommandToo() async throws {

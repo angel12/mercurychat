@@ -107,4 +107,42 @@ struct ReplaySupersessionTests {
         #expect(replies() == ["during the stale replay", "after the replay returned"])
         #expect(!chat.store.running)
     }
+
+    /// "Connection closed" stayed under the chat for good after a phone was unlocked. What a reconnect
+    /// can't put right stays.
+    @Test(arguments: [true, false]) func aReconnectClearsOnlyTheErrorOfTheLostConnection(lost: Bool) async throws {
+        let gate = TestReplyGate()
+        let server = try await HermesTestServer.start(
+            rpcHold: { _, params in lost && params["action"] == "goal.pause" ? gate : nil },
+            rpcReply: { method, params in
+                params["action"] == "goal.pause"
+                    ? .error(code: 5000, message: "refused", data: [:]) : Self.respond(method: method).map { .result($0) }
+            }
+        ) { request in
+            request.path == "/api/status"
+                ? TestHTTPResponse(200, #"{"auth_required": false}"#) : TestHTTPResponse(200, #"{"messages": []}"#)
+        }
+        let endpoint = try ServerEndpoint.parse("http://127.0.0.1:\(server.port)").endpoint
+        let model = AppModel(tokenStore: KeychainTokenStore(service: "com.mercury.tokens.tests"))
+        defer { gate.open(); model.disconnect(); server.stop() }
+        await model.connect(endpoint: endpoint, credentials: nil)
+        try #require(await eventually { if case .ready = model.phase { true } else { false } })
+        let chat = try #require(model.openChat(profile: nil))
+        await chat.begin(.resume(try #require(SessionSummary(json: ["id": "stored-1"]))))
+
+        let asking = Task { await chat.performGoalAction(.pause) }
+        if lost { #expect(await gate.reached.wait()) } else { await asking.value }
+        let resumes = { server.rpcRequests.filter { $0.method == "session.resume" }.count }
+        let before = resumes()
+        server.dropSockets()
+        await asking.value
+        let error = try #require(chat.errorMessage)
+        #expect(error.contains("Connection closed") == lost)
+        #expect(await eventually { resumes() > before && !chat.isLoading })
+        if lost {
+            #expect(await eventually { chat.errorMessage == nil })
+        } else {
+            #expect(chat.errorMessage == error)
+        }
+    }
 }
