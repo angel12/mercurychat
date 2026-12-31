@@ -126,6 +126,14 @@ final class FakePushBackend: @unchecked Sendable {
         get { lock.withLock { _supportsPreviews } }
         set { lock.withLock { _supportsPreviews = newValue } }
     }
+    /// False: a plugin from before Live Activities (mercury-push < 0.4.0).
+    private var _supportsLiveActivities = true
+    var supportsLiveActivities: Bool {
+        get { lock.withLock { _supportsLiveActivities } }
+        set { lock.withLock { _supportsLiveActivities = newValue } }
+    }
+    private var _liveActivities: [String: JSONValue] = [:]  // activity id → last body
+    var liveActivities: [String: JSONValue] { lock.withLock { _liveActivities } }
     private var previewKeys: [String: String] = [:]  // device id → encoded key
     func previewKey(of id: String) -> String? { lock.withLock { previewKeys[id] } }
     func setPreviewKey(_ key: String?, of id: String) { lock.withLock { previewKeys[id] = key } }
@@ -208,6 +216,13 @@ final class FakePushBackend: @unchecked Sendable {
             let rest = String(path.dropFirst(base.count + 1))
             let id = rest.components(separatedBy: "/")[0]
             guard devices[id]?.profile == profile else { return TestHTTPResponse(404, #"{"error":"device_not_found"}"#) }
+            if rest.hasPrefix(id + "/live-activities/") {
+                guard _supportsLiveActivities else { return TestHTTPResponse(405, #"{"detail":"Method Not Allowed"}"#) }
+                let activity = String(rest.dropFirst(id.count + "/live-activities/".count))
+                // Not `: nil`, which `JSONValue` reads as a null value.
+                if method == "PUT" { _liveActivities[activity] = body } else { _liveActivities.removeValue(forKey: activity) }
+                return TestHTTPResponse(204, "")
+            }
             switch method {
             case "DELETE":
                 devices[id] = nil
@@ -243,9 +258,10 @@ final class FakePushBackend: @unchecked Sendable {
         let data = try! JSONEncoder().encode(devices[id]!.preferences)
         let preferences = String(decoding: data, as: UTF8.self)
         let scopeField = _supportsSessionScope ? #","session_scope":"\#(scope)""# : ""
+        let live = _supportsLiveActivities ? #","live_activities":true"# : ""
         let encryption = !_supportsPreviews ? "" : previewKeys[id].flatMap(PushPreviewKey.init(encoded:)).map {
             #","encryption":{"cipher":"A256GCM","key_id":"\#($0.id)"}"#
         } ?? #","encryption":null"#
-        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)\#(encryption)}"#
+        return #"{"device_id":"\#(id)","device_name":"Test iPhone","preferences":\#(preferences),"paired_at":null,"last_delivery_at":null,"last_error":null,"active":\#(active)\#(scopeField)\#(live)\#(encryption)}"#
     }
 }

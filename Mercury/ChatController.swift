@@ -111,6 +111,8 @@ final class ChatController: Identifiable {
     @ObservationIgnored var onSessionActivity: ((_ storedID: String, _ profile: String?) -> Void)?
     @ObservationIgnored private var activity = SessionActivityTracker()
     private(set) var handle: SessionHandle?
+    /// Prompts sent from this chat that Hermes accepted (Live Activities).
+    private(set) var acceptedSends = 0
     private(set) var isLoading = false
     /// Keep progress visible after ChatView installs its controller: resume
     /// can finish well before REST hydration and the snapshot/event barrier.
@@ -1634,6 +1636,7 @@ final class ChatController: Identifiable {
             // The DB row exists after the first prompt; a created session
             // learns its stored id via session.info events.
             store.setUserMessageState(id: echoID, status == "queued" ? .queued : .sent)
+            acceptedSends += 1
             noteSessionActivity()
             if receipt.droppedReply {
                 store.setReply(of: echoID, to: nil)

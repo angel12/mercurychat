@@ -46,6 +46,8 @@ struct PushSettingsTests {
         #expect(loaded?.disabledProfiles == ["noisy"])
         #expect(loaded?.preferences == PushPreferences(cron: false))
         #expect(loaded?.sessionScope == .all)
+        #expect(loaded?.showsLiveActivities == true)
+        #expect(loaded?.liveActivityTitles == false)
     }
 
     @Test func corruptDataLoadsEmpty() {

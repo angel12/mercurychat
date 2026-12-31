@@ -1,6 +1,6 @@
 # Privacy Policy for Mercury Chat
 
-**Last updated:** December 30, 2026
+**Last updated:** December 31, 2026
 
 Mercury Chat is a client app for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It connects to the Hermes Agent server you choose. You do not need a Mercury Chat account. The developer operates the optional Mercury Push relay described below.
 
@@ -8,7 +8,7 @@ This policy explains what Mercury Chat stores, what it sends, and where it sends
 
 ## The short version
 
-- If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notifications in transit, whose commands and replies it can't read (see below); nothing else is transmitted to the developer.
+- If you turn on push notifications, the developer's push relay receives a device token, a pairing record for each profile you pair (labelled with the profile's name and your server's hostname), the IP addresses of your device and your server, and notifications in transit, whose commands and replies it can't read, and updates to Live Activities, which say whether your agent is working (see below); nothing else is transmitted to the developer.
 - Mercury Chat contains **no** analytics, advertising, tracking, or crash-reporting services, and no
   third-party SDKs of any kind.
 - Your messages go to your Hermes server. Voice features may contact speech providers directly. Loading a remote image in a message contacts the image host.
@@ -25,6 +25,7 @@ Mercury Chat stores the following information on your device.
 | Servers you explicitly allowed over plaintext HTTP | App preferences | So Mercury Chat does not re-prompt for a warning you already accepted |
 | Access tokens, passwords, and OAuth credentials for those servers | Device Keychain | To authenticate to your server without asking every time |
 | Push notification choices and the profile and device ID for any pending removal | App preferences (`pushSettings`) | To remember notification settings and retry failed removals |
+| The server, profile and session ID of each chat with a Live Activity, and of the last ten that ended | App preferences (`agentActivities`) | To update it, and to open the right chat when you tap it. Deleted when you disconnect from the server or remove it |
 | Messages you haven't sent yet, with their attached files and quoted reply | The app's own storage, not included in device backups | So a draft is still there when you reopen the app. Deleted when you send or clear it, delete its chat in Mercury Chat, or remove the server |
 | Text, links and files you share to Mercury Chat from another app | A folder shared by Mercury Chat and its share extension, not included in device backups | So you can choose a chat for them when you open the app. Moved into the message you're writing once you choose, or deleted when you choose Delete |
 | The push installation ID and secret, a pairing record for each paired profile, and the key that decrypts its notifications | Device Keychain | To authenticate to the Mercury Push relay, manage pairings with your server and show commands and replies in notifications |
@@ -83,6 +84,7 @@ Push notifications are off until you turn them on in **Notifications**. When the
 - Your device's Apple push token is sent to the Mercury Push relay at `mpns.angelsolutionsnm.com`, which is operated by the developer; the relay gives the app an installation ID and secret. For each profile you turn on, your Hermes server pairs with the relay under a label made of the profile's name and the server's hostname (for example `coder@my-mac`). Your Hermes server keeps a matching record and sends notifications through the relay.
 - The relay sees the IP addresses of your device and of your Hermes server when they connect to it, and uses them for rate limiting.
 - Notifications carry short generic text (for example "Needs your approval" or "Response ready"), a session title or cron job name, and identifiers the app uses to open the right session. The relay passes them to Apple for delivery as they arrive and doesn't store them. If **Show commands and replies** is on (it is by default), an approval also carries its command and session title, and a finished reply carries its first few hundred characters. Your Hermes server encrypts these with a key that only it and your device hold, so neither the relay nor Apple can read them. Your device decrypts them to show the notification. Turn the switch off in **Notifications** and your server stops adding them.
+- Live Activities show a turn you start on your iPhone's Lock Screen and in the Dynamic Island. Mercury Chat draws them on your device. When notifications are on, your Hermes server can also keep them up to date while the app is closed. For that, Mercury Chat gives your server the activity's own Apple push token, and your server sends it to the relay with each update, which the relay passes to Apple. These updates can't be encrypted, so the relay and Apple can read them. An update says whether Hermes is working, needs approval, needs an answer, has finished, has failed or was stopped, and when the turn began. Together with when updates arrive, that shows when your agent is at work. An update never contains a chat title, message, command, file name or reply, and doesn't name the chat; as with notifications, the relay knows which pairing sent it. The relay stores neither the token nor the updates. Your server deletes the token when the turn ends, and after 12 hours at most. **Show chat titles** is off by default: titles stay on your device, but anyone who can see your Lock Screen can read them. Turn Live Activities off in **Notifications**.
 - The installation ID, its secret, and the pairing records are stored in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synchronized).
 - Turning notifications off requests removal of each pairing. If the server cannot confirm removal, notifications may still arrive. Mercury shows pending removals in notification settings and retries when it reconnects. You can also retry there manually. The relay deletes installations that have no pairings, and ones idle for 90 days.
 

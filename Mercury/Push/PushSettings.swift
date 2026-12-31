@@ -15,6 +15,10 @@ struct ServerPushSettings: Codable, Equatable, Sendable {
     var sessionScope = PushSessionScope.all
     /// Commands and replies in notifications, encrypted for this device, with buttons to answer.
     var showsPreviews = true
+    /// Running turns as Live Activities. Works without notifications too, while the app runs.
+    var showsLiveActivities = true
+    /// Chat titles in them. Off by default: they show on the Lock Screen.
+    var liveActivityTitles = false
 }
 
 // In an extension so the memberwise initializer survives.
@@ -30,7 +34,9 @@ extension ServerPushSettings {
             preferences: try container.decodeIfPresent(PushPreferences.self, forKey: .preferences)
                 ?? PushPreferences(),
             sessionScope: try container.decodeIfPresent(PushSessionScope.self, forKey: .sessionScope) ?? .all,
-            showsPreviews: try container.decodeIfPresent(Bool.self, forKey: .showsPreviews) ?? true)
+            showsPreviews: try container.decodeIfPresent(Bool.self, forKey: .showsPreviews) ?? true,
+            showsLiveActivities: try container.decodeIfPresent(Bool.self, forKey: .showsLiveActivities) ?? true,
+            liveActivityTitles: try container.decodeIfPresent(Bool.self, forKey: .liveActivityTitles) ?? false)
     }
 }
 

@@ -20,6 +20,23 @@ private func connectionPayload(op: String, seq: Int, settled: Bool? = nil) -> St
 @MainActor
 @Suite("TranscriptStore reduction")
 struct TranscriptStoreTests {
+    @Test func turnOutcomeFollowsTheLastReply() {
+        let store = TranscriptStore()
+        for (status, outcome) in [
+            ("complete", TranscriptStore.TurnOutcome.finished), ("error", .failed), ("interrupted", .stopped),
+        ] {
+            store.apply(event("message.start", "{}"))
+            #expect(store.lastTurnOutcome == nil)
+            store.apply(event("message.complete", #"{"status": "\#(status)", "text": "x"}"#))
+            store.apply(event("session.info", #"{"running": false}"#))
+            #expect(store.lastTurnOutcome == outcome)
+        }
+        // The end of this one was missed.
+        store.setRunning(true)
+        store.setRunning(false)
+        #expect(store.lastTurnOutcome == nil)
+    }
+
     @Test func unsavedReplyAddsTheServersWarning() {
         let store = TranscriptStore()
         store.appendUserMessage("hello")

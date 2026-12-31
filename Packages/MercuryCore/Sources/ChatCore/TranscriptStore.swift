@@ -27,6 +27,12 @@ public final class TranscriptStore {
     /// (`message.complete` can be followed by chained turns).
     public private(set) var running = false
 
+    /// How a turn ended.
+    public enum TurnOutcome: Sendable, Equatable { case finished, failed, stopped }
+    /// How the latest turn's last reply ended. Nil from the start of a turn
+    /// until then, and when the end was missed (a dropped connection).
+    public private(set) var lastTurnOutcome: TurnOutcome?
+
     /// `tool.generating {name}` — transient "preparing…" hint. No tool row
     /// exists yet (that happens at `tool.start`).
     public private(set) var generatingToolName: String?
@@ -793,6 +799,7 @@ public final class TranscriptStore {
             finishTurn(endedLive: wasRunning)
             recomputeForkMarker()
         } else if !wasRunning {
+            lastTurnOutcome = nil
             sealedToolRows.removeAll()
             recomputeWorkFolds()
         }
@@ -1436,6 +1443,7 @@ public final class TranscriptStore {
             }
             running = true
             turnTextRendered = false
+            if starting || !replayed { lastTurnOutcome = nil }
             if !replayed {
                 inflightPromptShown = false
                 unstartedEchoes.removeAll { joinedEchoes.contains($0) }
@@ -1767,6 +1775,14 @@ public final class TranscriptStore {
     private func completeTurnMessage(_ payload: JSONValue) {
         let status = payload["status"]?.stringValue
         let finalText = payload["text"]?.stringValue ?? ""
+        lastTurnOutcome =
+            if status == "error" {
+                .failed
+            } else if status == "interrupted" || payload["outcome"]?.stringValue == "cancelled" {
+                .stopped
+            } else {
+                .finished
+            }
 
         var index = openBubbleIndex
         if index == nil, !finalText.isEmpty {

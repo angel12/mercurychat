@@ -14,7 +14,7 @@ Mercury Chat has no backend of its own — see [PRIVACY.md](PRIVACY.md) for what
 ## Architecture
 
 ```
-Mercury.xcodeproj              — Mercury (iPhone/iPad/Mac/Vision), MercuryWidgets (iOS Live Activity),
+Mercury.xcodeproj              — Mercury (iPhone/iPad/Mac/Vision), MercuryWidgets (iOS Live Activities),
                                  and MercuryTests (headless macOS tests)
 MercuryTests/                  — app-layer tests (AppModel glue); Xcode target only, not part
                                  of `swift test` — run with:
@@ -73,6 +73,7 @@ Both test workflows fetch MercuryKit from GitHub.
 - One socket per connection; profile scoping via the `profile` param (no per-profile socket pooling).
 - Voice supports new and resumed conversations. Speech recognition and synthesis use the server relay or configured providers as described in [the privacy policy](PRIVACY.md).
 - iOS push notifications via Mercury Push (angel12/mercury-push). The Hermes plugin must be enabled in each profile. Each server can limit notifications to "Only this device's" sessions (mercury-push 0.2.0+): sessions created or messaged from this device are claimed for it, and claims are best effort. "This device's, and others when I'm away" (mercury-push `4c77db2`+) adds the other sessions while no computer is in use: Hermes Desktop, its Webapp, or Mercury Chat on a Mac, which reports how long the Mac has been idle and counts only while it is the active app. This needs Hermes 1.0.1 or later; an older one can't tell, so the other sessions always notify. With mercury-push 0.3.0+, an approval's notification shows its command and a finished reply's shows how it starts, both encrypted for the device (AES-256-GCM, one key per pairing) and decrypted by the `MercuryNotifications` extension. Approve once, Deny and Reply work from the notification and need the phone unlocked. Approve is offered only when the whole command is shown.
+- A turn sent from an iPhone or iPad shows as a Live Activity once it has run 4 seconds, or as soon as the app is left (`Mercury/AgentActivity`, `MercuryWidgets/AgentLiveActivityWidget`): working, needs approval, needs an answer, then how it ended. At most three show, one per chat, and none for the chat in the voice conversation, which has its own. While Mercury runs it updates them itself, good for 2 minutes at a time. With mercury-push 0.4.0+ and a relay that supports it, the plugin gets each activity's push token and keeps it right while Mercury is suspended, good for 20 minutes at a time. After that an activity says "Out of date". These pushes can't be encrypted, so they carry only the state and when the turn began. Titles come from the app and are off by default: they would show on the Lock Screen, even while an app lock is on.
 
 ## Connection recipes
 
@@ -146,3 +147,20 @@ Push delivery follows the embedded provisioning profile. A development `aps-envi
 - [ ] A finished reply that contains a percent sign, such as "50% done", shows it and can be answered.
 - [ ] With "Show commands and replies" off, or iOS "Show Previews" set to Never, no command or reply appears and there are no buttons.
 - [ ] Sending a message from another device that is set to "All sessions" moves that session's notifications to that device.
+
+### Live Activities for running turns (iOS)
+The simulator shows activities and the app's own updates. Updates while Mercury is suspended need a real iPhone, mercury-push 0.4.0+ and an updated relay.
+
+- [ ] Send a prompt that runs for a minute. After 4 seconds an activity shows "Working" and the time. A reply that takes 2 seconds shows none.
+- [ ] Send a prompt and lock the phone at once: the activity is there.
+- [ ] An approval shows "Needs approval" and a question "Needs an answer". Answering goes back to "Working".
+- [ ] Finishing in front of you takes the activity away. Finishing while the phone is locked shows "Finished", for 5 minutes or until Mercury is opened.
+- [ ] Tapping the activity opens its chat: with another chat open, with Mercury closed, and after it finished.
+- [ ] A message queued behind the running turn keeps the same activity, and the time starts again.
+- [ ] Stop, Disconnect, removing the server and switching off "Show running turns" each take it away.
+- [ ] Swiping it away keeps it away for that turn.
+- [ ] During a voice conversation only the voice activity shows. Force-quit Mercury with both kinds on screen, and reopen it: the voice activity goes, and the turn's stays only if pushes update it.
+- [ ] Without notifications, lock the phone for 3 minutes during a turn: it says "Out of date".
+- [ ] Real iPhone: lock it for 10 minutes during a turn. The activity follows approvals and the ending, and each makes one sound at most, from its notification.
+- [ ] Real iPhone: force-quit Mercury during a turn. The activity still shows the ending.
+- [ ] Real iPhone: against mercury-push 0.3.0, Settings asks for an update and the activity goes out of date when Mercury is suspended.

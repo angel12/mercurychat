@@ -70,6 +70,8 @@ final class PushCoordinator {
     private(set) var scopeSupportedProfiles: Set<String> = []
     /// The connected server's paired profiles whose plugin can encrypt previews (mercury-push 0.3.0+).
     private(set) var previewSupportedProfiles: Set<String> = []
+    /// The connected server's paired profiles whose plugin can update Live Activities (mercury-push 0.4.0+).
+    private(set) var liveActivityProfiles: Set<String> = []
     /// Whether the connected server can limit notifications to this device's sessions.
     var supportsSessionScope: Bool { !scopeSupportedProfiles.isEmpty }
     /// Bumped by `resetConnection()`; work started under an older value must not write status.
@@ -248,6 +250,7 @@ final class PushCoordinator {
                 confirmedThisConnection.remove(profile)
                 scopeSupportedProfiles.remove(profile)
                 previewSupportedProfiles.remove(profile)
+                liveActivityProfiles.remove(profile)
             }
             do {
                 if records.contains(where: { $0.profile == profile && $0.deviceID == deviceID }) {
@@ -389,6 +392,7 @@ final class PushCoordinator {
                     }
                     switch try await pairing.syncPairing(server: server, profile: profile) {
                     case .paired(let device):
+                        noteLiveActivities(device, profile: profile, gen: gen)
                         // A failed PATCH must not prevent the other setting from converging.
                         var scopeError: Error?
                         do {
@@ -441,6 +445,7 @@ final class PushCoordinator {
         // scope the settings show: that shows as an error, and the next sync retries.
         guard case .paired(let device) = try await pairing.syncPairing(server: server, profile: profile)
         else { throw PushDevicesError.deviceNotFound }
+        noteLiveActivities(device, profile: profile, gen: gen)
         try await reconcileScope(device, profile: profile, server: server, scope: choice.sessionScope, gen: gen)
         try await reconcilePreviews(device, profile: profile, server: server, on: choice.showsPreviews, gen: gen)
         setStatus(profile, .paired, gen)
@@ -502,7 +507,32 @@ final class PushCoordinator {
         confirmedThisConnection = []
         scopeSupportedProfiles = []
         previewSupportedProfiles = []
+        liveActivityProfiles = []
         enableError = nil
+    }
+
+    // MARK: Live Activities
+
+    private func noteLiveActivities(_ device: PushDevice, profile: String, gen: Int) {
+        guard gen == generation else { return }
+        if device.supportsLiveActivities {
+            liveActivityProfiles.insert(profile)
+        } else {
+            liveActivityProfiles.remove(profile)
+        }
+    }
+
+    func setLiveActivities(_ on: Bool, serverKey: String) {
+        update(serverKey) { $0.showsLiveActivities = on }
+    }
+
+    func setLiveActivityTitles(_ on: Bool, serverKey: String) {
+        update(serverKey) { $0.liveActivityTitles = on }
+    }
+
+    /// The device id Hermes knows this device by, for one of its profiles.
+    func deviceID(server: String, profile: String) async -> String? {
+        await pairing.pairings().first { $0.server == server && $0.profile == profile }?.deviceID
     }
 
     // MARK: Taps
