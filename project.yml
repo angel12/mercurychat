@@ -18,7 +18,7 @@ packages:
   # Packages/MercuryCore/Package.swift so both references resolve to one copy.
   MercuryKit:
     url: https://github.com/angel12/mercurykit
-    revision: f14da7b9bd53b19ecb8caab664913379b5f6b592
+    exactVersion: 0.26.0
   MercuryCore:
     path: Packages/MercuryCore
 targets:
