@@ -270,13 +270,23 @@ struct AppLockTests {
         #expect(rig.authenticator.asked == [.unlock, .unlock])
     }
 
-    @Test func leavingInsteadOfTurningItOffLocksAtOnce() async {
+    @Test(arguments: [false, true])
+    func leavingInsteadOfTurningItOffLocksAtOnce(backBeforeItEnds: Bool) async {
         let rig = await unlocked()
         defer { rig.cleanUp() }
         rig.authenticator.outcome = .cancelled
-        rig.authenticator.duringPrompt = { [unowned rig] in rig.lock.left(inBackground: true) }
+        rig.authenticator.duringPrompt = { [unowned rig] in
+            rig.lock.left(inBackground: true)
+            if backBeforeItEnds { rig.lock.returned() }
+        }
         await rig.lock.setEnabled(false)
         #expect(rig.lock.isLocked)
+        // A prompt that put the app in the background itself still counts.
+        await rig.lock.unlock()
+        rig.authenticator.outcome = .success
+        await rig.lock.unlock()
+        await rig.lock.setEnabled(false)
+        #expect(!rig.lock.isLocked && !rig.lock.isEnabled)
     }
 
     @Test func leavingWhileTurningItOnStillLocks() async {

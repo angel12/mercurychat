@@ -61,6 +61,8 @@ final class AppLock {
     @ObservationIgnored private var promptsOnReturn = true
     @ObservationIgnored private var leftDuringPrompt = false
     @ObservationIgnored private var grace = AppLock.promptGrace
+    /// When the app went to the background with a prompt still up.
+    @ObservationIgnored private var leftPromptAt: ContinuousClock.Instant?
     /// The scene is inactive because of our own prompt, not the app switcher.
     @ObservationIgnored private var inactiveFromPrompt = false {
         didSet { if inactiveFromPrompt != oldValue { onChange?() } }
@@ -122,7 +124,10 @@ final class AppLock {
     func left(inBackground: Bool = false) {
         guard !isAuthenticating else {
             leftDuringPrompt = true
-            if inBackground { grace = .zero }
+            if inBackground {
+                grace = .zero
+                leftPromptAt = leftPromptAt ?? now()
+            }
             return
         }
         waiting = nil
@@ -144,6 +149,12 @@ final class AppLock {
         checkTime()
         awaySince = nil
         leftDuringPrompt = false
+        // Back before the prompt has ended: if it ends in success, that opens the app.
+        if isEnabled, let leftPromptAt, now() - leftPromptAt >= delay.duration {
+            promptsOnReturn = true
+            locked = true
+        }
+        leftPromptAt = nil
     }
 
     /// The app is in front and can show a prompt.
@@ -217,8 +228,10 @@ final class AppLock {
         promptsOnReturn = false
         isAuthenticating = true
         grace = Self.promptGrace
+        leftPromptAt = nil
         let outcome = await authenticator.authenticate(for: purpose)
         isAuthenticating = false
+        leftPromptAt = nil
         // The app switcher cancels the prompt, and would then show an open app.
         if outcome != .success { inactiveFromPrompt = false } else { grace = Self.promptGrace }
         return outcome
