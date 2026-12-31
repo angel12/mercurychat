@@ -145,7 +145,7 @@ struct SidebarView: View {
                     Button("All Servers") { if path.last != .servers { path.append(.servers) } }
                     Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)
                     Divider()
-                    Button("Disconnect", role: .destructive) { model.disconnect() }
+                    Button("Disconnect", role: .destructive) { Task { await model.leaveServer() } }
                 } label: {
                     Label("Server", systemImage: "server.rack")
                 }

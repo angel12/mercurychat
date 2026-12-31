@@ -162,8 +162,8 @@ final class ComposerAttachments {
     /// may have filled while this one was being encoded). Returns false —
     /// with the cap error set — when there is no room left.
     @discardableResult
-    func append(_ attachment: PendingAttachment) -> Bool {
-        guard items.count < Self.maxAttachments else {
+    func append(_ attachment: PendingAttachment, pastCap: Bool = false) -> Bool {
+        guard pastCap || items.count < Self.maxAttachments else {
             error = "Up to \(Self.maxAttachments) attachments per message."
             return false
         }
@@ -196,7 +196,9 @@ final class ComposerAttachments {
     /// The kind is decided from the filename BEFORE the read, because the byte
     /// ceiling depends on it: PDFs are capped by the server's `pdf.attach`
     /// limit, everything else by the source cap.
-    func addReserved(contentsOf url: URL) async {
+    /// Returns what it staged, except for images.
+    @discardableResult
+    func addReserved(contentsOf url: URL, pastCap: Bool = false) async -> PendingAttachment? {
         defer { endPreparation() }
         let kind = Self.kind(forFilename: url.lastPathComponent)
         let maxBytes = kind == .pdf ? Self.maxPDFBytes : Self.maxSourceFileBytes
@@ -217,7 +219,8 @@ final class ComposerAttachments {
             case .pdf, .file:
                 // No transcode for non-images: raw bytes go on the wire, and
                 // there is no thumbnail — the tray/transcript render a chip.
-                append(PendingAttachment(filename: url.lastPathComponent, data: data, kind: kind))
+                let item = PendingAttachment(filename: url.lastPathComponent, data: data, kind: kind)
+                if append(item, pastCap: pastCap) { return item }
             case .audio, .video:
                 // Raw bytes go on the wire; a copy in the clip cache lets the
                 // sent row play the clip without holding the bytes.
@@ -227,7 +230,9 @@ final class ComposerAttachments {
                 }.value
                 let item = PendingAttachment(
                     filename: name, data: data, kind: kind, localURL: copy?.url)
-                if append(item), let copy { draftClips[copy.url] = copy }
+                guard append(item, pastCap: pastCap) else { return nil }
+                if let copy { draftClips[copy.url] = copy }
+                return item
             }
         case .failure(.tooLarge):
             error =
@@ -241,6 +246,7 @@ final class ComposerAttachments {
         case .failure(.unreadable):
             error = "Couldn't read \(url.lastPathComponent)."
         }
+        return nil
     }
 
     /// Encode + append for a preparation whose slot is already reserved.

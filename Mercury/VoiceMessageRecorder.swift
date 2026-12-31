@@ -33,12 +33,30 @@ final class VoiceMessageRecorder {
     nonisolated static let filename = "voice-message.m4a"
     nonisolated static let mimeType = "audio/m4a"
 
-    /// Which chat is recording. Another window's recording ends when this
-    /// one starts.
+    /// Which chat has the microphone.
     @MainActor final class Turn {
         static let shared = Turn()
         fileprivate weak var holder: VoiceMessageRecorder?
+
+        var isTaken: Bool { holder != nil }
+
+        /// Ends any recording, keeping it, and returns once the microphone is
+        /// free and the recording is in its tray. For whatever needs the
+        /// audio session next, or is about to drop the chat.
+        func end() async {
+            while let current = holder {
+                await current.stop()
+                if holder === current { holder = nil }
+            }
+        }
     }
+
+    nonisolated static var folder: URL {
+        FileManager.default.temporaryDirectory.appending(path: "VoiceMessages", directoryHint: .isDirectory)
+    }
+
+    /// At launch: what a recording cut off by a crash left.
+    nonisolated static func removeLeftovers() { try? FileManager.default.removeItem(at: folder) }
 
     private(set) var phase: Phase = .idle
     var level: Float { capture.level }
@@ -51,7 +69,9 @@ final class VoiceMessageRecorder {
     @ObservationIgnored private var file: URL?
     /// False once the chat has gone: the recording is kept, its words aren't.
     @ObservationIgnored private var wantsText = true
-    @ObservationIgnored private var transcription: Task<Void, Never>?
+    /// Closing the file, whether to keep it or not.
+    @ObservationIgnored private var closing: Task<Void, Never>?
+    @ObservationIgnored private var transcription: (clip: PendingAttachment.ID, task: Task<Void, Never>)?
     /// Counts starts, so one cancelled while asking for the microphone stays so.
     @ObservationIgnored private var attempt = 0
 
@@ -78,15 +98,16 @@ final class VoiceMessageRecorder {
         phase = .starting
         attempt += 1
         let mine = attempt
-        if let other = turn.holder, other !== self { await other.stop() }
+        // Another window's recording ends when this one starts.
+        await turn.end()
+        guard phase == .starting, mine == attempt else { return }
         turn.holder = self
         let allowed = await microphone.request() == .granted
         guard phase == .starting, mine == attempt else { return }  // cancelled meanwhile
         guard allowed else {
             return abandon("Mercury Chat can't use the microphone. Allow it in the system's privacy settings.")
         }
-        let folder = FileManager.default.temporaryDirectory
-            .appending(path: "VoiceMessages/\(UUID().uuidString)", directoryHint: .isDirectory)
+        let folder = Self.folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let file = folder.appending(path: Self.filename)
         self.file = file
         do {
@@ -100,27 +121,38 @@ final class VoiceMessageRecorder {
         }
     }
 
-    /// Finish and keep the recording. Returns once it's in the tray; its
-    /// words follow.
+    /// Finish and keep the recording. Returns once it's in the tray and the
+    /// microphone is free; its words follow.
     func stop() async {
-        if phase == .starting { return cancel() }
+        if phase == .starting { cancel() }
+        close(keeping: true)
+        await closing?.value
+    }
+
+    /// Throw the recording away.
+    func cancel() {
+        if phase == .starting { abandon(nil) }
+        close(keeping: false)
+    }
+
+    private func close(keeping: Bool) {
         guard case .recording(let since) = phase, let destination, let file else { return }
         phase = .finishing
         let length = now().timeIntervalSince(since)
-        let complete = await capture.stop()
-        if length < Self.shortest {
-            return abandon("That recording was too short.")
+        closing = Task {
+            defer { closing = nil }
+            let complete = await capture.stop()
+            if !keeping { return abandon(nil) }
+            if length < Self.shortest { return abandon("That recording was too short.") }
+            guard complete else { return abandon("Couldn't save the recording.") }
+            // Takes the reservation. Files a command gave back may have filled
+            // the tray since; the recording is the only copy, so it goes in.
+            let clip = await destination.attachments.addReserved(contentsOf: file, pastCap: true)
+            removeFile()
+            guard wantsText, let clip else { return finish() }
+            phase = .transcribing
+            transcription = (clip.id, Task { await transcribe(clip, for: destination) })
         }
-        guard complete else { return abandon("Couldn't save the recording.") }
-        let attachments = destination.attachments
-        let earlier = Set(attachments.items.map(\.id))
-        await attachments.addReserved(contentsOf: file)  // takes the reservation
-        removeFile()
-        guard wantsText, let clip = attachments.items.first(where: { !earlier.contains($0.id) }) else {
-            return finish()
-        }
-        phase = .transcribing
-        transcription = Task { await transcribe(clip, for: destination) }
     }
 
     private func transcribe(_ clip: PendingAttachment, for destination: Destination) async {
@@ -130,11 +162,11 @@ final class VoiceMessageRecorder {
         } catch {
             result = .failure(error)
         }
-        let skipped = Task.isCancelled
+        // Skipped: another recording may be under way by now.
+        guard !Task.isCancelled else { return }
         finish()
         let attachments = destination.attachments
-        // Skipped, or the recording was removed from the tray.
-        guard !skipped, attachments.items.contains(where: { $0.id == clip.id }) else { return }
+        guard attachments.items.contains(where: { $0.id == clip.id }) else { return }
         switch result {
         case .success(let text):
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -149,22 +181,20 @@ final class VoiceMessageRecorder {
         }
     }
 
-    /// Throw the recording away.
-    func cancel() {
-        switch phase {
-        case .starting: abandon(nil)
-        case .recording:
-            phase = .finishing
-            Task {
-                _ = await capture.stop()
-                abandon(nil)
-            }
-        case .idle, .finishing, .transcribing: break
-        }
+    /// Keep the recording without waiting for its words.
+    func skipText() {
+        guard let transcription else { return }
+        transcription.task.cancel()
+        finish()
     }
 
-    /// Send the recording without waiting for its words.
-    func skipText() { transcription?.cancel() }
+    /// Its words aren't wanted once the recording is out of the tray.
+    func trayChanged() {
+        guard let transcription, let destination,
+            !destination.attachments.items.contains(where: { $0.id == transcription.clip })
+        else { return }
+        skipText()
+    }
 
     /// The chat is leaving the screen: its draft keeps the recording.
     func chatClosed() {
@@ -273,8 +303,7 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
                 // Send waits for this, so it can't wait forever.
                 Task { [weak self] in
                     try? await Task.sleep(for: .seconds(5))
-                    guard self?.recorder === recorder else { return }
-                    self?.recorderFinished(false)
+                    self?.recorderFinished(ObjectIdentifier(recorder), false)
                 }
             }
         }
@@ -297,15 +326,18 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
     }
 
     nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        Task { @MainActor in self.recorderFinished(flag) }
+        let id = ObjectIdentifier(recorder)
+        Task { @MainActor in self.recorderFinished(id, flag) }
     }
 
     nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
-        Task { @MainActor in self.recorderFinished(false) }
+        let id = ObjectIdentifier(recorder)
+        Task { @MainActor in self.recorderFinished(id, false) }
     }
 
-    private func recorderFinished(_ complete: Bool) {
-        guard recorder != nil, finished == nil else { return }
+    private func recorderFinished(_ id: ObjectIdentifier, _ complete: Bool) {
+        // Not a late word from an earlier recording.
+        guard let recorder, ObjectIdentifier(recorder) == id, finished == nil else { return }
         finished = complete
         if let closing {
             self.closing = nil

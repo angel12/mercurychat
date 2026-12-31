@@ -1,3 +1,4 @@
+import ChatCore
 import Foundation
 import MercuryVoiceEngine
 import Testing
@@ -13,6 +14,8 @@ struct VoiceMessageRecorderTests {
         private(set) var file: URL?
         private(set) var ended: (@MainActor () -> Void)?
         private(set) var stops = 0
+        /// Holds `stop` until cleared.
+        var closes = true
 
         func start(_ file: URL, limit: TimeInterval, ended: @escaping @MainActor () -> Void) throws {
             if failsToStart { throw SystemVoiceMessageCapture.CannotRecord() }
@@ -23,6 +26,7 @@ struct VoiceMessageRecorderTests {
 
         func stop() async -> Bool {
             stops += 1
+            while !closes { await Task.yield() }
             return saves
         }
     }
@@ -57,7 +61,8 @@ struct VoiceMessageRecorderTests {
                     attachments: attachments,
                     transcribe: { [unowned self] data in
                         heard.append(data)
-                        while hold { try await Task.sleep(for: .milliseconds(5)) }
+                        // A shared sign-in refresh doesn't notice cancellation either.
+                        while hold { await Task.yield() }
                         return try words.get()
                     },
                     addText: { [unowned self] in text.append($0) }))
@@ -107,9 +112,15 @@ struct VoiceMessageRecorderTests {
         await composer.recorder.stop()
         #expect(composer.recorder.phase == .transcribing)
         composer.recorder.skipText()
+        #expect(composer.idle)  // at once: Send works
+        await composer.start()
+        composer.hold = false
+        for _ in 0..<20 { await Task.yield() }
+        // The skipped request's answer touches neither the text nor the next recording.
+        guard case .recording = composer.recorder.phase else { Issue.record("stopped recording"); return }
+        #expect(composer.attachments.items.count == 1 && composer.text.isEmpty && composer.attachments.error == nil)
+        composer.recorder.cancel()
         #expect(await eventually { composer.idle })
-        #expect(composer.attachments.items.count == 1 && composer.text.isEmpty)
-        #expect(composer.attachments.error == nil)
     }
 
     @Test func aRecordingRemovedFromTheTrayAddsNoText() async {
@@ -118,9 +129,29 @@ struct VoiceMessageRecorderTests {
         await composer.record()
         await composer.recorder.stop()
         composer.attachments.items = []
+        composer.recorder.trayChanged()
+        #expect(composer.idle)
         composer.hold = false
-        #expect(await eventually { composer.idle })
+        for _ in 0..<20 { await Task.yield() }
         #expect(composer.text.isEmpty)
+    }
+
+    /// A command's files can come back to the tray during a recording, and a
+    /// photo can land just as it ends.
+    @Test func aRecordingGetsItsOwnWordsAndRoomInAFullTray() async {
+        let composer = Composer()
+        await composer.record()
+        composer.microphone.closes = false
+        let stopping = Task { await composer.recorder.stop() }
+        composer.attachments.putBack(
+            (0..<ComposerAttachments.maxAttachments).map {
+                PendingAttachment(filename: "\($0).txt", data: Data([UInt8($0)]), kind: .file)
+            })
+        composer.microphone.closes = true
+        await stopping.value
+        #expect(await eventually { composer.idle })
+        #expect(composer.attachments.items.count == ComposerAttachments.maxAttachments + 1)
+        #expect(composer.heard == [Data("sound".utf8)])
     }
 
     @Test func nothingIsKeptOfADiscardedShortOrFailedRecording() async throws {
@@ -183,8 +214,18 @@ struct VoiceMessageRecorderTests {
         await first.record()
         await second.record()
         #expect(first.microphone.stops == 1 && first.attachments.items.count == 1)
-        #expect(second.microphone.stops == 0 && second.attachments.items.isEmpty)
+        // One still closing has the microphone until it's done.
+        first.recorder.skipText()
+        second.microphone.closes = false
         second.recorder.cancel()
-        #expect(await eventually { second.idle && first.idle })
+        let starting = Task { await first.start() }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(first.recorder.phase == .starting)
+        second.microphone.closes = true
+        await starting.value
+        guard case .recording = first.recorder.phase else { Issue.record("didn't record"); return }
+        first.clock.date += 3
+        await turn.end()
+        #expect(!turn.isTaken && first.attachments.items.count == 2)
     }
 }

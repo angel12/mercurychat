@@ -499,8 +499,6 @@ private struct ChatContentView: View {
     private var playClip: PlayClipAction {
         PlayClipAction(chatID: controller.id) { attachment in
             playingClip = attachment
-            // It would be recorded too.
-            Task { await controller.voiceMessage.stop() }
         }
     }
 
@@ -1066,6 +1064,12 @@ private struct ComposerView: View {
                 if phase == .background { Task { await controller.voiceMessage.stop() } }
             }
         #endif
+        #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+                Task { await controller.voiceMessage.stop() }
+            }
+        #endif
+        .onChange(of: attachments.items.map(\.id)) { controller.voiceMessage.trayChanged() }
         .onDisappear { controller.voiceMessage.chatClosed() }
         // Ask while a single-line `/` command is being typed; the task id
         // restarts (and cancels) the lookup on every keystroke, and the

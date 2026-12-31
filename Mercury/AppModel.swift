@@ -528,6 +528,11 @@ final class AppModel {
         wireVoiceCoordination(controller)
         let host = VoiceConversationHost(target: target, controller: controller, profile: profile)
         voiceConversation = host
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard generation == voiceGeneration, voiceConversation === host else {
+            await controller.teardown()
+            return
+        }
         voiceCallCenter.startCall(displayName: host.callDisplayName)
         voiceLiveActivity.conversationStarted { [weak host] in host?.activityContent }
         voicePromptNotifier.requestAuthorizationIfNeeded()
@@ -1223,6 +1228,15 @@ final class AppModel {
         connectError = note
     }
 
+    /// Disconnect at the user's request: a voice message being recorded gets
+    /// into its draft first.
+    func leaveServer() async {
+        let generation = connectGeneration
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard generation == connectGeneration else { return }
+        disconnect()
+    }
+
     func disconnect() {
         saveDrafts()
         // Not for a connect with nothing to leave: at launch, what an earlier
@@ -1721,6 +1735,8 @@ final class AppModel {
                 } else {
                     self.connectError = HermesError.unauthorized.errorDescription
                 }
+                await VoiceMessageRecorder.Turn.shared.end()
+                guard generation == self.connectGeneration else { return false }
                 self.disconnect()
                 return false
             }
@@ -2431,6 +2447,10 @@ final class AppModel {
 
     private func switchServer(for route: PushTapRoute) async {
         guard let key = route.serverKey, let target = try? ServerEndpoint.parse(key).endpoint else { return }
+        let tap = pushNavigation
+        let generation = connectGeneration
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard tap == pushNavigation, generation == connectGeneration else { return }
         guard let credentials = tokenStore.credentials(for: target) else {
             disconnect()
             connectPrefill = key

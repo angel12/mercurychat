@@ -9,6 +9,9 @@ struct MercuryApp: App {
         /// The global mute shortcut (Settings › Voice).
         @State private var hotKeys: VoiceHotKeyController
     #endif
+    #if os(macOS)
+        @NSApplicationDelegateAdaptor(QuitDelegate.self) private var quitDelegate
+    #endif
     #if os(iOS) || os(visionOS)
         @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     #endif
@@ -25,6 +28,7 @@ struct MercuryApp: App {
 
     init() {
         MediaClipCache.removeLocalCopies()
+        VoiceMessageRecorder.removeLeftovers()
         #if os(iOS)
             let model = AppModel(draftStore: .live(), shareInbox: .live())
         #else
@@ -129,6 +133,21 @@ struct MercuryApp: App {
         }
     }
 }
+
+#if os(macOS)
+    /// Quitting waits for a voice message being recorded to get into its
+    /// draft, which `appWillTerminate` then saves.
+    final class QuitDelegate: NSObject, NSApplicationDelegate {
+        func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+            guard VoiceMessageRecorder.Turn.shared.isTaken else { return .terminateNow }
+            Task {
+                await VoiceMessageRecorder.Turn.shared.end()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+    }
+#endif
 
 /// File-menu commands (#112). The WindowGroup's default New Window also
 /// claims ⌘N, so the group is replaced: New Session keeps ⌘N and acts on the

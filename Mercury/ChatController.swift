@@ -63,7 +63,8 @@ final class ChatController: Identifiable {
     /// What the composer holds. Leaving the chat keeps it as a `Draft`.
     var composerText = ""
     private(set) var attachments = ComposerAttachments()
-    @ObservationIgnored let voiceMessage = VoiceMessageRecorder()
+    /// Replaced under test.
+    @ObservationIgnored var voiceMessage = VoiceMessageRecorder()
 
     /// Runtime id — what RPCs take; recycled on backend restart.
     private(set) var runtimeID: String?

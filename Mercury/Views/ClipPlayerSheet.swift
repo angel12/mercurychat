@@ -115,7 +115,9 @@ struct ClipPlayerSheet: View {
     private func prepare() {
         phase = .loading
         request.start {
-            try await load(attachment)
+            // A recording in any window would pick the clip up.
+            await VoiceMessageRecorder.Turn.shared.end()
+            return try await load(attachment)
         } completion: { result in
             switch result {
             case .success(let url):
@@ -154,6 +156,8 @@ struct ClipPlayerSheet: View {
             guard claimedAudioSession else { return }
             claimedAudioSession = false
             let session = AVAudioSession.sharedInstance()
+            // A recording or voice conversation may have it by now.
+            guard session.category == .playback else { return }
             try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             try? session.setCategory(.soloAmbient)
         #endif

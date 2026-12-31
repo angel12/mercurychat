@@ -130,6 +130,22 @@ struct SavedDraftTests {
         #expect(await saves([]))
     }
 
+    @Test func disconnectingKeepsAVoiceMessageBeingRecorded() async throws {
+        let (server, endpoint) = try await server()
+        defer { server.stop(); try? FileManager.default.removeItem(at: root) }
+        let model = try await launch(endpoint)
+        let chat = try await chat(model, "stored-a")
+        let clock = VoiceMessageRecorderTests.Clock()
+        chat.voiceMessage = VoiceMessageRecorder(
+            capture: VoiceMessageRecorderTests.Microphone(),
+            microphone: VoiceMessageRecorderTests.Permission(answer: .granted), now: { clock.date })
+        await chat.recordVoiceMessage()
+        clock.date += 3
+        await model.leaveServer()
+        #expect(!model.isConnected)
+        #expect(await eventually { saved().first?.files.map(\.filename) == [VoiceMessageRecorder.filename] })
+    }
+
     @Test func eachServerKeepsItsDraftsUntilItIsForgotten() async throws {
         let (server, endpoint) = try await server()
         let (other, otherEndpoint) = try await self.server()
