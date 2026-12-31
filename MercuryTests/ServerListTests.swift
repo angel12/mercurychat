@@ -110,8 +110,12 @@ struct ServerListTests {
         #expect(list.rows.last?.status == .signInNeeded)
         #expect(titles(list.rows.first) == ["Chat on two"])
 
+        // Stopping isn't instant: the listener can still answer for a moment.
         one.stop()
-        await list.refresh(fixture.model)
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            await list.refresh(fixture.model)
+        } while list.rows.last?.status == .signInNeeded && ContinuousClock.now < deadline
         guard case .unreachable? = list.rows.last?.status else {
             Issue.record("expected unreachable, got \(String(describing: list.rows.last?.status))")
             return
