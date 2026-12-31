@@ -44,7 +44,7 @@
                                 Text(error).font(.callout).foregroundStyle(.orange)
                             }
                         } header: {
-                            Text(model.endpoint?.displayName ?? "")
+                            Text(model.endpoint.map(model.serverName) ?? "")
                         } footer: {
                             Text("Notifications are delivered through the Mercury Push relay. Neither the relay nor Apple can read your conversations: commands and replies are encrypted for this device, and the rest is short generic text.")
                         }

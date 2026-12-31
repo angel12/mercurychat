@@ -9,6 +9,8 @@ struct ServersView: View {
     @State private var list = ServerList()
     @State private var addingServer = false
     @State private var removing: ServerList.Row?
+    @State private var renaming: ServerList.Row?
+    @State private var newName = ""
 
     var body: some View {
         List {
@@ -27,7 +29,7 @@ struct ServersView: View {
         .task(id: model.savedEndpoints.map(\.key)) { await list.refresh(model) }
         .refreshable { await list.refresh(model) }
         .confirmationDialog(
-            "Adding a server disconnects from \(model.endpoint?.displayName ?? "this one"). It stays in this list.",
+            "Adding a server disconnects from \(model.endpoint.map(model.serverName) ?? "this one"). It stays in this list.",
             isPresented: $addingServer, titleVisibility: .visible
         ) {
             Button("Disconnect and Add") { model.disconnect() }
@@ -38,7 +40,7 @@ struct ServersView: View {
             }
         }
         .alert(
-            "Remove \(removing?.name ?? "this server")?",
+            "Remove \(removing.map(name) ?? "this server")?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
             presenting: removing
         ) { row in
@@ -46,6 +48,17 @@ struct ServersView: View {
             Button("Cancel", role: .cancel) {}
         } message: { row in
             Text(removalMessage(row))
+        }
+        .alert(
+            "Rename Server",
+            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+            presenting: renaming
+        ) { row in
+            TextField(row.endpoint.displayName, text: $newName)
+            Button("Save") { model.renameServer(serverKey: row.id, to: newName) }
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text("Choose a name for \(row.endpoint.displayName). Leave it empty to show the address.")
         }
     }
 
@@ -63,11 +76,20 @@ struct ServersView: View {
         return parts.joined(separator: " ")
     }
 
+    private func name(_ row: ServerList.Row) -> String { model.serverName(row.endpoint) }
+
     private func isConnected(_ row: ServerList.Row) -> Bool { row.id == model.endpoint?.key }
 
     private func header(_ row: ServerList.Row) -> some View {
         HStack {
-            Text(row.name).textCase(nil).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name(row))
+                if name(row) != row.endpoint.displayName {
+                    Text(row.endpoint.displayName).font(.caption2)
+                }
+            }
+            .textCase(nil)
+            .lineLimit(1)
             Spacer()
             if isConnected(row) {
                 Text("Connected").textCase(nil).foregroundStyle(.tint)
@@ -75,10 +97,14 @@ struct ServersView: View {
                 Button("Switch") { switchTo(row) }
                     .textCase(nil)
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("Switch to \(row.name)")
+                    .accessibilityLabel("Switch to \(name(row))")
             }
             if model.isSaved(serverKey: row.id) {
                 Menu {
+                    Button("Rename…", systemImage: "pencil") {
+                        newName = model.savedServer(row.id)?.name ?? ""
+                        renaming = row
+                    }
                     Button("Remove Server…", systemImage: "trash", role: .destructive) { removing = row }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -88,7 +114,7 @@ struct ServersView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .accessibilityLabel("Options for \(row.name)")
+                .accessibilityLabel("Options for \(name(row))")
             }
         }
     }

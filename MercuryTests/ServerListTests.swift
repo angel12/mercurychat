@@ -142,6 +142,36 @@ struct ServerListTests {
         #expect(!model.isConnected)
     }
 
+    @Test func aServersNameReplacesItsAddressAndSurvivesReconnecting() async throws {
+        let one = try await hermes("one"), two = try await hermes("two")
+        defer { one.stop(); two.stop() }
+        let (first, second) = (try endpoint(one), try endpoint(two))
+        let fixture = LoginFixture([first, second])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try await connectBoth(model, first, second)
+        #expect(model.serverName(first) == first.displayName)
+
+        model.renameServer(serverKey: first.key, to: "  Mac mini \n")
+        #expect(model.serverName(first) == "Mac mini")
+        #expect(model.serverName(second) == second.displayName)
+        await model.connect(endpoint: first, credentials: .sessionToken("again"))
+        try #require(await eventually { model.savedCredentials(for: first) == .sessionToken("again") })
+        #expect(model.serverName(first) == "Mac mini")
+        let data = try #require(fixture.defaults.data(forKey: "savedServers"))
+        #expect(try JSONDecoder().decode([AppModel.SavedServer].self, from: data) == model.savedServers)
+
+        model.renameServer(serverKey: first.key, to: " ")
+        #expect(model.serverName(first) == first.displayName)
+    }
+
+    /// Servers saved before names existed still load.
+    @Test func aServerSavedWithoutANameStillLoads() throws {
+        let saved = try JSONDecoder().decode(
+            [AppModel.SavedServer].self, from: Data(#"[{"urlString": "http://127.0.0.1:9119"}]"#.utf8))
+        #expect(saved == [.init(urlString: "http://127.0.0.1:9119")])
+    }
+
     /// Nothing may go to a server over plain HTTP before the user agrees.
     @Test func aPlaintextServerIsNotContacted() async throws {
         let endpoint = try ServerEndpoint.parse("http://192.0.2.1:9119").endpoint

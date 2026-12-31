@@ -104,7 +104,7 @@ struct SidebarView: View {
                 ProgressView("Loading bots…")
             }
         }
-        .navigationTitle(model.endpoint?.displayName ?? "Mercury Chat")
+        .navigationTitle(model.endpoint.map(model.serverName) ?? "Mercury Chat")
         .task(id: model.sidebarTab) {
             if model.resolvedSidebarTab == .bots { await model.loadBots() }
         }

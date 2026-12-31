@@ -774,6 +774,8 @@ final class AppModel {
 
     struct SavedServer: Codable, Identifiable, Equatable {
         var urlString: String
+        /// The user's own name for it; nil shows its address.
+        var name: String?
         var id: String { urlString }
     }
 
@@ -783,6 +785,22 @@ final class AppModel {
         if let data = try? JSONEncoder().encode(savedServers) {
             defaults.set(data, forKey: "savedServers")
         }
+    }
+
+    /// What the app calls a server: the user's name for it, else its address.
+    /// Prompts about signing in or an unencrypted connection show the address.
+    func serverName(_ endpoint: ServerEndpoint) -> String {
+        savedServer(endpoint.key)?.name ?? endpoint.displayName
+    }
+
+    /// An empty name goes back to the address.
+    func renameServer(serverKey: String, to name: String) {
+        guard let server = savedServer(serverKey),
+            let index = savedServers.firstIndex(of: server)
+        else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        savedServers[index].name = trimmed.isEmpty ? nil : trimmed
+        persistServers()
     }
 
     func savedCredentials(for endpoint: ServerEndpoint) -> ServerCredentials? {
@@ -967,7 +985,7 @@ final class AppModel {
             return
         } catch {
             guard generation == connectGeneration else { return }
-            connectError = "Could not reach \(endpoint.displayName): \(error.localizedDescription)"
+            connectError = "Could not reach \(serverName(endpoint)): \(error.localizedDescription)"
             return
         }
 
@@ -2371,10 +2389,10 @@ final class AppModel {
             return
         }
         if let key = route.serverKey, key != endpoint?.key {
-            let toName = (try? ServerEndpoint.parse(key).endpoint.displayName) ?? key
+            let toName = (try? ServerEndpoint.parse(key).endpoint).map(serverName) ?? key
             if hasWorkAtRisk {
                 pendingPushSwitch = PendingPushSwitch(
-                    route: route, fromName: endpoint?.displayName ?? "", toName: toName,
+                    route: route, fromName: endpoint.map(serverName) ?? "", toName: toName,
                     fromNotification: target == nil)
                 return
             }

@@ -18,8 +18,8 @@ final class ServerList {
 
     struct Row: Identifiable, Equatable {
         /// `ServerEndpoint.key`.
-        var id: String
-        var name: String
+        var id: String { endpoint.key }
+        var endpoint: ServerEndpoint
         var status: Status
     }
 
@@ -36,7 +36,7 @@ final class ServerList {
         // Chats already shown stay until their server answers again.
         rows = endpoints.map { endpoint in
             let known = rows.first { $0.id == endpoint.key }
-            return Row(id: endpoint.key, name: endpoint.displayName, status: known?.status ?? .loading)
+            return Row(endpoint: endpoint, status: known?.status ?? .loading)
         }
         await withTaskGroup(of: (String, Status).self) { group in
             for endpoint in endpoints {
@@ -102,7 +102,7 @@ extension AppModel {
         if let server = savedServer(serverKey) { forgetServer(server) }
     }
 
-    private func savedServer(_ key: String) -> SavedServer? {
+    func savedServer(_ key: String) -> SavedServer? {
         savedServers.first { (try? ServerEndpoint.parse($0.urlString).endpoint.key) == key }
     }
 
