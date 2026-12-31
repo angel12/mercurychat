@@ -136,6 +136,9 @@ struct AgentActivityAppTests {
         let echo = try #require(
             h.chat.store.items.compactMap { if case .user(let m) = $0, m.sendState == .queued { m.id } else { nil } }.first)
         h.chat.store.bindEcho(echo, admissionID: "a1")
+        h.event(GatewayEvent.Kind.sessionInfo, [
+            "running": true, "pending": [["admission_id": "a1", "sequence": 1, "status": "queued", "text": "count the invoices"]],
+        ])
         h.event(GatewayEvent.Kind.messageComplete, ["admission_id": "a1", "outcome": "cancelled", "status": "complete"])
         #expect(!h.chat.store.items.contains { $0.id == echo })
         h.event(GatewayEvent.Kind.messageStart, ["user_text": "again", "user_submission_id": "other-2"])
