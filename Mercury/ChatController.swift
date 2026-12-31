@@ -1380,7 +1380,10 @@ final class ChatController: Identifiable {
         default:
             flushPendingDeltas()
             store.apply(event)
-            if event.type == GatewayEvent.Kind.messageStart { countStartedSends() }
+            // Before v1.1.1 only the queue in `session.info` says whose turn started.
+            if [GatewayEvent.Kind.messageStart, GatewayEvent.Kind.sessionInfo].contains(event.type) {
+                countStartedSends()
+            }
         }
         if refetchWhenTurnEnds, !store.running {
             refetchWhenTurnEnds = false
@@ -1640,7 +1643,8 @@ final class ChatController: Identifiable {
             // The DB row exists after the first prompt; a created session
             // learns its stored id via session.info events.
             store.setUserMessageState(id: echoID, status == "queued" ? .queued : .sent)
-            if status == "queued", !store.hasStarted(echoID) {
+            let isRunning = store.queue.contains { $0.admissionID == receipt.admissionID && $0.status == .started }
+            if status == "queued", !store.hasStarted(echoID), !isRunning {
                 queuedSends.insert(echoID)
             } else {
                 acceptedSends += 1
@@ -1694,7 +1698,7 @@ final class ChatController: Identifiable {
         }
     }
 
-    /// The turn that just started may be a queued prompt's. One that is gone
+    /// The turn that started may be a queued prompt's. One that is gone
     /// from the chat was cancelled, or ran unseen: neither is this turn.
     private func countStartedSends() {
         guard !queuedSends.isEmpty else { return }

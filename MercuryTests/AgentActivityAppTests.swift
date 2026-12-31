@@ -23,7 +23,7 @@ struct AgentActivityAppTests {
             server = try await HermesTestServer.start(rpc: { method, _ in
                 switch method {
                 case "session.create": ["session_id": "rt-1", "stored_session_id": "stored-1"]
-                case "prompt.submit": ["status": .string(submitStatus)]
+                case "prompt.submit": ["status": .string(submitStatus), "admission_id": "a1"]
                 default: .object([:])
                 }
             }) { request in
@@ -143,6 +143,30 @@ struct AgentActivityAppTests {
         #expect(!h.chat.store.items.contains { $0.id == echo })
         h.event(GatewayEvent.Kind.messageStart, ["user_text": "again", "user_submission_id": "other-2"])
         #expect(h.chat.acceptedSends == 0)
+    }
+
+    /// Hermes before v1.1.1 on a gateway listener: every prompt is admitted
+    /// as queued, and the queue says it runs only after the turn's start.
+    @Test(arguments: [false, true])
+    func aStartThatDoesNotNameItsPromptIsCountedFromTheQueue(receiptIsLate: Bool) async throws {
+        let h = try await Harness(submitStatus: "queued"); defer { h.stop() }
+        let running: JSONValue = [
+            "running": true, "pending": [["admission_id": "a1", "sequence": 1, "status": "started", "text": "count the invoices"]],
+        ]
+        if receiptIsLate {
+            h.event(GatewayEvent.Kind.messageStart, ["turn_id": "t1"])
+            h.event(GatewayEvent.Kind.sessionInfo, running)
+        }
+        await h.chat.submit("count the invoices")
+        if !receiptIsLate {
+            let echo = try #require(
+                h.chat.store.items.compactMap { if case .user(let m) = $0 { m.id } else { nil } }.first)
+            h.chat.store.bindEcho(echo, admissionID: "a1")
+            h.event(GatewayEvent.Kind.messageStart, ["turn_id": "t1"])
+            #expect(h.chat.acceptedSends == 0)
+            h.event(GatewayEvent.Kind.sessionInfo, running)
+        }
+        #expect(h.chat.acceptedSends == 1)
     }
 
     @Test func disconnectingEndsItAndTellsTheServer() async throws {
