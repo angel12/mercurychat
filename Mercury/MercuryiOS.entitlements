@@ -15,5 +15,10 @@
 		<string>$(AppIdentifierPrefix)com.spencermcguire.mercurychat</string>
 		<string>$(AppIdentifierPrefix)com.spencermcguire.mercurychat.push</string>
 	</array>
+	<!-- What other apps share with Mercury Chat, written by the share extension. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.spencermcguire.mercurychat</string>
+	</array>
 </dict>
 </plist>

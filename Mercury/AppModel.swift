@@ -215,7 +215,7 @@ final class AppModel {
         windows.append(WeakWindowNavigation(navigation: navigation))
     }
 
-    private var liveWindows: [WindowNavigation] {
+    var liveWindows: [WindowNavigation] {
         windows.compactMap(\.navigation)
     }
 
@@ -465,9 +465,13 @@ final class AppModel {
         }
     }
 
-    private func saveDrafts() {
+    func saveDrafts() {
         guard let draftStore, let draftServer else { return }
-        draftStore.save(draftsToSave, server: draftServer) { [weak self] saved in
+        let placed = placedShares
+        draftStore.save(draftsToSave, server: draftServer) { [shareInbox] onDisk in
+            // The inbox has the only other copy of what these drafts got.
+            for (share, draft) in placed where onDisk.contains(draft) { shareInbox?.remove(share) }
+        } completion: { [weak self] saved in
             guard let self, self.draftServer == draftServer else { return }
             if self.draftSaveFailed == saved { self.draftSaveFailed = !saved }
         }
@@ -487,6 +491,18 @@ final class AppModel {
     private func wouldLose(_ draft: ChatController.Draft) -> Bool {
         !draft.isEmpty && (draftStore == nil || draftSaveFailed || draft.attachments.isBusyPreparing)
     }
+
+    // MARK: Shared from other apps (AppModel+Share)
+
+    @ObservationIgnored let shareInbox: ShareInbox?
+    /// Their files are being prepared for a composer.
+    @ObservationIgnored var arrivingShares: Set<UUID> = []
+    /// Put in a composer on this connection, with the draft that has it.
+    @ObservationIgnored var placedShares: [UUID: UUID] = [:]
+    /// Goes up when another app shares something while this one runs.
+    var shareArrivals = 0
+    /// "Not Now", until the app is next opened.
+    @ObservationIgnored var sharesDeferred = false
 
     // MARK: Voice conversation (spec §1)
 
@@ -716,10 +732,13 @@ final class AppModel {
         tokenStore: KeychainTokenStore = KeychainTokenStore(service: AppModel.keychainService),
         push: PushCoordinator? = nil,
         defaults: UserDefaults = .standard,
-        draftStore: DraftStore? = nil
+        draftStore: DraftStore? = nil,
+        shareInbox: ShareInbox? = nil
     ) {
         self.tokenStore = tokenStore
         self.draftStore = draftStore
+        self.shareInbox = shareInbox
+        shareInbox?.removeAbandoned()
         self.defaults = defaults
         self.savedServers = (try? JSONDecoder().decode(
             [SavedServer].self, from: defaults.data(forKey: "savedServers") ?? Data())) ?? []
@@ -1171,6 +1190,7 @@ final class AppModel {
 
     func disconnect() {
         saveDrafts()
+        placedShares = [:]  // one whose draft couldn't be saved is offered again
         draftServer = nil
         draftSaveFailed = false
         connectGeneration += 1  // invalidate any in-flight connect()
@@ -1298,6 +1318,7 @@ final class AppModel {
 
     func appEnteredBackground() {
         wasInBackground = true
+        sharesDeferred = false
         beginBackgroundRunTime()
         voicePromptNotifier.appEnteredBackground()
     }
@@ -2423,6 +2444,10 @@ struct BranchFailure: Identifiable {
 @Observable
 final class WindowNavigation {
     var route: AppModel.Route?
+    /// Something another app shared, while this window asks where it goes.
+    var shareOffer: ShareInbox.Share?
+    /// The one going to the chat this window is opening.
+    var incomingShare: IncomingShare?
 
     init(route: AppModel.Route? = nil) {
         self.route = route

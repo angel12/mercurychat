@@ -38,6 +38,9 @@ targets:
       - path: Mercury/ImageAttachmentPreparer.swift
       - path: Mercury/ImagePasteboardReader.swift
       - path: Mercury/ScheduledSessionFilter.swift
+      - path: Mercury/Share/ShareInbox.swift
+      - path: Mercury/Share/AppModel+Share.swift
+      - path: MercuryShare/ShareImporter.swift
       - path: Mercury/Gadget/GadgetManager.swift
       - path: Mercury/Gadget/OpusPacketDecoder.swift
       - path: Mercury/Gadget/GadgetRelayBridge.swift
@@ -147,6 +150,41 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
+  MercuryShare:
+    # The share sheet's Mercury Chat: saves what another app shares for the app
+    # to pick up (Mercury/Share).
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - MercuryShare
+      - path: Mercury/Share/ShareInbox.swift
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: com.spencermcguire.mercurychat.MercuryShare
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: Z4JCFHY88D
+        CODE_SIGN_ENTITLEMENTS: MercuryShare/MercuryShare.entitlements
+    info:
+      path: MercuryShare/Info.plist
+      properties:
+        CFBundleDisplayName: Mercury Chat
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
+          NSExtensionAttributes:
+            # Up to five of each, like the composer.
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 5
+              NSExtensionActivationSupportsMovieWithMaxCount: 5
+              NSExtensionActivationSupportsFileWithMaxCount: 5
   Mercury:
     type: application
     supportedDestinations: [iOS, macOS, visionOS]
@@ -168,6 +206,9 @@ targets:
         destinationFilters: [iOS]
       # Push previews: iOS only, like Mercury Push.
       - target: MercuryNotifications
+        destinationFilters: [iOS]
+      # The share sheet: iOS only.
+      - target: MercuryShare
         destinationFilters: [iOS]
     settings:
       base:

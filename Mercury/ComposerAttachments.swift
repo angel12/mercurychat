@@ -46,13 +46,13 @@ final class ComposerAttachments {
     /// One cap for every input path (picker, paste, drop, file importer). The
     /// photo picker's `maxSelectionCount` is derived from it and the current
     /// tray count, so the two can't drift.
-    static let maxAttachments = 5
+    static let maxAttachments = ShareInbox.maxFiles
 
     /// Local memory budget for reading a source file before preparation.
-    static let maxSourceFileBytes = 60 * 1024 * 1024
+    static let maxSourceFileBytes = ShareInbox.maxFileBytes
 
     /// Apply the stricter local PDF limit before and during the read.
-    static let maxPDFBytes = 50 * 1024 * 1024
+    static let maxPDFBytes = ShareInbox.maxPDFBytes
 
     /// Kind by declared type (filename extension via UTType). Intent-based on
     /// purpose: a `.txt` must never take the image decode path just because
@@ -112,6 +112,14 @@ final class ComposerAttachments {
     /// since, even past the cap: dropping one would lose the user's file.
     func putBack(_ unsent: [PendingAttachment]) {
         items = unsent + items
+    }
+
+    /// Move everything another tray holds into this one.
+    func take(from other: ComposerAttachments) {
+        draftClips.merge(other.draftClips) { mine, _ in mine }
+        items += other.items
+        other.items = []
+        error = other.error
     }
 
     /// Start of one user-initiated batch (a drop, one file-importer result,

@@ -7,6 +7,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var navigation = WindowNavigation()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
@@ -21,6 +22,28 @@ struct RootView: View {
         // navigation; nil (no key window) disables it.
         .focusedSceneValue(\.windowNavigation, navigation)
         .onAppear { model.register(navigation) }
+        // Something shared from another app: ask which chat gets it.
+        .onChange(of: scenePhase == .active && model.isConnected, initial: true) { _, ready in
+            if ready { model.offerShare(in: navigation) }
+        }
+        .onChange(of: navigation.route) { model.routeChanged(in: navigation) }
+        .onChange(of: model.shareArrivals) {
+            if scenePhase == .active { model.offerShare(in: navigation) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Another window may be the next one on screen.
+            if phase == .background { navigation.shareOffer = nil }
+        }
+        .sheet(
+            item: Binding(
+                get: { model.isConnected ? navigation.shareOffer : nil },
+                // Losing the connection also closes it, and isn't Not Now.
+                set: { if $0 == nil, model.isConnected { model.deferShares(in: navigation) } })
+        ) { share in
+            ShareTargetSheet(share: share)
+                .environment(model)
+                .environment(navigation)
+        }
         .alert(
             "Switch servers?",
             isPresented: Binding(

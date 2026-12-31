@@ -120,6 +120,13 @@ Live checks below were run against `hermes serve` 0.20.0 in token mode on 2026-0
 - [x] PKCE against a real OAuth provider — native `native_pkce` sign-in exercised end to end (loopback listener → code exchange → authenticated WS dial) on 2026-08-20.
 - [ ] iOS 10-minute background → foreground poke-reconnect (wired via scenePhase; not soak-tested).
 
+### Sharing from other apps (iOS)
+The share extension (`MercuryShare`) saves what's shared into the app group `group.com.spencermcguire.mercurychat`; the app asks for a chat and puts it in the composer, unsent (`Mercury/Share`). A device build needs that group registered to the signing team. In an unsigned build, the share sheet says sharing isn't set up.
+
+- [ ] Share a photo from Photos, a page from Safari, a PDF from Files and selected text. Each time, open the app, choose a chat, and find it in the composer.
+- [ ] Choose the chat already open, with something typed in it: what was typed stays above what was shared.
+- [ ] "Not Now" asks again the next time the app is opened.
+
 ### Push notifications (iOS)
 Push delivery follows the embedded provisioning profile. A development `aps-environment` uses the APNs sandbox even for a Release build. Other values and missing or unreadable profiles use production.
 
