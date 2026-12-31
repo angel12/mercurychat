@@ -65,6 +65,10 @@ extension AppModel {
         guard shown == PushPreviewPresentation(preview, kind: payload.kind) else {
             throw Self.failure(answer, "The notification didn't match what Hermes sent. Open Mercury to answer.")
         }
+        // Not every command that is complete could be read there.
+        guard answer != .approve || shown.category == .approval else {
+            throw Self.failure(answer, "Open Mercury to answer.")
+        }
         let profile = record.profile.isEmpty ? nil : record.profile
 
         switch (answer, preview) {
