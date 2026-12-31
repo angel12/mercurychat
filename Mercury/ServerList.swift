@@ -59,9 +59,11 @@ extension AppModel {
     /// not be saved: that happens once its sign-in is proven, and a server
     /// that needs none has nothing to save.
     var savedEndpoints: [ServerEndpoint] {
+        // `endpoint` outlives a disconnect.
+        let connected = connection == nil ? nil : endpoint
         let others = savedServers.compactMap { try? ServerEndpoint.parse($0.urlString).endpoint }
-            .filter { $0.key != endpoint?.key }
-        return (endpoint.map { [$0] } ?? []) + others
+            .filter { $0.key != connected?.key }
+        return (connected.map { [$0] } ?? []) + others
     }
 
     func latestChats(on endpoint: ServerEndpoint, limit: Int) async -> ServerList.Status {
@@ -90,6 +92,18 @@ extension AppModel {
             PushTapRoute(
                 serverKey: serverKey, profile: chat.profile ?? "default", sessionID: chat.storedID),
             in: window)
+    }
+
+    func isSaved(serverKey: String) -> Bool { savedServer(serverKey) != nil }
+
+    /// Forget a server: its sign-in and drafts go too. Removing the connected
+    /// one disconnects.
+    func removeServer(serverKey: String) {
+        if let server = savedServer(serverKey) { forgetServer(server) }
+    }
+
+    private func savedServer(_ key: String) -> SavedServer? {
+        savedServers.first { (try? ServerEndpoint.parse($0.urlString).endpoint.key) == key }
     }
 
     /// Switch to a saved server without opening a chat. No profile has an

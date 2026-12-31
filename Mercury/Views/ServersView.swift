@@ -8,6 +8,7 @@ struct ServersView: View {
     @Environment(WindowNavigation.self) private var navigation
     @State private var list = ServerList()
     @State private var addingServer = false
+    @State private var removing: ServerList.Row?
 
     var body: some View {
         List {
@@ -36,6 +37,30 @@ struct ServersView: View {
                 Text("You have a chat or voice conversation in progress. Disconnecting interrupts it and discards messages that haven't gone out.")
             }
         }
+        .alert(
+            "Remove \(removing?.name ?? "this server")?",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            presenting: removing
+        ) { row in
+            Button("Remove", role: .destructive) { model.removeServer(serverKey: row.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text(removalMessage(row))
+        }
+    }
+
+    private func removalMessage(_ row: ServerList.Row) -> String {
+        var parts = ["This deletes its sign-in and unsent drafts from this device. Its chats stay on the server."]
+        if isConnected(row) {
+            parts.append("You're connected to it, so Mercury disconnects.")
+            if model.hasWorkAtRisk {
+                parts.append("That interrupts the chat or voice conversation in progress and discards messages that haven't gone out.")
+            }
+        }
+        if model.push.settings(for: row.id).enabled {
+            parts.append("It can keep sending notifications here: to stop them, turn them off for this server first.")
+        }
+        return parts.joined(separator: " ")
     }
 
     private func isConnected(_ row: ServerList.Row) -> Bool { row.id == model.endpoint?.key }
@@ -51,6 +76,19 @@ struct ServersView: View {
                     .textCase(nil)
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Switch to \(row.name)")
+            }
+            if model.isSaved(serverKey: row.id) {
+                Menu {
+                    Button("Remove Server…", systemImage: "trash", role: .destructive) { removing = row }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(width: 40, height: 32, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Options for \(row.name)")
             }
         }
     }

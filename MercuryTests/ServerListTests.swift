@@ -123,6 +123,25 @@ struct ServerListTests {
         #expect(titles(list.rows.first) == ["Chat on two"])
     }
 
+    @Test func removingAServerForgetsItAndOnlyTheConnectedOneDisconnects() async throws {
+        let one = try await hermes("one"), two = try await hermes("two")
+        defer { one.stop(); two.stop() }
+        let (first, second) = (try endpoint(one), try endpoint(two))
+        let fixture = LoginFixture([first, second])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try await connectBoth(model, first, second)
+
+        model.removeServer(serverKey: first.key)
+        #expect(model.savedEndpoints.map(\.key) == [second.key])
+        #expect(model.savedCredentials(for: first) == nil)
+        #expect(model.endpoint == second)
+
+        model.removeServer(serverKey: second.key)
+        #expect(model.savedEndpoints.isEmpty)
+        #expect(!model.isConnected)
+    }
+
     /// Nothing may go to a server over plain HTTP before the user agrees.
     @Test func aPlaintextServerIsNotContacted() async throws {
         let endpoint = try ServerEndpoint.parse("http://192.0.2.1:9119").endpoint
