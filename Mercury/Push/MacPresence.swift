@@ -32,7 +32,7 @@
                 for await _ in wakes {
                     // An older Hermes refuses the call; the phone then notifies as if the user were away.
                     try? await model?.connection?.reportActivity(
-                        idleSeconds: idleSeconds, canAlert: NSApp?.isActive == true)
+                        idleSeconds: idleSeconds, canAlert: NSApp?.isActive == true && model?.isLocked != true)
                 }
             }
         }

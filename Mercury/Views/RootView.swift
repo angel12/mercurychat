@@ -26,6 +26,9 @@ struct RootView: View {
         .onChange(of: scenePhase == .active && model.isConnected && !model.isLocked, initial: true) { _, ready in
             if ready { model.offerShare(in: navigation) }
         }
+        .onChange(of: model.isLocked) { _, locked in
+            if !locked { model.appUnlocked() }
+        }
         .onChange(of: navigation.route) { model.routeChanged(in: navigation) }
         .onChange(of: model.shareArrivals) {
             if scenePhase == .active { model.offerShare(in: navigation) }

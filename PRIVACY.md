@@ -38,7 +38,7 @@ Conversation transcripts are held in memory while the app is running and are re-
 server when you resume a session. Mercury Chat does not maintain its own separate on-device archive of
 your conversations.
 
-App Lock (optional, off until you turn it on) asks for Face ID, Touch ID, Optic ID or your device passcode before showing the app. Your device does the check: Mercury Chat learns only whether it succeeded, and never receives your biometric data or passcode. The lock covers the app's screen. Notifications, calls and Live Activities outside the app still show what they normally do.
+App Lock (optional, off until you turn it on) asks for Face ID, Touch ID, Optic ID, your device passcode or your Mac password before showing the app. Your device does the check: Mercury Chat learns only whether it succeeded, and never receives your biometric data, passcode or password. The lock covers the app's screen. Notifications, calls and Live Activities outside the app still show what they normally do.
 
 Removing a saved server from the connect screen deletes its stored credentials from the Keychain and
 its address from app preferences, along with the drafts you left there. Deleting the app removes its app preferences, but Keychain items

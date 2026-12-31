@@ -15,6 +15,8 @@ extension AppModel: VoiceIntentActions {
         guard await waitForConnection(timeout: voiceIntentConnectTimeout) else {
             throw VoiceIntentError.notConnected
         }
+        // The user left while it connected, and leaving drops what was asked for.
+        guard !isLocked else { return }
         openVoiceFromSystem(Self.voiceTarget(for: request))
     }
 

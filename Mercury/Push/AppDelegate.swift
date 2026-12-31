@@ -52,7 +52,11 @@
             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
         ) {
             if notification.request.content.userInfo[VoicePromptNotifier.promptKeyInfo] != nil {
-                completionHandler([])  // the sheet is on screen in the foreground
+                nonisolated(unsafe) let done = completionHandler
+                Task { @MainActor in
+                    // In the foreground the sheet is on screen, except behind the lock.
+                    done(self.model?.isLocked == true ? [.banner, .sound, .list] : [])
+                }
                 return
             }
             if notification.request.identifier.hasPrefix(PushNotificationActions.failurePrefix) {

@@ -303,7 +303,8 @@ struct AppLockTests {
             #expect(rig.lock.covers(.background))
         }
         await rig.lock.setEnabled(false)
-        #expect(!rig.lock.covers(.inactive))
+        // The app switcher cancels the prompt and leaves the app inactive.
+        #expect(rig.lock.covers(.inactive))
         await rig.lock.becameActive()
         // The app switcher, this time.
         rig.lock.becameInactive()
@@ -340,6 +341,23 @@ struct AppLockTests {
         rig.lock.left()
         await rig.lock.unlock()
         #expect(opened.count == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func leavingAgainDropsWhatWaited(duringPrompt: Bool) async {
+        let rig = Rig()
+        defer { rig.cleanUp() }
+        var opened = false
+        rig.lock.whenUnlocked { opened = true }
+        rig.authenticator.outcome = .cancelled
+        if duringPrompt { rig.authenticator.duringPrompt = { [unowned rig] in rig.lock.left() } }
+        await rig.lock.becameActive()
+        if !duringPrompt { rig.lock.left() }
+        rig.pass(3600)
+        rig.authenticator.duringPrompt = nil
+        rig.authenticator.outcome = .success
+        await rig.lock.becameActive()
+        #expect(!rig.lock.isLocked && !opened)
     }
 
     @Test func aModelWithoutALockIsNeverLocked() {

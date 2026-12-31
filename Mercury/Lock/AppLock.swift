@@ -64,7 +64,8 @@ final class AppLock {
     @ObservationIgnored private var inactiveFromPrompt = false {
         didSet { if inactiveFromPrompt != oldValue { onChange?() } }
     }
-    /// Where the user asked to go while locked; the latest wins.
+    /// Where the user asked to go while locked; the latest wins. Leaving again
+    /// drops it: a voice Shortcut must not open the microphone hours later.
     @ObservationIgnored private var waiting: (@MainActor () -> Void)?
 
     /// Called at once, not on the next view update: a window must be covered
@@ -121,6 +122,7 @@ final class AppLock {
             leftDuringPrompt = true
             return
         }
+        waiting = nil
         guard isEnabled, awaySince == nil else { return }
         inactiveFromPrompt = false
         promptsOnReturn = true
@@ -213,6 +215,8 @@ final class AppLock {
         isAuthenticating = true
         let outcome = await authenticator.authenticate(for: purpose)
         isAuthenticating = false
+        // The app switcher cancels the prompt, and would then show an open app.
+        if outcome != .success { inactiveFromPrompt = false }
         return outcome
     }
 
@@ -221,6 +225,7 @@ final class AppLock {
     private func promptEnded() {
         guard leftDuringPrompt else { return }
         leftDuringPrompt = false
+        waiting = nil
         guard isEnabled else { return }
         startAway(limit: max(delay.duration, Self.promptGrace))
     }

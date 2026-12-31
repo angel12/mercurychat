@@ -8,4 +8,7 @@ extension AppModel {
     func whenUnlocked(_ action: @escaping @MainActor () -> Void) {
         if let appLock { appLock.whenUnlocked(action) } else { action() }
     }
+
+    /// The voice prompt's sheet is on screen again: its notification can go.
+    func appUnlocked() { voicePromptNotifier.appBecameActive() }
 }

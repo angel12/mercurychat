@@ -11,8 +11,8 @@
         private let lock: AppLock
         private var covers: [ObjectIdentifier: MacLockCover] = [:]
         private var keyMonitor: Any?
-    /// macOS shows a saved picture of these when it reopens them after a restart.
-    private let withoutSnapshots = NSHashTable<NSWindow>.weakObjects()
+        /// macOS shows a saved picture of these when it reopens them after a restart.
+        private let withoutSnapshots = NSHashTable<NSWindow>.weakObjects()
 
         init(lock: AppLock) {
             self.lock = lock
