@@ -27,14 +27,17 @@ struct PushPreviewPresentation: Equatable {
         switch preview {
         case .approval(let approval):
             title = approval.sessionTitle ?? "Hermes"
-            body = [approval.command, approval.detail].filter { !$0.isEmpty }.joined(separator: "\n\n")
-            let readable = approval.canApprove && Self.isEasyToRead(approval.command)
+            let whole = [approval.command, approval.detail].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            body = Self.cut(whole)
+            // The command must show whole. Hermes' explanation of it may be shortened, not left out.
+            let fits = body == whole || approval.command.utf16.count + Self.minExplanation <= Self.maxBody
+            let readable = approval.canApprove && fits && Self.isEasyToRead(approval.command)
             subtitle = readable || !approval.canDeny
                 ? "Needs your approval" : "Needs your approval. Open Mercury to read all of it."
             if approval.canDeny { category = readable ? .approval : .approvalDenyOnly }
         case .message(let message):
             title = message.sessionTitle ?? "Hermes"
-            body = message.text
+            body = Self.cut(message.text)
             if kind == .responseReady, message.sessionID != nil { category = .reply }
         }
     }
@@ -46,6 +49,23 @@ struct PushPreviewPresentation: Equatable {
         subtitle = content.subtitle.isEmpty ? nil : content.subtitle
         body = content.body
         category = PushNotificationCategory(rawValue: content.categoryIdentifier)
+    }
+
+    /// iOS 27 shows and hands back only this much of a notification's text (UTF-16), and doesn't say
+    /// that it cut the rest. Anything longer would also never equal what was `shownIn` it.
+    private static let maxBody = 256
+    /// The least of a shortened explanation worth showing, with the blank line before it.
+    private static let minExplanation = 24
+
+    private static func cut(_ text: String) -> String {
+        guard text.utf16.count > maxBody else { return text }
+        var end = text.startIndex, length = 1  // the ellipsis
+        while end < text.endIndex {
+            length += text[end].utf16.count
+            guard length <= maxBody else { break }
+            end = text.index(after: end)
+        }
+        return text[..<end] + "…"
     }
 
     /// False for a command iOS might not show whole or as it is: many lines, text pushed out of view

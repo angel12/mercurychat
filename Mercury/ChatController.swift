@@ -132,7 +132,11 @@ final class ChatController: Identifiable {
     private(set) var canLoadOlder = false {
         didSet { store.setHasOlderHistory(canLoadOlder) }
     }
-    var errorMessage: String?
+    private(set) var errorMessage: String? {
+        didSet { errorEndsWithReconnect = false }
+    }
+    /// The error is only that the connection was lost, or that the session didn't open over it.
+    private var errorEndsWithReconnect = false
     /// Transcript history couldn't be fetched (initial hydration or an
     /// older page). Tracked separately from `errorMessage` so the retry
     /// affordance survives unrelated errors and vice versa.
@@ -672,7 +676,8 @@ final class ChatController: Identifiable {
             }
         } catch {
             guard generation == beginGeneration else { return }
-            errorMessage = Self.describe(error)
+            report(error)
+            errorEndsWithReconnect = true
         }
     }
 
@@ -924,6 +929,7 @@ final class ChatController: Identifiable {
         self.handle = handle
         runtimeID = handle.runtimeID
         storedID = handle.storedID ?? storedID
+        if errorEndsWithReconnect { errorMessage = nil }
         releaseOpenWaiters()
         if handle.desktopContract != nil {
             // session.info payloads flow through the store; seed the header
@@ -970,7 +976,7 @@ final class ChatController: Identifiable {
             status.apply(control: outcome.state)
             if let message = outcome.message { store.appendNotice(message) }
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -1687,14 +1693,14 @@ final class ChatController: Identifiable {
             submissionIDs[echoID] = nil
             pendingUploads.removeValue(forKey: echoID)
             promptTextForEcho.removeValue(forKey: echoID)
-            errorMessage = Self.describe(error)
+            report(error)
         } catch {
             // The exact echo is marked, not removed: the user's text is
             // preserved for a one-tap retry (#17).
             // Unless its turn was seen starting: only the reply was lost, and
             // a retry would run the prompt again.
             if !store.hasStarted(echoID) { store.setUserMessageState(id: echoID, .failed) }
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -2423,7 +2429,7 @@ final class ChatController: Identifiable {
                 store.appendNotice("Compression ended early (\(status)).", level: .error)
             }
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -2442,7 +2448,7 @@ final class ChatController: Identifiable {
     func resumeQueue() async {
         guard let runtimeID else { return }
         do { try await connection.resumeQueue(sessionID: runtimeID) } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -2547,7 +2553,7 @@ final class ChatController: Identifiable {
             store.clearConnection(opID: request.opID)
             return .delivered
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
             return .failed
         }
     }
@@ -2602,7 +2608,7 @@ final class ChatController: Identifiable {
             }
             return .progress(remaining: remaining)
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
             return .failed
         }
     }
@@ -2632,7 +2638,7 @@ final class ChatController: Identifiable {
             store.clearApproval(matching: request)
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
             return false
         }
     }
@@ -2651,7 +2657,7 @@ final class ChatController: Identifiable {
                 status, requestID: prompt.requestID, what: "answer",
                 clear: { self.store.clearClarify(requestID: prompt.requestID) })
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
             return .failed
         }
     }
@@ -2664,7 +2670,7 @@ final class ChatController: Identifiable {
         do {
             try await connection.steerQueued(sessionID: runtimeID, admissionID: row.admissionID)
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -2698,7 +2704,7 @@ final class ChatController: Identifiable {
         do {
             _ = try await connection.killProcess(sessionID: runtimeID, processID: process.id)
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
         processMonitor.refresh()
     }
@@ -2710,7 +2716,7 @@ final class ChatController: Identifiable {
         do {
             try await connection.cancelQueued(sessionID: runtimeID, admissionID: row.admissionID)
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
         }
     }
 
@@ -2744,7 +2750,7 @@ final class ChatController: Identifiable {
             let status = try await connection.answerServerRequest(id: id, result: result)
             return settlePrompt(status, requestID: id, what: what, clear: clear)
         } catch {
-            errorMessage = Self.describe(error)
+            report(error)
             return .failed
         }
     }
@@ -2769,6 +2775,11 @@ final class ChatController: Identifiable {
     private func announceSettled(_ requestID: String) {
         guard let runtimeID else { return }
         serverRequestSettled?(requestID, runtimeID)
+    }
+
+    private func report(_ error: Error) {
+        errorMessage = Self.describe(error)
+        if case HermesError.connectionClosed = error { errorEndsWithReconnect = true }
     }
 
     private static func describe(_ error: Error) -> String {
