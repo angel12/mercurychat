@@ -10,7 +10,7 @@ struct IncomingShare: Equatable {
 extension AppModel {
     /// Ask in this window which chat gets the oldest waiting share.
     func offerShare(in navigation: WindowNavigation) {
-        guard let shareInbox, isConnected, !sharesDeferred, navigation.shareOffer == nil,
+        guard let shareInbox, isConnected, !isLocked, !sharesDeferred, navigation.shareOffer == nil,
             !liveWindows.contains(where: { $0.shareOffer != nil }),
             // One still going to its chat comes first: another choice here
             // would take the user away from it.

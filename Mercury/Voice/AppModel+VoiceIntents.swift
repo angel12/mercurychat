@@ -6,9 +6,17 @@ import MercuryKit
 /// CallKit by the same `onMuteChanged → syncMute` path as the mute button.
 extension AppModel: VoiceIntentActions {
     func intentStartVoice(_ request: VoiceStartRequest) async throws {
+        // It reads a chat aloud: not before the user unlocks the app, which
+        // the intent has just opened.
+        guard !isLocked else {
+            whenUnlocked { [weak self] in Task { try? await self?.intentStartVoice(request) } }
+            return
+        }
         guard await waitForConnection(timeout: voiceIntentConnectTimeout) else {
             throw VoiceIntentError.notConnected
         }
+        // The user left while it connected, and leaving drops what was asked for.
+        guard !isLocked else { return }
         openVoiceFromSystem(Self.voiceTarget(for: request))
     }
 
@@ -32,8 +40,10 @@ extension AppModel: VoiceIntentActions {
         endVoice()
     }
 
+    /// None while locked: Shortcuts would list the chats' titles. A Shortcut
+    /// already set up resolves its session without them.
     func voiceSessionChoices() -> [VoiceSessionEntity] {
-        recentSessions.map { session in
+        isLocked ? [] : recentSessions.map { session in
             let title = session.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled session"
             return VoiceSessionEntity(
                 storedID: session.storedID, profile: session.profile ?? selectedProfile,
