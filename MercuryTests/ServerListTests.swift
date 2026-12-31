@@ -142,6 +142,54 @@ struct ServerListTests {
         #expect(!model.isConnected)
     }
 
+    /// The list may be renewing a server's sign-in when it's removed.
+    @Test func aRemovedServersSignInDoesNotComeBack() async throws {
+        let refreshing = TestLatch(), answered = TestLatch()
+        let server = try await HermesTestServer.start { request in
+            switch request.path {
+            case "/auth/native/refresh":
+                refreshing.signal()
+                while !answered.isSet { Thread.sleep(forTimeInterval: 0.01) }
+                return TestHTTPResponse(200, #"{"access_token": "new", "refresh_token": "new"}"#)
+            case "/api/profiles/sessions" where request.headers["authorization"] != "Bearer new":
+                return TestHTTPResponse(401)
+            default: return TestHTTPResponse(200, #"{"sessions": []}"#)
+            }
+        }
+        defer { answered.signal(); server.stop() }
+        let endpoint = try endpoint(server)
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        try fixture.save(
+            .password(PasswordSession(provider: "nous", username: "u", accessToken: "old", refreshToken: "old")),
+            for: endpoint)
+
+        let read = Task { await model.latestChats(on: endpoint, limit: 5) }
+        #expect(await refreshing.wait())
+        model.forgetServer(.init(urlString: endpoint.key))
+        answered.signal()
+        #expect(await read.value == .ready([]))
+        #expect(model.savedCredentials(for: endpoint) == nil)
+    }
+
+    @Test func showsOnlyTheLatestChatsHoweverManyArePinned() async throws {
+        let server = try await HermesTestServer.start { request in
+            let rows = (1...7).map { #"{"id": "c\#($0)", "profile": "default", "last_active": \#($0 * 100)}"# }
+            return TestHTTPResponse(200, #"{"sessions": [\#(rows.joined(separator: ","))]}"#)
+        }
+        defer { server.stop() }
+        let endpoint = try endpoint(server)
+        let fixture = LoginFixture([endpoint])
+        defer { fixture.cleanUp() }
+        try fixture.save(.sessionToken("t"), for: endpoint)
+        guard case .ready(let chats) = await fixture.model.latestChats(on: endpoint, limit: 5) else {
+            Issue.record("not read")
+            return
+        }
+        #expect(chats.map(\.storedID) == ["c7", "c6", "c5", "c4", "c3"])
+    }
+
     @Test func aServersNameReplacesItsAddressAndSurvivesReconnecting() async throws {
         let one = try await hermes("one"), two = try await hermes("two")
         defer { one.stop(); two.stop() }

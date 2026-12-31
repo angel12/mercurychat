@@ -77,7 +77,9 @@ extension AppModel {
                     profile: "all", limit: limit,
                     excludeSources: ScheduledSessionFilter.excludedSources(
                         hidingScheduled: ScheduledSessionFilter.isHiding()))
-            return .ready(chats)
+            // Pinned chats come on top of the limit, however old.
+            let latest = chats.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+            return .ready(Array(latest.prefix(limit)))
         } catch HermesError.unauthorized, HermesError.sessionExpired {
             return .signInNeeded
         } catch {

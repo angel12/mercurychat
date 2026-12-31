@@ -812,6 +812,9 @@ final class AppModel {
         persistServers()
         if let parsed = try? ServerEndpoint.parse(server.urlString) {
             let credentials = savedCredentials(for: parsed.endpoint)
+            let mayContact = mayContact(parsed.endpoint)
+            // A sign-in still in use may renew its tokens after this.
+            signInSaves.removeValue(forKey: parsed.endpoint.key)?.stop()
             // Best effort, as before: a failed delete must not block
             // forgetting the server.
             try? tokenStore.deleteToken(for: parsed.endpoint)
@@ -823,7 +826,7 @@ final class AppModel {
             draftStore?.removeAll(server: parsed.endpoint.key)
             // End the sign-in on the server too, so its tokens stop working.
             // Best effort: an unreachable server is still forgotten here.
-            if case .password(let session)? = credentials {
+            if mayContact, case .password(let session)? = credentials {
                 Task { try? await HermesAuthenticator.logOut(endpoint: parsed.endpoint, session: session) }
             }
         }
@@ -1015,15 +1018,34 @@ final class AppModel {
         endpoint: ServerEndpoint, credentials: ServerCredentials?
     ) -> HermesAuthenticator {
         let store = tokenStore
+        let saves = signInSaves[endpoint.key] ?? SignInSaves()
+        signInSaves[endpoint.key] = saves
         return HermesAuthenticator(endpoint: endpoint, credentials: credentials) { [weak self] rotated in
             do {
-                try store.setCredentials(rotated, for: endpoint)
+                try saves.run { try store.setCredentials(rotated, for: endpoint) }
             } catch {
                 Task { @MainActor [weak self] in
                     self?.keychainNotice = Self.keychainWriteFailureNotice
                 }
             }
         }
+    }
+
+    /// Whether a server's sign-ins may still save renewed tokens: not once
+    /// it's forgotten, or they'd put its sign-in back in the Keychain.
+    private final class SignInSaves: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        /// Returns once a save under way is done.
+        func stop() { lock.withLock { stopped = true } }
+        func run(_ save: () throws -> Void) rethrows { try lock.withLock { if !stopped { try save() } } }
+    }
+    /// By `ServerEndpoint.key`. Adding a forgotten server again starts anew.
+    @ObservationIgnored private var signInSaves: [String: SignInSaves] = [:]
+
+    /// Whether anything may be sent: not over plain HTTP before the user agrees.
+    private func mayContact(_ endpoint: ServerEndpoint) -> Bool {
+        !endpoint.isPlaintextNonLoopback || insecureAllowedServers.contains(endpoint.key)
     }
 
     /// Sign-ins in use to answer a notification, by `ServerEndpoint.key`.
@@ -1039,7 +1061,7 @@ final class AppModel {
     /// is that server, so a token refresh is shared. Nil when there is no saved sign-in, or the user
     /// hasn't agreed to use this server without encryption. Pair with `returnAuthenticator(_:for:)`.
     func borrowAuthenticator(for endpoint: ServerEndpoint) -> HermesAuthenticator? {
-        guard !endpoint.isPlaintextNonLoopback || insecureAllowedServers.contains(endpoint.key) else { return nil }
+        guard mayContact(endpoint) else { return nil }
         if let lent = lentAuthenticators[endpoint.key] {
             lentAuthenticators[endpoint.key]?.borrowers += 1
             return lent.authenticator

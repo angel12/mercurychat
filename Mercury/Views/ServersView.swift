@@ -125,14 +125,20 @@ struct ServersView: View {
             ProgressView().controlSize(.small)
         case .ready(let chats):
             if chats.isEmpty { Text("No chats yet").foregroundStyle(.secondary) }
-            ForEach(chats) { chat in
+            // An imported profile's chats keep the ids of the one they came from.
+            ForEach(chats, id: \.profileAndID) { chat in
                 Button { Task { await model.open(chat, on: row.id, in: navigation) } } label: {
                     chatRow(chat)
                 }
                 .buttonStyle(.plain)
             }
         case .signInNeeded:
-            Button("Sign In…") { switchTo(row) }
+            if isConnected(row) {
+                Text("This server didn't accept the saved sign-in.").foregroundStyle(.secondary)
+                retry
+            } else {
+                Button("Sign In…") { switchTo(row) }
+            }
         case .unencrypted:
             // Connecting shows the plaintext warning and asks.
             Button("Connect…") { switchTo(row) }
@@ -142,7 +148,12 @@ struct ServersView: View {
             Label("Can't reach this server", systemImage: "wifi.exclamationmark")
                 .foregroundStyle(.secondary)
             Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            retry
         }
+    }
+
+    private var retry: some View {
+        Button("Try Again") { Task { await list.refresh(model) } }
     }
 
     private func chatRow(_ chat: SessionSummary) -> some View {
@@ -165,4 +176,8 @@ struct ServersView: View {
     private func switchTo(_ row: ServerList.Row) {
         Task { await model.switchTo(serverKey: row.id, in: navigation) }
     }
+}
+
+private extension SessionSummary {
+    var profileAndID: [String?] { [profile, storedID] }
 }
