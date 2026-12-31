@@ -108,6 +108,8 @@ final class AgentLiveActivityCoordinator {
         var since: Date?
         var idleSince: Date?
         var sendsAtIdle = 0
+        /// Running without a send of ours.
+        var isElsewhere = false
         var link: UUID?
         /// Dismissed by the user, refused by iOS, or in the voice conversation.
         var skipped = false
@@ -343,6 +345,13 @@ final class AgentLiveActivityCoordinator {
 
         if turn.idleSince != nil || turn.since == nil { turn.since = now }
         turn.idleSince = nil
+        if chat.sends <= turn.usedSends {
+            turn.isElsewhere = true
+        } else if turn.isElsewhere {
+            // Ours followed another device's with no pause between them.
+            turn.isElsewhere = false
+            if turn.link == nil { turn.since = now }
+        }
         if chat.inVoice {
             if let link = turn.link { end(link) }
             turn.link = nil

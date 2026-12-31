@@ -1694,13 +1694,14 @@ final class ChatController: Identifiable {
         }
     }
 
-    /// The turn that just started may be a queued prompt's.
+    /// The turn that just started may be a queued prompt's. One that is gone
+    /// from the chat was cancelled, or ran unseen: neither is this turn.
     private func countStartedSends() {
         guard !queuedSends.isEmpty else { return }
-        let waiting = queuedSends.filter { id in
-            store.items.contains { if case .user(let m) = $0 { m.id == id && m.sendState == .queued } else { false } }
+        var waiting: Set<String> = []
+        for case .user(let message) in store.items where queuedSends.contains(message.id) {
+            if message.sendState == .queued { waiting.insert(message.id) } else { acceptedSends += 1 }
         }
-        acceptedSends += queuedSends.count - waiting.count
         queuedSends = waiting
     }
 

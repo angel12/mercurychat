@@ -115,6 +115,8 @@ struct AgentActivityAppTests {
         h.event(GatewayEvent.Kind.messageStart, ["user_text": "from the desk", "user_submission_id": "other"])
         await h.chat.submit("count the invoices")
         #expect(h.chat.acceptedSends == 0)
+        await h.model.agentActivities.settled()
+        h.clock.advance(600)
         h.event(GatewayEvent.Kind.messageComplete, ["status": "complete", "text": "done"])
         h.event(GatewayEvent.Kind.messageStart, ["user_text": "count the invoices"])
         #expect(h.chat.acceptedSends == 1)
@@ -123,6 +125,21 @@ struct AgentActivityAppTests {
             return !h.system.starts.isEmpty
         }
         #expect(started)
+        let since = try #require(h.system.starts.first).content.startedAt
+        #expect(h.clock.now.timeIntervalSince(since) < 60)
+    }
+
+    @Test func aCancelledQueuedPromptIsNotTheNextTurn() async throws {
+        let h = try await Harness(submitStatus: "queued"); defer { h.stop() }
+        h.event(GatewayEvent.Kind.messageStart, ["user_text": "from the desk", "user_submission_id": "other"])
+        await h.chat.submit("count the invoices")
+        let echo = try #require(
+            h.chat.store.items.compactMap { if case .user(let m) = $0, m.sendState == .queued { m.id } else { nil } }.first)
+        h.chat.store.bindEcho(echo, admissionID: "a1")
+        h.event(GatewayEvent.Kind.messageComplete, ["admission_id": "a1", "outcome": "cancelled", "status": "complete"])
+        #expect(!h.chat.store.items.contains { $0.id == echo })
+        h.event(GatewayEvent.Kind.messageStart, ["user_text": "again", "user_submission_id": "other-2"])
+        #expect(h.chat.acceptedSends == 0)
     }
 
     @Test func disconnectingEndsItAndTellsTheServer() async throws {
