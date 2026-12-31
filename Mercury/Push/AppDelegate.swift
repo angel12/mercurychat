@@ -107,12 +107,19 @@
         private func shouldPresent(_ payload: PushPayload) async -> Bool {
             guard let model else { return true }
             let route = await model.push.route(for: payload)
-            return model.shouldPresentPush(route, appActive: UIApplication.shared.applicationState == .active)
+            return model.shouldPresentPush(
+                route,
+                // Behind the lock no chat is on screen to show it instead.
+                appActive: UIApplication.shared.applicationState == .active && !model.isLocked)
         }
 
         private func open(_ payload: PushPayload) async {
             guard let model else {
                 pendingPayload = payload
+                return
+            }
+            guard !model.isLocked else {
+                model.whenUnlocked { [weak self] in Task { await self?.open(payload) } }
                 return
             }
             let route = await model.push.route(for: payload)

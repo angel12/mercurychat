@@ -23,6 +23,7 @@ struct SidebarView: View {
     @State private var newBotShown = false
     @State private var notificationsShown = false
     @State private var gadgetsShown = false
+    @State private var appLockShown = false
     @AppStorage(ScheduledSessionFilter.preferenceKey) private var hideScheduled = false
     @AppStorage(WorkLog.expandPreferenceKey) private var expandWorkLogs = false
 
@@ -69,6 +70,11 @@ struct SidebarView: View {
         #if os(iOS)
             .sheet(isPresented: $notificationsShown) { NotificationSettingsView() }
             .sheet(isPresented: $gadgetsShown) { GadgetListView() }
+        #endif
+        #if !os(macOS)
+            .sheet(isPresented: $appLockShown) {
+                if let lock = model.appLock { AppLockSettingsView(lock: lock) }
+            }
         #endif
     }
 
@@ -126,6 +132,7 @@ struct SidebarView: View {
                         // macOS has this in Settings › General.
                         Toggle("Hide Scheduled Sessions", isOn: $hideScheduled)
                         Toggle("Expand Work Logs", isOn: $expandWorkLogs)
+                        Button("App Lock…") { appLockShown = true }
                         Divider()
                     #endif
                     Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)

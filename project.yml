@@ -41,6 +41,8 @@ targets:
       - path: Mercury/Share/ShareInbox.swift
       - path: Mercury/Share/AppModel+Share.swift
       - path: MercuryShare/ShareImporter.swift
+      - path: Mercury/Lock/AppLock.swift
+      - path: Mercury/Lock/AppModel+Lock.swift
       - path: Mercury/Gadget/GadgetManager.swift
       - path: Mercury/Gadget/OpusPacketDecoder.swift
       - path: Mercury/Gadget/GadgetRelayBridge.swift
@@ -239,6 +241,8 @@ targets:
         NSMicrophoneUsageDescription: >-
           Mercury Chat listens in the Voice tab so you can talk with your
           Hermes agent hands-free.
+        NSFaceIDUsageDescription: >-
+          Mercury Chat uses Face ID to unlock the app when App Lock is on.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         # Voice conversations keep running behind the lock screen as a

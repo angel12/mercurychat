@@ -13,6 +13,7 @@ struct ConnectView: View {
     @State private var form = ConnectFormState()
     @State private var connecting = false
     @State private var showHelp = false
+    @State private var appLockShown = false
     #if os(iOS)
         @State private var gadgetsShown = false
     #endif
@@ -50,12 +51,22 @@ struct ConnectView: View {
                 // Reachable before sign-in on every platform (#101).
                 Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)
                     .font(.footnote)
+                #if !os(macOS)
+                    // Also in the sidebar's Server menu, once connected.
+                    Button("App Lock") { appLockShown = true }
+                        .font(.footnote)
+                #endif
             }
             .padding()
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showHelp) { ConnectHelpView() }
+        #if !os(macOS)
+            .sheet(isPresented: $appLockShown) {
+                if let lock = model.appLock { AppLockSettingsView(lock: lock) }
+            }
+        #endif
         #if os(iOS)
             .overlay(alignment: .topTrailing) {
                 Button {
