@@ -774,6 +774,8 @@ final class AppModel {
 
     struct SavedServer: Codable, Identifiable, Equatable {
         var urlString: String
+        /// The user's own name for it; nil shows its address.
+        var name: String?
         var id: String { urlString }
     }
 
@@ -783,6 +785,22 @@ final class AppModel {
         if let data = try? JSONEncoder().encode(savedServers) {
             defaults.set(data, forKey: "savedServers")
         }
+    }
+
+    /// What the app calls a server: the user's name for it, else its address.
+    /// Prompts about signing in or an unencrypted connection show the address.
+    func serverName(_ endpoint: ServerEndpoint) -> String {
+        savedServer(endpoint.key)?.name ?? endpoint.displayName
+    }
+
+    /// An empty name goes back to the address.
+    func renameServer(serverKey: String, to name: String) {
+        guard let server = savedServer(serverKey),
+            let index = savedServers.firstIndex(of: server)
+        else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        savedServers[index].name = trimmed.isEmpty ? nil : trimmed
+        persistServers()
     }
 
     func savedCredentials(for endpoint: ServerEndpoint) -> ServerCredentials? {
@@ -967,7 +985,7 @@ final class AppModel {
             return
         } catch {
             guard generation == connectGeneration else { return }
-            connectError = "Could not reach \(endpoint.displayName): \(error.localizedDescription)"
+            connectError = "Could not reach \(serverName(endpoint)): \(error.localizedDescription)"
             return
         }
 
@@ -1786,7 +1804,7 @@ final class AppModel {
                 guard generation == connectGeneration else { return }
                 if let route = pendingPushRoute {
                     pendingPushRoute = nil
-                    await openPushRoute(route)
+                    await openPushRoute(route, in: switchWindow)
                 }
                 guard generation == connectGeneration else { return }  // the tap switched servers
                 await syncPush()
@@ -2320,7 +2338,12 @@ final class AppModel {
         var route: PushTapRoute
         var fromName: String
         var toName: String
+        /// False when the user picked the server in the app.
+        var fromNotification = true
     }
+    /// The window that asked for the switch; nil for a notification, which
+    /// opens in the first one.
+    @ObservationIgnored private weak var switchWindow: WindowNavigation?
     private(set) var pendingPushSwitch: PendingPushSwitch?
 
     /// A disabled server may still owe confirmation of a device removal.
@@ -2354,7 +2377,8 @@ final class AppModel {
         }
     }
 
-    func openPushRoute(_ route: PushTapRoute) async {
+    func openPushRoute(_ route: PushTapRoute, in target: WindowNavigation? = nil) async {
+        switchWindow = target
         pushNavigation += 1
         let navigation = pushNavigation
         let generation = connectGeneration
@@ -2365,10 +2389,11 @@ final class AppModel {
             return
         }
         if let key = route.serverKey, key != endpoint?.key {
-            let toName = (try? ServerEndpoint.parse(key).endpoint.displayName) ?? key
+            let toName = (try? ServerEndpoint.parse(key).endpoint).map(serverName) ?? key
             if hasWorkAtRisk {
                 pendingPushSwitch = PendingPushSwitch(
-                    route: route, fromName: endpoint?.displayName ?? "", toName: toName)
+                    route: route, fromName: endpoint.map(serverName) ?? "", toName: toName,
+                    fromNotification: target == nil)
                 return
             }
             await switchServer(for: route)
@@ -2382,7 +2407,7 @@ final class AppModel {
             await selectProfile(route.profile)
         }
         guard navigation == pushNavigation, generation == connectGeneration,
-            let id = route.sessionID, let window = liveWindows.first,
+            let id = route.sessionID, let window = target ?? liveWindows.first,
             let session = SessionSummary(
                 json: .object(["session_id": .string(id), "profile": .string(route.profile)]))
         else { return }

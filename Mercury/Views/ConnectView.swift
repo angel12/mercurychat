@@ -215,7 +215,16 @@ struct ConnectView: View {
                             }
                         }
                     } label: {
-                        Label(server.urlString, systemImage: "server.rack")
+                        Label {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(server.name ?? server.urlString)
+                                if server.name != nil {
+                                    Text(server.urlString).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "server.rack")
+                        }
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.bordered)

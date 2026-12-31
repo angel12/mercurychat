@@ -59,7 +59,7 @@ struct RootView: View {
             Button("Switch", role: .destructive) { model.confirmPushSwitch(pending) }
             Button("Cancel", role: .cancel) { model.cancelPushSwitch() }
         } message: { pending in
-            Text("This notification is from \(pending.toName). Switch from \(pending.fromName)? Switching ends voice conversations, interrupts running turns, and discards messages that haven't gone out, files still being attached and drafts that couldn't be saved.")
+            Text("\(pending.fromNotification ? "This notification is from \(pending.toName). Switch from \(pending.fromName)?" : "Switch from \(pending.fromName) to \(pending.toName)?") Switching ends voice conversations, interrupts running turns, and discards messages that haven't gone out, files still being attached and drafts that couldn't be saved.")
         }
     }
 }
