@@ -914,6 +914,11 @@ private struct ComposerView: View {
             && attachments.availableSlots > 0
     }
 
+    /// Auto-Lock would end it.
+    private var isRecording: Bool {
+        if case .recording = controller.voiceMessage.phase { true } else { false }
+    }
+
     private func record() { Task { await controller.recordVoiceMessage() } }
 
     /// Hermes's guess at the next message, while the composer is empty.
@@ -1065,10 +1070,18 @@ private struct ComposerView: View {
             }
         #endif
         #if os(macOS)
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+            .onReceive(
+                NotificationCenter.default.publisher(for: NSApplication.didHideNotification)
+                    .merge(
+                        with: NSWorkspace.shared.notificationCenter.publisher(
+                            for: NSWorkspace.screensDidSleepNotification),
+                        NSWorkspace.shared.notificationCenter.publisher(
+                            for: NSWorkspace.sessionDidResignActiveNotification))
+            ) { _ in
                 Task { await controller.voiceMessage.stop() }
             }
         #endif
+        .keepScreenAwake(while: isRecording)
         .onChange(of: attachments.items.map(\.id)) { controller.voiceMessage.trayChanged() }
         .onDisappear { controller.voiceMessage.chatClosed() }
         // Ask while a single-line `/` command is being typed; the task id

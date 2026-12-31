@@ -71,6 +71,9 @@ struct ClipPlayerSheet: View {
             .frame(minWidth: 480, minHeight: attachment.kind == .audio ? 240 : 360)
         #endif
         .onAppear { prepare() }
+        .onReceive(NotificationCenter.default.publisher(for: VoiceMessageRecorder.willRecord)) { _ in
+            if case .ready(let player) = phase { player.pause() }
+        }
         .onDisappear {
             request.cancel()
             if case .ready(let player) = phase { player.pause() }
@@ -122,8 +125,10 @@ struct ClipPlayerSheet: View {
             switch result {
             case .success(let url):
                 let player = AVPlayer(url: url)
-                claimAudioSession()
                 phase = .ready(player)
+                // One started while this loaded goes on; Play is there after it.
+                guard !VoiceMessageRecorder.Turn.shared.isTaken else { return }
+                claimAudioSession()
                 player.play()
             case .failure(HermesError.httpError(404, _)):
                 phase = .failed("The server doesn't have this clip anymore.")

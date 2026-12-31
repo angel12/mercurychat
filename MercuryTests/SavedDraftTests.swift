@@ -138,9 +138,9 @@ struct SavedDraftTests {
         let clock = VoiceMessageRecorderTests.Clock()
         chat.voiceMessage = VoiceMessageRecorder(
             capture: VoiceMessageRecorderTests.Microphone(),
-            microphone: VoiceMessageRecorderTests.Permission(answer: .granted), now: { clock.date })
+            microphone: VoiceMessageRecorderTests.Permission(answer: .granted),
+            now: { clock.date += 3; return clock.date })
         await chat.recordVoiceMessage()
-        clock.date += 3
         await model.leaveServer()
         #expect(!model.isConnected)
         #expect(await eventually { saved().first?.files.map(\.filename) == [VoiceMessageRecorder.filename] })
