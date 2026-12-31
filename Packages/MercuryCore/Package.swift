@@ -12,7 +12,7 @@ let package = Package(
         // The shared Chat/Voice protocol kit. Pinned exactly: bump it
         // deliberately, together with the app's own package reference in
         // project.yml, so both resolve to the same version.
-        .package(url: "https://github.com/angel12/mercurykit", exact: "0.25.0"),
+        .package(url: "https://github.com/angel12/mercurykit", revision: "f14da7b9bd53b19ecb8caab664913379b5f6b592"),
     ],
     targets: [
         .target(
