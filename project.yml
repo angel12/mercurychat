@@ -39,6 +39,7 @@ targets:
       - path: Mercury/ImagePasteboardReader.swift
       - path: Mercury/RoutineStore.swift
       - path: Mercury/ScheduledSessionFilter.swift
+      - path: Mercury/ServerList.swift
       - path: Mercury/Share/ShareInbox.swift
       - path: Mercury/Share/AppModel+Share.swift
       - path: MercuryShare/ShareImporter.swift

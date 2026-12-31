@@ -31,6 +31,7 @@ struct SidebarView: View {
         case sessions
         case workspaces
         case inbox
+        case servers
     }
 
     var body: some View {
@@ -46,6 +47,7 @@ struct SidebarView: View {
                         case .sessions: sessionsPage
                         case .workspaces: workspacesPage
                         case .inbox: InboxView()
+                        case .servers: ServersView()
                         }
                     })
                     #if os(macOS)
@@ -90,6 +92,11 @@ struct SidebarView: View {
             } else {
                 profilesSection
                 errorSection
+                if model.savedEndpoints.count > 1 {
+                    Section {
+                        pageButton(.servers) { Label("All Servers", systemImage: "server.rack") }
+                    }
+                }
             }
         }
         .overlay {
@@ -135,6 +142,7 @@ struct SidebarView: View {
                         Button("App Lock…") { appLockShown = true }
                         Divider()
                     #endif
+                    Button("All Servers") { if path.last != .servers { path.append(.servers) } }
                     Link("Privacy Policy", destination: MercuryLinks.privacyPolicy)
                     Divider()
                     Button("Disconnect", role: .destructive) { model.disconnect() }
