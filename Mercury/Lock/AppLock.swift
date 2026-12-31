@@ -60,6 +60,7 @@ final class AppLock {
     /// One prompt each time the user comes back: a cancelled one isn't repeated.
     @ObservationIgnored private var promptsOnReturn = true
     @ObservationIgnored private var leftDuringPrompt = false
+    @ObservationIgnored private var grace = AppLock.promptGrace
     /// The scene is inactive because of our own prompt, not the app switcher.
     @ObservationIgnored private var inactiveFromPrompt = false {
         didSet { if inactiveFromPrompt != oldValue { onChange?() } }
@@ -116,10 +117,12 @@ final class AppLock {
         if isAuthenticating { inactiveFromPrompt = true }
     }
 
-    /// The user left the app.
-    func left() {
+    /// The user left the app. `inBackground` when it can't just be behind the
+    /// prompt: unless that ends in success, there is no grace.
+    func left(inBackground: Bool = false) {
         guard !isAuthenticating else {
             leftDuringPrompt = true
+            if inBackground { grace = .zero }
             return
         }
         waiting = nil
@@ -213,10 +216,11 @@ final class AppLock {
     private func authenticate(for purpose: DeviceAuthenticationPurpose) async -> DeviceAuthenticationOutcome {
         promptsOnReturn = false
         isAuthenticating = true
+        grace = Self.promptGrace
         let outcome = await authenticator.authenticate(for: purpose)
         isAuthenticating = false
         // The app switcher cancels the prompt, and would then show an open app.
-        if outcome != .success { inactiveFromPrompt = false }
+        if outcome != .success { inactiveFromPrompt = false } else { grace = Self.promptGrace }
         return outcome
     }
 
@@ -227,7 +231,7 @@ final class AppLock {
         leftDuringPrompt = false
         waiting = nil
         guard isEnabled else { return }
-        startAway(limit: max(delay.duration, Self.promptGrace))
+        startAway(limit: max(delay.duration, grace))
     }
 
     // MARK: Settings

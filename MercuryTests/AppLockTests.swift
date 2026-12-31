@@ -270,6 +270,15 @@ struct AppLockTests {
         #expect(rig.authenticator.asked == [.unlock, .unlock])
     }
 
+    @Test func leavingInsteadOfTurningItOffLocksAtOnce() async {
+        let rig = await unlocked()
+        defer { rig.cleanUp() }
+        rig.authenticator.outcome = .cancelled
+        rig.authenticator.duringPrompt = { [unowned rig] in rig.lock.left(inBackground: true) }
+        await rig.lock.setEnabled(false)
+        #expect(rig.lock.isLocked)
+    }
+
     @Test func leavingWhileTurningItOnStillLocks() async {
         let rig = Rig(enabled: false)
         defer { rig.cleanUp() }

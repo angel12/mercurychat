@@ -39,7 +39,7 @@
             }
             // Only once every scene is in the background: one window put away
             // isn't leaving the app.
-            observe(UIApplication.didEnterBackgroundNotification) { covers, _ in covers.lock.left() }
+            observe(UIApplication.didEnterBackgroundNotification) { covers, _ in covers.lock.left(inBackground: true) }
             observe(UIApplication.didBecomeActiveNotification) { covers, _ in
                 covers.lock.returned()
                 Task { await covers.lock.becameActive() }
