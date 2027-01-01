@@ -73,6 +73,7 @@ struct ClipPlayerSheet: View {
         .onAppear { prepare() }
         .onReceive(NotificationCenter.default.publisher(for: VoiceMessageRecorder.willRecord)) { _ in
             if case .ready(let player) = phase { player.pause() }
+            releaseAudioSession()
         }
         .onDisappear {
             request.cancel()

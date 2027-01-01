@@ -64,6 +64,8 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     /// since CallKit (one call group) can refuse a start while the old call
     /// is still up.
     private(set) var pendingEnd: Task<Void, Never>?
+    /// The system has the audio session on for a call, maybe one already over.
+    private var systemHasAudio = false
     private var startRequested = false
     /// The current call, once the system refused to start it: CallKit never
     /// created it, so later mute and end requests for it are skipped.
@@ -129,6 +131,13 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
         pendingEnd = Task { try? await system.requestEnd(call) }
     }
 
+    /// Returns once the ended call has let go of the audio session, which the
+    /// system does a little after it ends the call.
+    func audioReleased() async {
+        await pendingEnd?.value
+        for _ in 0..<20 where systemHasAudio { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
     /// The conversation failed to set up: end the call as failed.
     func reportFailed() {
         guard let call = currentCall else { return }
@@ -175,6 +184,7 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     }
 
     func systemDidActivateAudio() {
+        systemHasAudio = true
         guard let call = currentCall else { return }
         let wasActive = audioActive
         audioActive = true
@@ -186,12 +196,14 @@ final class VoiceCallCenter: VoiceCallSystemEvents {
     }
 
     func systemDidDeactivateAudio() {
+        systemHasAudio = false
         guard currentCall != nil, audioActive else { return }
         audioActive = false
         delegate?.voiceCallAudioSuspended()
     }
 
     func systemDidReset() {
+        systemHasAudio = false
         guard currentCall != nil else { return }
         clear(releasingWaitersWith: .failed)
         delegate?.voiceCallEndedBySystem()

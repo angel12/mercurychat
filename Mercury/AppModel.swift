@@ -639,9 +639,11 @@ final class AppModel {
         voicePromptNotifier.conversationEnded()
         let (audio, released) = AsyncStream<Void>.makeStream()
         host.controller.onAudioReleased = { released.finish() }
-        VoiceMessageRecorder.Turn.shared.release = Task { [callEnd = voiceCallCenter.pendingEnd] in
+        let prior = VoiceMessageRecorder.Turn.shared.release
+        VoiceMessageRecorder.Turn.shared.release = Task { [voiceCallCenter] in
+            await prior?.value
             for await _ in audio {}
-            await callEnd?.value
+            await voiceCallCenter.audioReleased()
         }
         host.controller.supersede()
         return host.controller

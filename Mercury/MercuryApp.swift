@@ -10,7 +10,7 @@ struct MercuryApp: App {
         @State private var hotKeys: VoiceHotKeyController
     #endif
     #if os(macOS)
-        @NSApplicationDelegateAdaptor(QuitDelegate.self) private var quitDelegate
+        @NSApplicationDelegateAdaptor(VoiceMessageDelegate.self) private var quitDelegate
     #endif
     #if os(iOS) || os(visionOS)
         @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -136,8 +136,19 @@ struct MercuryApp: App {
 
 #if os(macOS)
     /// Quitting waits for a voice message being recorded to get into its
-    /// draft, which `appWillTerminate` then saves.
-    final class QuitDelegate: NSObject, NSApplicationDelegate {
+    /// draft, which `appWillTerminate` then saves. Locking the screen ends it.
+    final class VoiceMessageDelegate: NSObject, NSApplicationDelegate {
+        func applicationDidFinishLaunching(_ notification: Notification) {
+            // At once, even when another app is in front.
+            DistributedNotificationCenter.default().addObserver(
+                self, selector: #selector(screenLocked), name: Notification.Name("com.apple.screenIsLocked"),
+                object: nil, suspensionBehavior: .deliverImmediately)
+        }
+
+        @objc private func screenLocked() {
+            Task { await VoiceMessageRecorder.Turn.shared.end() }
+        }
+
         func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
             guard VoiceMessageRecorder.Turn.shared.isTaken else { return .terminateNow }
             Task {
