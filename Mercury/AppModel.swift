@@ -1027,9 +1027,10 @@ final class AppModel {
         let store = tokenStore
         let saves = signInSaves[endpoint.key] ?? SignInSaves()
         signInSaves[endpoint.key] = saves
+        let number = saves.add()
         return HermesAuthenticator(endpoint: endpoint, credentials: credentials) { [weak self] rotated in
             do {
-                try saves.run { try store.setCredentials(rotated, for: endpoint) }
+                try saves.run(number) { try store.setCredentials(rotated, for: endpoint) }
             } catch {
                 Task { @MainActor [weak self] in
                     self?.keychainNotice = Self.keychainWriteFailureNotice
@@ -1038,14 +1039,20 @@ final class AppModel {
         }
     }
 
-    /// Whether a server's sign-ins may still save renewed tokens: not once
-    /// it's forgotten, or they'd put its sign-in back in the Keychain.
+    /// Which of a server's sign-ins may still save renewed tokens: none once
+    /// it's forgotten, and not one the user has replaced, or they'd put it
+    /// back in the Keychain.
     private final class SignInSaves: @unchecked Sendable {
         private let lock = NSLock()
-        private var stopped = false
+        private var newest = 0
+        private var oldestAllowed = 0
+        func add() -> Int { lock.withLock { newest += 1; return newest } }
         /// Returns once a save under way is done.
-        func stop() { lock.withLock { stopped = true } }
-        func run(_ save: () throws -> Void) rethrows { try lock.withLock { if !stopped { try save() } } }
+        func stop() { lock.withLock { oldestAllowed = .max } }
+        func stopAllButNewest() { lock.withLock { oldestAllowed = max(oldestAllowed, newest) } }
+        func run(_ number: Int, _ save: () throws -> Void) rethrows {
+            try lock.withLock { if number >= oldestAllowed { try save() } }
+        }
     }
     /// By `ServerEndpoint.key`. Adding a forgotten server again starts anew.
     @ObservationIgnored private var signInSaves: [String: SignInSaves] = [:]
@@ -1688,9 +1695,11 @@ final class AppModel {
                     // session, forcing a browser sign-in (#37).
                     let live = await connection.authenticator.credentials
                     guard generation == self.connectGeneration else { return false }
+                    // One still lent from an earlier sign-in is replaced by this.
+                    // The connected one is the newest: borrowers share it.
+                    self.signInSaves[endpoint.key]?.stopAllButNewest()
                     self.persistValidatedServer(
                         endpoint: endpoint, credentials: live ?? credentials)
-                    // One still lent from an earlier sign-in isn't the saved one now.
                     if self.lentAuthenticators[endpoint.key]?.authenticator !== connection.authenticator {
                         self.lentAuthenticators[endpoint.key] = nil
                     }
