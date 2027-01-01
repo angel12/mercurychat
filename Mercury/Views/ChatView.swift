@@ -1076,7 +1076,9 @@ private struct ComposerView: View {
                         with: NSWorkspace.shared.notificationCenter.publisher(
                             for: NSWorkspace.screensDidSleepNotification),
                         NSWorkspace.shared.notificationCenter.publisher(
-                            for: NSWorkspace.sessionDidResignActiveNotification))
+                            for: NSWorkspace.sessionDidResignActiveNotification),
+                        DistributedNotificationCenter.default().publisher(
+                            for: Notification.Name("com.apple.screenIsLocked")))
             ) { _ in
                 Task { await controller.voiceMessage.stop() }
             }

@@ -819,6 +819,9 @@ final class ConversationController {
         await engine.setPaused(false)
     }
 
+    /// The microphone is free; closing the session can take longer.
+    @ObservationIgnored var onAudioReleased: (() -> Void)?
+
     func teardown() async {
         onFrontPromptChanged = nil
         supersede()
@@ -838,6 +841,7 @@ final class ConversationController {
         #endif
         await tracker.setOnChange(nil)
         if let engine { await engine.end() }
+        onAudioReleased?()
         await closeSessionIfOpen()
         trackerPumpWillJoin?()
         await trackerEventPump?.value

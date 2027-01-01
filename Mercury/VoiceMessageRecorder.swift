@@ -37,6 +37,8 @@ final class VoiceMessageRecorder {
     @MainActor final class Turn {
         static let shared = Turn()
         fileprivate weak var holder: VoiceMessageRecorder?
+        /// A voice conversation that ended, letting go of the microphone.
+        var release: Task<Void, Never>?
 
         var isTaken: Bool { holder != nil }
 
@@ -105,6 +107,8 @@ final class VoiceMessageRecorder {
         await turn.end()
         guard phase == .starting, mine == attempt else { return }
         turn.holder = self
+        await turn.release?.value
+        guard phase == .starting, mine == attempt else { return }
         let allowed = await microphone.request() == .granted
         guard phase == .starting, mine == attempt else { return }  // cancelled meanwhile
         guard allowed else {
@@ -239,12 +243,9 @@ protocol VoiceMessageCapturing: AnyObject {
 }
 
 @MainActor
-final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioRecorderDelegate {
+final class SystemVoiceMessageCapture: VoiceMessageCapturing {
     private var recorder: AVAudioRecorder?
     private var ended: (@MainActor () -> Void)?
-    private var closing: CheckedContinuation<Void, Never>?
-    /// The system said the file is closed. It doesn't after an interruption.
-    private var finished = false
     private var interruptions: (any NSObjectProtocol)?
 
     struct CannotRecord: LocalizedError {
@@ -259,7 +260,6 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
     }
 
     func start(_ file: URL, limit: TimeInterval, ended: @escaping @MainActor () -> Void) throws {
-        finished = false
         do {
             #if !os(macOS)
                 let session = AVAudioSession.sharedInstance()
@@ -273,12 +273,11 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
                     AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 24_000,
                     AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32_000,
                 ])
-            recorder.delegate = self
             recorder.isMeteringEnabled = true
             guard recorder.record(forDuration: limit) else { throw CannotRecord() }
             self.recorder = recorder
             self.ended = ended
-            // Whatever else stops it, such as a voice conversation that just
+            // Whatever stops it: the limit, a failure, or a voice conversation that just
             // ended letting go of the audio session.
             Task { [weak self] in
                 while recorder.isRecording { try? await Task.sleep(for: .milliseconds(500)) }
@@ -303,24 +302,20 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
     func stop() async -> Bool {
         guard let recorder else { return false }
         ended = nil
-        if !finished {
-            await withCheckedContinuation { continuation in
-                closing = continuation
-                recorder.stop()
-                // Send waits for this, so it can't wait forever.
-                Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(5))
-                    self?.recorderFinished(ObjectIdentifier(recorder))
-                }
-            }
+        recorder.stop()
+        // The file decides, not the recorder's delegate, which hears nothing
+        // after a phone call: this is the only copy. One that was never closed
+        // can't be opened. Send waits for this, so it can't wait forever.
+        var hasSound = false
+        for attempt in 0..<30 where !hasSound {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(100)) }
+            hasSound = ((try? AVAudioFile(forReading: recorder.url))?.length ?? 0) > 0
         }
         self.recorder = nil
         if let interruptions { NotificationCenter.default.removeObserver(interruptions) }
         interruptions = nil
         releaseSession()
-        // The file decides, not the system's word: this is the only copy. One
-        // that was never closed can't be opened.
-        return ((try? AVAudioFile(forReading: recorder.url))?.length ?? 0) > 0
+        return hasSound
     }
 
     /// Only while the session is still set for this: a voice conversation
@@ -332,27 +327,5 @@ final class SystemVoiceMessageCapture: NSObject, VoiceMessageCapturing, AVAudioR
             try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             try? session.setCategory(.soloAmbient)
         #endif
-    }
-
-    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        let id = ObjectIdentifier(recorder)
-        Task { @MainActor in self.recorderFinished(id) }
-    }
-
-    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: (any Error)?) {
-        let id = ObjectIdentifier(recorder)
-        Task { @MainActor in self.recorderFinished(id) }
-    }
-
-    private func recorderFinished(_ id: ObjectIdentifier) {
-        // Not a late word from an earlier recording.
-        guard let recorder, ObjectIdentifier(recorder) == id, !finished else { return }
-        finished = true
-        if let closing {
-            self.closing = nil
-            closing.resume()
-        } else {
-            ended?()
-        }
     }
 }

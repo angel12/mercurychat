@@ -637,6 +637,12 @@ final class AppModel {
         voiceCallCenter.endCall()
         voiceLiveActivity.conversationEnded()
         voicePromptNotifier.conversationEnded()
+        let (audio, released) = AsyncStream<Void>.makeStream()
+        host.controller.onAudioReleased = { released.finish() }
+        VoiceMessageRecorder.Turn.shared.release = Task { [callEnd = voiceCallCenter.pendingEnd] in
+            for await _ in audio {}
+            await callEnd?.value
+        }
         host.controller.supersede()
         return host.controller
     }
@@ -931,6 +937,14 @@ final class AppModel {
     }
 
     private func openConnection(endpoint: ServerEndpoint, credentials: ServerCredentials?) async {
+        // The connect screen can show while an expired sign-in's recording is
+        // still on its way into its draft.
+        if VoiceMessageRecorder.Turn.shared.isTaken {
+            connectGeneration += 1  // the latest connect wins
+            let generation = connectGeneration
+            await VoiceMessageRecorder.Turn.shared.end()
+            guard generation == connectGeneration else { return }
+        }
         disconnect()
         let generation = connectGeneration
         connectError = nil

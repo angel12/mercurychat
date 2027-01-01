@@ -130,7 +130,8 @@ struct SavedDraftTests {
         #expect(await saves([]))
     }
 
-    @Test func disconnectingKeepsAVoiceMessageBeingRecorded() async throws {
+    @Test(arguments: [false, true])
+    func leavingAServerKeepsAVoiceMessageBeingRecorded(byConnectingAgain: Bool) async throws {
         let (server, endpoint) = try await server()
         defer { server.stop(); try? FileManager.default.removeItem(at: root) }
         let model = try await launch(endpoint)
@@ -141,8 +142,13 @@ struct SavedDraftTests {
             microphone: VoiceMessageRecorderTests.Permission(answer: .granted),
             now: { clock.date += 3; return clock.date })
         await chat.recordVoiceMessage()
-        await model.leaveServer()
-        #expect(!model.isConnected)
+        if byConnectingAgain {
+            await model.connect(endpoint: endpoint, credentials: nil)
+        } else {
+            await model.leaveServer()
+            #expect(!model.isConnected)
+        }
+        defer { model.disconnect() }
         #expect(await eventually { saved().first?.files.map(\.filename) == [VoiceMessageRecorder.filename] })
     }
 
