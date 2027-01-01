@@ -35,8 +35,10 @@ final class ServerList {
         let endpoints = model.savedEndpoints
         // Chats already shown stay until their server answers again.
         rows = endpoints.map { endpoint in
-            let known = rows.first { $0.id == endpoint.key }
-            return Row(endpoint: endpoint, status: known?.status ?? .loading)
+            let known = rows.first { $0.id == endpoint.key }?.status ?? .loading
+            // Try Again shows that it's trying.
+            if case .unreachable = known { return Row(endpoint: endpoint, status: .loading) }
+            return Row(endpoint: endpoint, status: known)
         }
         await withTaskGroup(of: (String, Status).self) { group in
             for endpoint in endpoints {
@@ -77,7 +79,9 @@ extension AppModel {
                     profile: "all", limit: limit,
                     excludeSources: ScheduledSessionFilter.excludedSources(
                         hidingScheduled: ScheduledSessionFilter.isHiding()))
-            return .ready(chats)
+            // Pinned chats come on top of the limit, however old.
+            let latest = chats.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
+            return .ready(Array(latest.prefix(limit)))
         } catch HermesError.unauthorized, HermesError.sessionExpired {
             return .signInNeeded
         } catch {

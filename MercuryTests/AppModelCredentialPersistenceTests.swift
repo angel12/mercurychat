@@ -175,6 +175,11 @@ struct LoginFixture {
         model = AppModel(tokenStore: store, push: push, defaults: defaults)
     }
 
+    /// A sign-in saved by an earlier run.
+    func save(_ credentials: ServerCredentials, for endpoint: ServerEndpoint) throws {
+        try store.setCredentials(credentials, for: endpoint)
+    }
+
     func cleanUp() {
         model.disconnect()
         for endpoint in endpoints { try? store.deleteToken(for: endpoint) }
