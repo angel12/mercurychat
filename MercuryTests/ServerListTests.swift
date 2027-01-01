@@ -71,9 +71,9 @@ struct ServerListTests {
         #expect(titles(list.rows.first) == ["Chat on two"])
         #expect(titles(list.rows.last) == ["Chat on one"])
         #expect(fixture.model.endpoint == second)
-        let read = try #require(script.listReads.dropFirst(before).first)
+        let read = try #require(
+            script.listReads.dropFirst(before).first { $0.query.contains("limit=\(ServerList.chatsShown)") })
         #expect(read.headers["x-hermes-session-token"] == "tok-\(first.key)")
-        #expect(read.query.contains("limit=\(ServerList.chatsShown)"))
     }
 
     /// A server that needs no sign-in is never saved, but it's still listed

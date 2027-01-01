@@ -1690,6 +1690,10 @@ final class AppModel {
                     guard generation == self.connectGeneration else { return false }
                     self.persistValidatedServer(
                         endpoint: endpoint, credentials: live ?? credentials)
+                    // One still lent from an earlier sign-in isn't the saved one now.
+                    if self.lentAuthenticators[endpoint.key]?.authenticator !== connection.authenticator {
+                        self.lentAuthenticators[endpoint.key] = nil
+                    }
                     pendingSave = nil
                 }
                 let isAuthority = await connection.isSessionAuthority
