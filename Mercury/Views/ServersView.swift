@@ -32,7 +32,7 @@ struct ServersView: View {
             "Adding a server disconnects from \(model.endpoint.map(model.serverName) ?? "this one"). It stays in this list.",
             isPresented: $addingServer, titleVisibility: .visible
         ) {
-            Button("Disconnect and Add") { model.disconnect() }
+            Button("Disconnect and Add") { Task { await model.leaveServer() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             if model.hasWorkAtRisk {

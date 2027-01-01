@@ -883,6 +883,8 @@ private struct PromptCachePill: View {
 // of ChatView.swift so MercuryTests can compile them without SwiftUI).
 
 private struct ComposerView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var controller: ChatController
     @Binding var text: String
     /// Owned by `ChatContentView` so window-wide drops can reach it (#3).
@@ -903,7 +905,21 @@ private struct ComposerView: View {
     private var canSend: Bool {
         (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !attachments.items.isEmpty) && !attachments.isBusyPreparing
+            && controller.voiceMessage.phase == .idle
     }
+
+    /// A voice conversation has the microphone.
+    private var canRecord: Bool {
+        model.voiceConversation == nil && controller.voiceMessage.phase == .idle
+            && attachments.availableSlots > 0
+    }
+
+    /// Auto-Lock would end it.
+    private var isRecording: Bool {
+        if case .recording = controller.voiceMessage.phase { true } else { false }
+    }
+
+    private func record() { Task { await controller.recordVoiceMessage() } }
 
     /// Hermes's guess at the next message, while the composer is empty.
     private var suggestion: String? {
@@ -953,6 +969,7 @@ private struct ComposerView: View {
                     focused = true
                 }
             }
+            VoiceMessageBar(recorder: controller.voiceMessage)
             HStack(alignment: .bottom, spacing: 8) {
                 attachMenu
                 TextField(
@@ -1018,6 +1035,17 @@ private struct ComposerView: View {
                     .help("Stop the current turn (⌘.)")
                 }
 
+                if text.isEmpty {
+                    Button(action: record) {
+                        Image(systemName: "mic.circle")
+                            .font(.title2)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!canRecord)
+                    .help("Record a voice message")
+                    .accessibilityLabel("Record a voice message")
+                }
+
                 Button(action: send) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title2)
@@ -1032,6 +1060,30 @@ private struct ComposerView: View {
         .onChange(of: controller.replyTarget) { _, target in
             if target != nil { focused = true }
         }
+        // Nothing records unseen, or beside a voice conversation.
+        .onChange(of: model.voiceConversation != nil || model.isLocked) { _, stop in
+            if stop { Task { await controller.voiceMessage.stop() } }
+        }
+        #if !os(macOS)
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { Task { await controller.voiceMessage.stop() } }
+            }
+        #endif
+        #if os(macOS)
+            .onReceive(
+                NotificationCenter.default.publisher(for: NSApplication.didHideNotification)
+                    .merge(
+                        with: NSWorkspace.shared.notificationCenter.publisher(
+                            for: NSWorkspace.screensDidSleepNotification),
+                        NSWorkspace.shared.notificationCenter.publisher(
+                            for: NSWorkspace.sessionDidResignActiveNotification))
+            ) { _ in
+                Task { await controller.voiceMessage.stop() }
+            }
+        #endif
+        .keepScreenAwake(while: isRecording)
+        .onChange(of: attachments.items.map(\.id)) { controller.voiceMessage.trayChanged() }
+        .onDisappear { controller.voiceMessage.chatClosed() }
         // Ask while a single-line `/` command is being typed; the task id
         // restarts (and cancels) the lookup on every keystroke, and the
         // short sleep debounces it.
@@ -1167,6 +1219,10 @@ private struct ComposerView: View {
             } label: {
                 Label("Choose File…", systemImage: "folder")
             }
+            Button(action: record) {
+                Label("Record Voice Message", systemImage: "mic")
+            }
+            .disabled(!canRecord)
         } label: {
             Image(systemName: "plus.circle")
                 .font(.title2)
@@ -1328,6 +1384,64 @@ private struct SlashSuggestions: View {
         .frame(maxHeight: 220)
         .background(.background, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+    }
+}
+
+/// Above the message field while a voice message is recorded or turned into
+/// text.
+private struct VoiceMessageBar: View {
+    let recorder: VoiceMessageRecorder
+
+    var body: some View {
+        switch recorder.phase {
+        case .idle: EmptyView()
+        case .starting, .finishing: busy("Voice message…")
+        case .transcribing:
+            HStack {
+                busy("Turning speech into text…")
+                Button("Skip") { recorder.skipText() }
+                    .buttonStyle(.borderless)
+                    .help("Keep the recording without its text")
+            }
+        case .recording(let since):
+            HStack(spacing: 12) {
+                Button(role: .destructive) { recorder.cancel() } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("Discard the recording")
+                .accessibilityLabel("Discard the recording")
+                TimelineView(.periodic(from: since, by: 0.1)) { _ in
+                    HStack(spacing: 8) {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                        Text(since, style: .timer).monospacedDigit()
+                        Capsule().fill(.quaternary)
+                            .overlay(alignment: .leading) {
+                                GeometryReader { space in
+                                    Capsule().fill(.red.opacity(0.7))
+                                        .frame(width: space.size.width * CGFloat(recorder.level))
+                                }
+                            }
+                            .frame(height: 4)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Recording")
+                Button("Done") { Task { await recorder.stop() } }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityLabel("Finish recording")
+            }
+        }
+    }
+
+    private func busy(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+        }
     }
 }
 

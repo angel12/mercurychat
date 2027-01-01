@@ -71,6 +71,10 @@ struct ClipPlayerSheet: View {
             .frame(minWidth: 480, minHeight: attachment.kind == .audio ? 240 : 360)
         #endif
         .onAppear { prepare() }
+        .onReceive(NotificationCenter.default.publisher(for: VoiceMessageRecorder.willRecord)) { _ in
+            if case .ready(let player) = phase { player.pause() }
+            releaseAudioSession()
+        }
         .onDisappear {
             request.cancel()
             if case .ready(let player) = phase { player.pause() }
@@ -115,13 +119,17 @@ struct ClipPlayerSheet: View {
     private func prepare() {
         phase = .loading
         request.start {
-            try await load(attachment)
+            // A recording in any window would pick the clip up.
+            await VoiceMessageRecorder.Turn.shared.end()
+            return try await load(attachment)
         } completion: { result in
             switch result {
             case .success(let url):
                 let player = AVPlayer(url: url)
-                claimAudioSession()
                 phase = .ready(player)
+                // One started while this loaded goes on; Play is there after it.
+                guard !VoiceMessageRecorder.Turn.shared.isTaken else { return }
+                claimAudioSession()
                 player.play()
             case .failure(HermesError.httpError(404, _)):
                 phase = .failed("The server doesn't have this clip anymore.")
@@ -154,6 +162,8 @@ struct ClipPlayerSheet: View {
             guard claimedAudioSession else { return }
             claimedAudioSession = false
             let session = AVAudioSession.sharedInstance()
+            // A recording or voice conversation may have it by now.
+            guard session.category == .playback else { return }
             try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             try? session.setCategory(.soloAmbient)
         #endif

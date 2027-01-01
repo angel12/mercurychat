@@ -74,7 +74,7 @@ During OAuth sign-in, Mercury Chat also contacts the authorization endpoint adve
 
 When you use voice input, Mercury Chat uses your microphone to capture speech. For transcription, it sends microphone audio. To read a response aloud, it sends the text to be spoken and receives synthesized audio.
 
-Your Hermes profile settings determine the route for each feature. In relay mode, Mercury Chat sends the audio or text to your Hermes server, which may process it locally or forward it to a speech provider. In direct mode, your device sends audio to the configured transcription provider or text to the configured speech synthesis provider. When you send a transcribed message, the transcript goes to your Hermes server. Check your profile settings and the providers’ privacy policies before using voice.
+Your Hermes profile settings determine the route for each feature. In relay mode, Mercury Chat sends the audio or text to your Hermes server, which may process it locally or forward it to a speech provider. In direct mode, your device sends audio to the configured transcription provider or text to the configured speech synthesis provider. When you send a transcribed message, the transcript goes to your Hermes server. A voice message you record in a chat goes to your Hermes server twice: once to be turned into text there, which may forward it to a speech provider, and as an attachment when you send it. Your server keeps the attachment, and an unsent recording is saved with your draft on your device. Check your profile settings and the providers’ privacy policies before using voice.
 
 ## Remote images in messages
 

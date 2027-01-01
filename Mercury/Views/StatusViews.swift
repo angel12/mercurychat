@@ -167,7 +167,7 @@ private struct TimedNotice: View {
                     if let notice = model.keychainNotice {
                         Text(notice).font(.callout).foregroundStyle(.orange)
                     }
-                    Button("Disconnect", role: .destructive) { model.disconnect() }
+                    Button("Disconnect", role: .destructive) { Task { await model.leaveServer() } }
                         .disabled(!model.isConnected)
                 }
                 AppLockSection(lock: lock)

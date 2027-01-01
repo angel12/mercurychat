@@ -4,7 +4,8 @@ import SwiftUI
     import UIKit
 #endif
 
-/// Keeps the display awake while `active` is true — the conversation screen
+/// Keeps the display awake while `active` is true, for a recording or a voice
+/// conversation — the conversation screen
 /// counts as an active call, so the display never sleeps or auto-locks mid
 /// call; normal timeout behavior resumes as soon as the call ends.
 ///
@@ -16,6 +17,10 @@ struct KeepScreenAwake: ViewModifier {
 
     #if os(macOS)
         @State private var activity: NSObjectProtocol?
+    #elseif os(iOS)
+        @State private var isHolding = false
+        /// The idle timer is the whole app's: it's back once nothing holds it.
+        @MainActor private static var holders = 0
     #endif
 
     func body(content: Content) -> some View {
@@ -28,18 +33,24 @@ struct KeepScreenAwake: ViewModifier {
 
     private func hold() {
         #if os(iOS)
+            guard !isHolding else { return }
+            isHolding = true
+            Self.holders += 1
             UIApplication.shared.isIdleTimerDisabled = true
         #elseif os(macOS)
             guard activity == nil else { return }
             activity = ProcessInfo.processInfo.beginActivity(
                 options: .idleDisplaySleepDisabled,
-                reason: "Active voice conversation")
+                reason: "Recording or voice conversation")
         #endif
     }
 
     private func release() {
         #if os(iOS)
-            UIApplication.shared.isIdleTimerDisabled = false
+            guard isHolding else { return }
+            isHolding = false
+            Self.holders -= 1
+            UIApplication.shared.isIdleTimerDisabled = Self.holders > 0
         #elseif os(macOS)
             if let activity {
                 ProcessInfo.processInfo.endActivity(activity)

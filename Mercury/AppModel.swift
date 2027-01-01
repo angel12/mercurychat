@@ -528,6 +528,11 @@ final class AppModel {
         wireVoiceCoordination(controller)
         let host = VoiceConversationHost(target: target, controller: controller, profile: profile)
         voiceConversation = host
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard generation == voiceGeneration, voiceConversation === host else {
+            await controller.teardown()
+            return
+        }
         voiceCallCenter.startCall(displayName: host.callDisplayName)
         voiceLiveActivity.conversationStarted { [weak host] in host?.activityContent }
         voicePromptNotifier.requestAuthorizationIfNeeded()
@@ -632,6 +637,14 @@ final class AppModel {
         voiceCallCenter.endCall()
         voiceLiveActivity.conversationEnded()
         voicePromptNotifier.conversationEnded()
+        let (audio, released) = AsyncStream<Void>.makeStream()
+        host.controller.onAudioReleased = { released.finish() }
+        let prior = VoiceMessageRecorder.Turn.shared.release
+        VoiceMessageRecorder.Turn.shared.release = Task { [voiceCallCenter] in
+            await prior?.value
+            for await _ in audio {}
+            await voiceCallCenter.audioReleased()
+        }
         host.controller.supersede()
         return host.controller
     }
@@ -932,6 +945,14 @@ final class AppModel {
     private func openConnection(
         endpoint: ServerEndpoint, credentials: ServerCredentials?, saved: Bool = false
     ) async {
+        // The connect screen can show while an expired sign-in's recording is
+        // still on its way into its draft.
+        if VoiceMessageRecorder.Turn.shared.isTaken {
+            connectGeneration += 1  // the latest connect wins
+            let generation = connectGeneration
+            await VoiceMessageRecorder.Turn.shared.end()
+            guard generation == connectGeneration else { return }
+        }
         disconnect()
         let generation = connectGeneration
         connectError = nil
@@ -1256,6 +1277,15 @@ final class AppModel {
             providerDisplayName: passwordProvider.displayName,
             prefillUsername: prefill)
         connectError = note
+    }
+
+    /// Disconnect at the user's request: a voice message being recorded gets
+    /// into its draft first.
+    func leaveServer() async {
+        let generation = connectGeneration
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard generation == connectGeneration else { return }
+        disconnect()
     }
 
     func disconnect() {
@@ -1762,6 +1792,8 @@ final class AppModel {
                 } else {
                     self.connectError = HermesError.unauthorized.errorDescription
                 }
+                await VoiceMessageRecorder.Turn.shared.end()
+                guard generation == self.connectGeneration else { return false }
                 self.disconnect()
                 return false
             }
@@ -2472,6 +2504,10 @@ final class AppModel {
 
     private func switchServer(for route: PushTapRoute) async {
         guard let key = route.serverKey, let target = try? ServerEndpoint.parse(key).endpoint else { return }
+        let tap = pushNavigation
+        let generation = connectGeneration
+        await VoiceMessageRecorder.Turn.shared.end()
+        guard tap == pushNavigation, generation == connectGeneration else { return }
         guard let credentials = tokenStore.credentials(for: target) else {
             disconnect()
             connectPrefill = key
