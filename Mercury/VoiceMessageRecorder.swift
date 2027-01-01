@@ -151,7 +151,8 @@ final class VoiceMessageRecorder {
             defer { closing = nil }
             let complete = await capture.stop()
             if !keeping { return abandon(nil) }
-            if length < Self.shortest { return abandon("That recording was too short.") }
+            // Negative: the clock was set back meanwhile.
+            if (0..<Self.shortest).contains(length) { return abandon("That recording was too short.") }
             guard complete else { return abandon("Couldn't save the recording.") }
             // Takes the reservation. Files a command gave back may have filled
             // the tray since; the recording is the only copy, so it goes in.
@@ -159,6 +160,7 @@ final class VoiceMessageRecorder {
             removeFile()
             guard wantsText, let clip else { return finish() }
             phase = .transcribing
+            if turn.holder === self { turn.holder = nil }  // the microphone is free
             transcription = (clip.id, Task { await transcribe(clip, for: destination) })
         }
     }
