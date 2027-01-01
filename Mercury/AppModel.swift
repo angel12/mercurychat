@@ -814,7 +814,7 @@ final class AppModel {
             let credentials = savedCredentials(for: parsed.endpoint)
             let mayContact = mayContact(parsed.endpoint)
             // A sign-in still in use may renew its tokens after this.
-            signInSaves.removeValue(forKey: parsed.endpoint.key)?.stop()
+            signInSaves.removeValue(forKey: parsed.endpoint.key)?.forEach { $0.stop() }
             // Best effort, as before: a failed delete must not block
             // forgetting the server.
             try? tokenStore.deleteToken(for: parsed.endpoint)
@@ -959,6 +959,7 @@ final class AppModel {
         // that differs has just been renewed by the one in use.
         if let lent = lentAuthenticators[endpoint.key]?.authenticator {
             let isSame = await lent.credentials == credentials
+            guard generation == connectGeneration else { return }
             authenticator =
                 saved || isSame ? lent : makeAuthenticator(endpoint: endpoint, credentials: credentials)
         } else {
@@ -1025,37 +1026,35 @@ final class AppModel {
         endpoint: ServerEndpoint, credentials: ServerCredentials?
     ) -> HermesAuthenticator {
         let store = tokenStore
-        let saves = signInSaves[endpoint.key] ?? SignInSaves()
-        signInSaves[endpoint.key] = saves
-        let number = saves.add()
-        return HermesAuthenticator(endpoint: endpoint, credentials: credentials) { [weak self] rotated in
+        let saves = SignInSaves()
+        let authenticator = HermesAuthenticator(endpoint: endpoint, credentials: credentials) { [weak self] rotated in
             do {
-                try saves.run(number) { try store.setCredentials(rotated, for: endpoint) }
+                try saves.run { try store.setCredentials(rotated, for: endpoint) }
             } catch {
                 Task { @MainActor [weak self] in
                     self?.keychainNotice = Self.keychainWriteFailureNotice
                 }
             }
         }
+        saves.authenticator = authenticator
+        signInSaves[endpoint.key, default: []].removeAll { $0.authenticator == nil }
+        signInSaves[endpoint.key, default: []].append(saves)
+        return authenticator
     }
 
-    /// Which of a server's sign-ins may still save renewed tokens: none once
-    /// it's forgotten, and not one the user has replaced, or they'd put it
-    /// back in the Keychain.
+    /// Whether a sign-in may still save renewed tokens: not once its server is
+    /// forgotten or the user has replaced it, or it would be back in the
+    /// Keychain.
     private final class SignInSaves: @unchecked Sendable {
         private let lock = NSLock()
-        private var newest = 0
-        private var oldestAllowed = 0
-        func add() -> Int { lock.withLock { newest += 1; return newest } }
+        private var stopped = false
+        @MainActor weak var authenticator: HermesAuthenticator?
         /// Returns once a save under way is done.
-        func stop() { lock.withLock { oldestAllowed = .max } }
-        func stopAllButNewest() { lock.withLock { oldestAllowed = max(oldestAllowed, newest) } }
-        func run(_ number: Int, _ save: () throws -> Void) rethrows {
-            try lock.withLock { if number >= oldestAllowed { try save() } }
-        }
+        func stop() { lock.withLock { stopped = true } }
+        func run(_ save: () throws -> Void) rethrows { try lock.withLock { if !stopped { try save() } } }
     }
-    /// By `ServerEndpoint.key`. Adding a forgotten server again starts anew.
-    @ObservationIgnored private var signInSaves: [String: SignInSaves] = [:]
+    /// By `ServerEndpoint.key`.
+    @ObservationIgnored private var signInSaves: [String: [SignInSaves]] = [:]
 
     /// Whether anything may be sent: not over plain HTTP before the user agrees.
     private func mayContact(_ endpoint: ServerEndpoint) -> Bool {
@@ -1696,8 +1695,8 @@ final class AppModel {
                     let live = await connection.authenticator.credentials
                     guard generation == self.connectGeneration else { return false }
                     // One still lent from an earlier sign-in is replaced by this.
-                    // The connected one is the newest: borrowers share it.
-                    self.signInSaves[endpoint.key]?.stopAllButNewest()
+                    for saves in self.signInSaves[endpoint.key] ?? []
+                    where saves.authenticator !== connection.authenticator { saves.stop() }
                     self.persistValidatedServer(
                         endpoint: endpoint, credentials: live ?? credentials)
                     if self.lentAuthenticators[endpoint.key]?.authenticator !== connection.authenticator {
